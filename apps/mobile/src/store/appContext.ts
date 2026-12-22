@@ -7,7 +7,11 @@
  * and in Linux Vitest tests (injecting `BetterSqliteTestDriver` + temp directories).
  */
 
-import type { FetchLike } from '@manadrain/core';
+import {
+  ScryfallLiveClient,
+  type FetchLike,
+  type ScryfallLiveClientOptions,
+} from '@manadrain/core';
 import { CatalogQueries } from '../db/catalogQueries';
 import { DatabaseManager, type FileRemover } from '../db/databaseManager';
 import { openExpoSqliteDriver, type SqlDriver } from '../db/driver';
@@ -54,6 +58,10 @@ export interface InitializeAppContextOptions {
   >;
   /** Optional injectable fetch for EDHREC `WatchlistSyncService`. */
   edhrecFetchFn?: FetchLike;
+  /** Optional injectable fetch for Live `ScryfallLiveClient`. */
+  scryfallFetchFn?: FetchLike;
+  /** Optional additional options for `ScryfallLiveClient` (e.g. `sleepFn` in tests). */
+  scryfallClientOptions?: Omit<ScryfallLiveClientOptions, 'fetchFn' | 'nowMs'>;
   /** Optional audio/haptics backend overrides. */
   audioHapticsOptions?: AudioHapticsServiceOptions;
 }
@@ -152,6 +160,12 @@ export function initializeAppContext(
 
   const audioHaptics = new AudioHapticsService(options.audioHapticsOptions);
 
+  const scryfallClient = new ScryfallLiveClient({
+    ...options.scryfallClientOptions,
+    fetchFn: options.scryfallFetchFn,
+    nowMs: options.nowMs,
+  });
+
   const services: AppServices = {
     dbManager,
     userRepo,
@@ -160,6 +174,7 @@ export function initializeAppContext(
     catalogSync,
     watchlistSync,
     audioHaptics,
+    scryfallClient,
   };
 
   setAppServices(services);
@@ -180,6 +195,7 @@ export function resetAppContext(): void {
   if (hasAppServices()) {
     const services = getAppServices();
     services.audioHaptics.dispose();
+    services.scryfallClient.clearCache();
     services.ramCache.clear();
     services.dbManager.close();
   }

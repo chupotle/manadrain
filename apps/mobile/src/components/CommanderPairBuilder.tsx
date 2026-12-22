@@ -13,8 +13,9 @@ import {
   slugifyEdhrecName,
   type CommanderFilterVariant,
   type PairRole,
+  type ScryfallLiveCard,
 } from '@manadrain/core';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -32,7 +33,7 @@ import {
   type WatchlistSyncOutcome,
 } from '../services/watchlistSync';
 import { getAppServices, hasAppServices } from '../store/serviceRegistry';
-import { useSettingsStore } from '../store/settingsStore';
+import { shouldUseLiveLookup, useSettingsStore } from '../store/settingsStore';
 import { useWatchlistStore } from '../store/watchlistStore';
 import { colors, radius, spacing, typography } from '../theme';
 import { ColorIdentityPips, formatCompactCount } from './SignalBadges';
@@ -121,11 +122,30 @@ function isPairableRole(role: PairRole): boolean {
   return role !== 'none';
 }
 
+const LIVE_COMMANDER_DEBOUNCE_MS = 300;
+
+function mapLiveCommanderCandidate(
+  live: ScryfallLiveCard,
+): CommanderCatalogCandidate {
+  return {
+    slug: live.oracleCard.edhrecSlug,
+    displayName: live.oracleCard.name,
+    oracleId: live.oracleCard.oracleId,
+    partnerOracleId: null,
+    colorIdentity: live.oracleCard.colorIdentity,
+    rank: live.oracleCard.edhrecRank,
+    numDecks: null,
+    pairRole: live.oracleCard.pairRole,
+    source: 'oracle_fallback',
+  };
+}
+
 export function CommanderPairBuilder({
   visible,
   onClose,
   onAdded,
 }: CommanderPairBuilderProps) {
+  const lookupMode = useSettingsStore((s) => s.lookupMode);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const addCommander = useWatchlistStore((s) => s.addCommander);
 
@@ -138,6 +158,12 @@ export function CommanderPairBuilder({
   const [filterVariant, setFilterVariant] = useState<CommanderFilterVariant>('default');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [liveCandidates, setLiveCandidates] = useState<CommanderCatalogCandidate[]>([]);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const liveSeqRef = useRef(0);
+
+  const useLive = shouldUseLiveLookup(lookupMode, catalogAttached);
 
   const resetState = () => {
     setMode('solo');
@@ -149,6 +175,9 @@ export function CommanderPairBuilder({
     setFilterVariant('default');
     setSubmitting(false);
     setErrorMsg(null);
+    setLiveCandidates([]);
+    setLiveLoading(false);
+    setLiveError(null);
   };
 
   const handleClose = () => {
@@ -183,8 +212,66 @@ export function CommanderPairBuilder({
     return getPrimaryRolesForPreset(pairPreset);
   }, [mode, selectingPartnerStep, primary, pairPreset, allowAnyPartner]);
 
+  // Debounced Live Scryfall commander search when in Live mode or offline-catalog fallback
+  useEffect(() => {
+    if (!visible || !useLive || !hasAppServices()) {
+      liveSeqRef.current += 1;
+      setLiveCandidates([]);
+      setLiveLoading(false);
+      setLiveError(null);
+      return;
+    }
+
+    const trimmed = query.trim();
+    const seq = liveSeqRef.current + 1;
+    liveSeqRef.current = seq;
+    setLiveLoading(true);
+    setLiveError(null);
+
+    const delayMs = trimmed.length === 0 ? 0 : LIVE_COMMANDER_DEBOUNCE_MS;
+    const timer = setTimeout(() => {
+      void getAppServices()
+        .scryfallClient.searchCommanders(trimmed, 25)
+        .then((results) => {
+          if (liveSeqRef.current !== seq) {
+            return;
+          }
+          setLiveCandidates(results.map(mapLiveCommanderCandidate));
+          setLiveLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (liveSeqRef.current !== seq) {
+            return;
+          }
+          setLiveCandidates([]);
+          setLiveError(err instanceof Error ? err.message : String(err));
+          setLiveLoading(false);
+        });
+    }, delayMs);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [visible, useLive, query]);
+
   const candidates = useMemo<CommanderCatalogCandidate[]>(() => {
-    if (!visible || !catalogAttached || !hasAppServices()) {
+    if (!visible || !hasAppServices()) {
+      return [];
+    }
+    if (useLive) {
+      let list = liveCandidates;
+      if (activePairRoles && activePairRoles.length > 0) {
+        const filtered = list.filter((c) => activePairRoles.includes(c.pairRole));
+        if (filtered.length > 0 || query.trim().length === 0) {
+          list = filtered;
+        }
+      }
+      if (selectingPartnerStep && primary) {
+        return list.filter((c) => c.slug !== primary.slug);
+      }
+      return list;
+    }
+    if (!catalogAttached) {
       return [];
     }
     const list = getAppServices().catalogQueries.searchCommandersCatalog(query, 35, {
@@ -194,7 +281,16 @@ export function CommanderPairBuilder({
       return list.filter((c) => c.slug !== primary.slug);
     }
     return list;
-  }, [visible, catalogAttached, query, activePairRoles, selectingPartnerStep, primary]);
+  }, [
+    visible,
+    useLive,
+    liveCandidates,
+    catalogAttached,
+    query,
+    activePairRoles,
+    selectingPartnerStep,
+    primary,
+  ]);
 
   // Derived preview slug & merged WUBRG colors
   const preview = useMemo(() => {
@@ -548,7 +644,9 @@ export function CommanderPairBuilder({
             autoCorrect={false}
             autoCapitalize="none"
           />
-          {query.length > 0 ? (
+          {liveLoading ? (
+            <ActivityIndicator size="small" color={colors.pillCyan} />
+          ) : query.length > 0 ? (
             <Pressable onPress={() => setQuery('')}>
               <Ionicons name="close-circle" size={18} color={colors.textMuted} />
             </Pressable>
@@ -564,11 +662,16 @@ export function CommanderPairBuilder({
           keyboardShouldPersistTaps="handled"
           ListEmptyComponent={
             <View style={styles.emptyWrap}>
-              {!catalogAttached ? (
+              {liveLoading ? (
                 <>
+                  <ActivityIndicator size="small" color={colors.pillCyan} />
                   <Text style={typography.caption}>
-                    Offline catalog not loaded yet. Type an exact commander name to preload directly from EDHREC.
+                    Searching live Scryfall commanders...
                   </Text>
+                </>
+              ) : liveError ? (
+                <>
+                  <Text style={typography.caption}>{liveError}</Text>
                   {query.trim().length > 1 ? (
                     <Pressable
                       onPress={handleQuickAddByManualName}
@@ -584,7 +687,9 @@ export function CommanderPairBuilder({
               ) : (
                 <>
                   <Text style={typography.caption}>
-                    No matching commanders in local catalog.
+                    {useLive
+                      ? 'No matching commanders found on Scryfall.'
+                      : 'No matching commanders in local catalog.'}
                   </Text>
                   {query.trim().length > 1 ? (
                     <Pressable
@@ -593,7 +698,7 @@ export function CommanderPairBuilder({
                     >
                       <Ionicons name="add" size={16} color={colors.accent} />
                       <Text style={styles.manualBtnText}>
-                        Use custom "{query.trim()}"
+                        Use "{query.trim()}" ({slugifyEdhrecName(query.trim())})
                       </Text>
                     </Pressable>
                   ) : null}

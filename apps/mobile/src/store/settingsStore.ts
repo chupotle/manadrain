@@ -8,6 +8,7 @@ import {
   BUILTIN_FLAG_PRESETS,
   DEFAULT_FLAG_PRESET_ID,
   type FlagPreset,
+  type LookupMode,
   type PriceMetric,
   type PricingProvider,
 } from '@manadrain/core';
@@ -20,8 +21,42 @@ import {
 } from '../services/catalogSync';
 import { getAppServices, hasAppServices } from './serviceRegistry';
 
+export const LOOKUP_MODE_KEY = 'lookup_mode';
+
+/**
+ * Returns `true` when card/commander lookups and OCR scans should route through
+ * the Live Scryfall API instead of local SQLite — either because the user
+ * explicitly selected `Live Online` mode OR as automatic zero-friction fallback
+ * whenever `catalog.db` has not finished downloading / was skipped.
+ */
+export function shouldUseLiveLookup(
+  lookupMode: LookupMode,
+  hasCatalog: boolean,
+): boolean {
+  return lookupMode === 'live' || !hasCatalog;
+}
+
+/**
+ * Returns `true` when RootLayout startup/foreground background sync should
+ * automatically check/download the offline catalog snapshot.
+ * Explicitly respects `lookupMode === 'live'` so ManaDrain never auto-downloads
+ * 31 MB behind the user's back.
+ */
+export function shouldAutoSyncCatalog(state: {
+  lookupMode: LookupMode;
+  catalogSyncStage: CatalogSyncStage | 'idle';
+  sessionSkippedCatalog: boolean;
+}): boolean {
+  return (
+    state.lookupMode === 'offline' &&
+    state.catalogSyncStage === 'idle' &&
+    !state.sessionSkippedCatalog
+  );
+}
+
 export interface SettingsState {
   hydrated: boolean;
+  lookupMode: LookupMode;
   pricingProvider: PricingProvider;
   priceMetric: PriceMetric;
   activePresetId: string;
@@ -49,6 +84,7 @@ export interface SettingsState {
 
   hydrate: () => void;
   getActivePreset: () => FlagPreset;
+  setLookupMode: (mode: LookupMode) => void;
   setPricingProvider: (provider: PricingProvider) => void;
   setPriceMetric: (metric: PriceMetric) => void;
   setActivePreset: (presetId: string) => void;
@@ -79,6 +115,8 @@ const VALID_PROVIDERS = new Set<PricingProvider>([
 
 const VALID_METRICS = new Set<PriceMetric>(['market', 'low', 'buylist']);
 
+const VALID_LOOKUP_MODES = new Set<LookupMode>(['offline', 'live']);
+
 function parseBool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
   return value === 'true' || value === '1';
@@ -94,6 +132,7 @@ let activeSyncRunId = 0;
 
 const INITIAL_DATA = {
   hydrated: false,
+  lookupMode: 'offline' as LookupMode,
   pricingProvider: 'tcgplayer' as PricingProvider,
   priceMetric: 'market' as PriceMetric,
   activePresetId: DEFAULT_FLAG_PRESET_ID,
@@ -132,6 +171,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const presets = userRepo.listFlagPresets();
     const catalogState = dbManager.getCatalogState();
 
+    const rawLookupMode = raw[LOOKUP_MODE_KEY] as LookupMode | undefined;
+    const lookupMode: LookupMode =
+      rawLookupMode && VALID_LOOKUP_MODES.has(rawLookupMode)
+        ? rawLookupMode
+        : 'offline';
+
     const rawProvider = raw.pricing_provider as PricingProvider | undefined;
     const pricingProvider =
       rawProvider && VALID_PROVIDERS.has(rawProvider) ? rawProvider : 'tcgplayer';
@@ -148,6 +193,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
     set({
       hydrated: true,
+      lookupMode,
       pricingProvider,
       priceMetric,
       activePresetId,
@@ -171,6 +217,18 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       presets[0] ??
       BULK_BOX_SIFTER_PRESET
     );
+  },
+
+  setLookupMode: (lookupMode) => {
+    if (hasAppServices()) {
+      getAppServices().userRepo.setSetting(LOOKUP_MODE_KEY, lookupMode);
+    }
+    set((state) => ({
+      lookupMode,
+      // When switching back to offline mode, allow catalog sync to proceed
+      sessionSkippedCatalog:
+        lookupMode === 'offline' ? false : state.sessionSkippedCatalog,
+    }));
   },
 
   setPricingProvider: (pricingProvider) => {

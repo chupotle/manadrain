@@ -43,6 +43,7 @@ import {
   callNativeScanCardRois,
   getNativeOcrPlugin,
   type NativeOcrFrameResult,
+  type OcrFrameOutcome,
 } from '../../src/camera';
 import { CardGuideOverlay } from '../../src/components/CardGuideOverlay';
 import { QuickActionPill } from '../../src/components/QuickActionPill';
@@ -51,7 +52,10 @@ import { ScannerHUD } from '../../src/components/ScannerHUD';
 import { ScannerUtilityPill } from '../../src/components/ScannerUtilityPill';
 import { useScanSessionStore } from '../../src/store/scanSessionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
-import { useSettingsStore } from '../../src/store/settingsStore';
+import {
+  shouldUseLiveLookup,
+  useSettingsStore,
+} from '../../src/store/settingsStore';
 import { colors, radius, spacing, typography } from '../../src/theme';
 
 const DOUBLE_TAP_WINDOW_MS = 280;
@@ -101,6 +105,9 @@ export default function ScanScreen() {
   const resetDedupLatch = useScanSessionStore((s) => s.resetDedupLatch);
   const startSession = useScanSessionStore((s) => s.startSession);
   const hasSession = useScanSessionStore((s) => s.session !== null && s.session.endedAt === null);
+  const lookupMode = useSettingsStore((s) => s.lookupMode);
+  const catalogAttached = useSettingsStore((s) => s.catalogAttached);
+  const useLiveLookup = shouldUseLiveLookup(lookupMode, catalogAttached);
 
   // Track tab focus so camera stops cleanly when navigating to Search/Watchlist/etc.
   useFocusEffect(
@@ -129,16 +136,17 @@ export default function ScanScreen() {
     }
   }, [hasSession, startSession]);
 
-  // Lazily create stateful Stage 0 + Stage 1 OCR pipeline bound to local SQLite & stores
+  // Lazily create stateful Stage 0 + Stage 1 OCR pipeline bound to local SQLite, Live Scryfall & stores
   const pipelineRef = useRef<CardOcrPipeline | null>(null);
   const getOrCreatePipeline = useCallback((): CardOcrPipeline | null => {
     if (!hasAppServices()) {
       return null;
     }
     if (!pipelineRef.current) {
-      const { catalogQueries } = getAppServices();
+      const { catalogQueries, scryfallClient } = getAppServices();
       pipelineRef.current = new CardOcrPipeline({
         catalogQueries,
+        scryfallClient,
         scanCard: (input) => useScanSessionStore.getState().scanCard(input),
         getSetLockCodes: () => useScanSessionStore.getState().setLockCodes,
         getQuickMode: () => useSettingsStore.getState().quickMode,
@@ -176,14 +184,8 @@ export default function ScanScreen() {
     setFlashTrigger((n) => n + 1);
   }, []);
 
-  const handleNativeFrame = useCallback(
-    (frameResult: NativeOcrFrameResult) => {
-      const pipeline = getOrCreatePipeline();
-      if (!pipeline) {
-        return;
-      }
-
-      const outcome = pipeline.processFrame(frameResult);
+  const applyOutcome = useCallback(
+    (outcome: OcrFrameOutcome, pipeline: CardOcrPipeline) => {
       setIsLatched(pipeline.isLatched());
 
       if (outcome.status === 'gated') {
@@ -197,6 +199,11 @@ export default function ScanScreen() {
         return;
       }
 
+      if (outcome.liveError) {
+        setStatusHint(outcome.liveError.toUpperCase());
+        return;
+      }
+
       setStatusHint(null);
 
       if (outcome.status === 'matched' && outcome.scannedItem) {
@@ -206,7 +213,29 @@ export default function ScanScreen() {
         }
       }
     },
-    [getOrCreatePipeline, triggerBorderFlash],
+    [triggerBorderFlash],
+  );
+
+  const handleNativeFrame = useCallback(
+    (frameResult: NativeOcrFrameResult) => {
+      const pipeline = getOrCreatePipeline();
+      if (!pipeline) {
+        return;
+      }
+
+      const settings = useSettingsStore.getState();
+      if (shouldUseLiveLookup(settings.lookupMode, settings.catalogAttached)) {
+        void pipeline
+          .processFrameLive(frameResult)
+          .then((outcome) => applyOutcome(outcome, pipeline))
+          .catch(() => undefined);
+        return;
+      }
+
+      const outcome = pipeline.processFrame(frameResult);
+      applyOutcome(outcome, pipeline);
+    },
+    [getOrCreatePipeline, applyOutcome],
   );
 
   // Initialize thin native VisionCamera v4 plugin (`"scanCardRois"`) gracefully
@@ -273,11 +302,11 @@ export default function ScanScreen() {
     [device?.supportsFocus, focusLocked, resetDedupLatch],
   );
 
-  // Simulate Scan (runs through the exact same Stage 0 -> Stage 1 -> SQLite -> Store pipeline!)
+  // Simulate Scan (runs through the exact same Stage 0 -> Stage 1 / Live Scryfall -> Store pipeline!)
   const handleSimulateScan = useCallback(() => {
     const pipeline = getOrCreatePipeline();
     if (!pipeline) {
-      setStatusHint('CATALOG NOT READY YET');
+      setStatusHint('SERVICES NOT READY YET');
       return;
     }
 
@@ -288,7 +317,7 @@ export default function ScanScreen() {
 
     // Slight signature variation below motion threshold so Stage 0 passes cleanly
     const sigVal = 0.42 + ((simIndexRef.current % 4) * 0.01);
-    simTickRef.current += 300;
+    simTickRef.current += 600;
 
     const simulatedFrame: NativeOcrFrameResult = {
       titleText: sample.titleText,
@@ -304,6 +333,21 @@ export default function ScanScreen() {
       timestampMs: simTickRef.current,
     };
 
+    const settings = useSettingsStore.getState();
+    if (shouldUseLiveLookup(settings.lookupMode, settings.catalogAttached)) {
+      setStatusHint(`LIVE LOOKUP: ${sample.titleText.toUpperCase()}...`);
+      void pipeline
+        .processFrameLive(simulatedFrame)
+        .then((outcome) => {
+          applyOutcome(outcome, pipeline);
+          if (outcome.status === 'no_match' && !outcome.liveError) {
+            setStatusHint(`NO LIVE SCRYFALL MATCH FOR "${sample.titleText}"`);
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
+
     const outcome = pipeline.processFrame(simulatedFrame);
     // If Strict Mode or lower-confidence sample needs frame 2 consensus, send a second steady frame
     if (outcome.status === 'voting') {
@@ -312,16 +356,11 @@ export default function ScanScreen() {
       return;
     }
 
-    setIsLatched(pipeline.isLatched());
-    if (outcome.status === 'matched' && outcome.scannedItem) {
-      triggerBorderFlash(outcome.scannedItem.triageBucket);
-      if (outcome.needsDisambiguation && outcome.candidatePrintings.length > 1) {
-        setStrictPickerOpen(true);
-      }
-    } else if (outcome.status === 'no_match') {
+    applyOutcome(outcome, pipeline);
+    if (outcome.status === 'no_match') {
       setStatusHint(`NO CATALOG MATCH FOR "${sample.titleText}"`);
     }
-  }, [getOrCreatePipeline, handleNativeFrame, triggerBorderFlash]);
+  }, [getOrCreatePipeline, applyOutcome, handleNativeFrame]);
 
   const handleAfterItemMutation = useCallback(
     (updatedItem: ScanStateItem | null) => {
@@ -412,7 +451,14 @@ export default function ScanScreen() {
         flashTrigger={flashTrigger}
         isLatched={isLatched}
         focusLocked={focusLocked}
-        statusHint={statusHint}
+        statusHint={
+          statusHint ??
+          (useLiveLookup
+            ? lookupMode === 'live'
+              ? 'LIVE SCRYFALL MODE'
+              : 'LIVE FALLBACK MODE'
+            : null)
+        }
       />
 
       {/* Top-Left Session Summary Chip + Fixed-Slot 3-Pill Toast + Pile Badge */}

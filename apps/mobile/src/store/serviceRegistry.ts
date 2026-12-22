@@ -3,6 +3,7 @@
  * Kept separate from `appContext.ts` to guarantee zero circular imports.
  */
 
+import type { ScryfallLiveClient } from '@manadrain/core';
 import type { CatalogQueries } from '../db/catalogQueries';
 import type { DatabaseManager } from '../db/databaseManager';
 import type { UserRepository } from '../db/userRepository';
@@ -19,6 +20,7 @@ export interface AppServices {
   catalogSync: CatalogSyncService;
   watchlistSync: WatchlistSyncService;
   audioHaptics: AudioHapticsService;
+  scryfallClient: ScryfallLiveClient;
 }
 
 let currentServices: AppServices | null = null;
