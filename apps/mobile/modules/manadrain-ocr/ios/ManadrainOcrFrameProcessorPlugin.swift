@@ -16,15 +16,18 @@ import VisionCamera
 ///   `lumaSignature`, and 4x4 top-quartile tile `sharpness` across the full frame (`0.05..0.95`).
 /// - Top-3-tile Laplacian variance ensures a sharp card in ANY corner or partially in frame
 ///   passes sharpness even when 70%+ of the frame is a smooth white chute/desk background.
-/// - Tracks native motion (`1 - Pearson`) and `sawMotionSinceLatch` for zero-tap stack scanning.
+/// - Tracks native motion (`1 - Pearson`) and `motionWakeRetriesRemaining` (3 steady retries)
+///   for zero-tap stack scanning without getting stuck on 1 blurry settling frame.
 ///
 /// Stage 1 (100% non-blocking async Apple Vision):
-/// - Task A: Full upright frame (`x = 0..1, y = 0..1`, `maxTargetWidth = 640`, normal polarity)
-///   extracts up to 8 top-to-bottom `candidateLines` + `titleText` + any collector lines
-///   anywhere in the frame (no vertical/horizontal cutoff).
-/// - Task B: Generous dark-inverted lower half (`x = 0..1, y = 0.45..1.0`, `maxTargetWidth = 640`,
-///   ALWAYS inverted `255 - v` + soft contrast stretch + 2x upscale if narrow) reads white-on-black
-///   collector strips (`C 0103 MKM·EN`, `R 0184 SOS·EN`, etc.) at any stack height or offset.
+/// - Task A: Full upright frame (`x = 0..1, y = 0..1`, `maxTargetWidth = 640`, normal polarity,
+///   4x3 local-band contrast stretch) extracts up to 8 top-to-bottom `candidateLines` + `titleText`
+///   + any collector lines anywhere in the frame, keeping smoky/extended-art title bars sharp even
+///   against bright white chute walls.
+/// - Task B: Sharper high-res bottom-left dark-inverted collector crop (`x = 0..0.65, y = 0.58..0.98`,
+///   `maxTargetWidth = 640`, ALWAYS inverted `255 - v` + up to 2x bilinear upscale + local contrast
+///   stretch) gives tiny white-on-black collector codes (`R 0402 / MSH · EN`, `C 0103 / MKM · EN`)
+///   ~2x more pixels per glyph.
 /// - Dark borderless title fallback: if Task A finds no candidate lines (e.g. `Warleader's Call`),
 ///   derives an inverted upper-60% `CGImage` from Task A's grayscale pixels on the background queue
 ///   and runs a quick Vision pass before publishing `completedOcr`.
@@ -33,7 +36,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private static let latchMotionSpikeThreshold = 0.055
   private static let latchSettledMotionThreshold = 0.045
-  private static let narrowCollectorUpscaleCutoff = 360
+  private static let motionWakeRetryPasses = 3
   private static let zScoreMinStd = 2.0
   private static let maxCandidateLines = 8
   private static let defaultFallbackConfidence = 0.95
@@ -41,7 +44,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private static let fullFrameStatsRect = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
   private static let fullFrameOcrRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
-  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.45, width: 1.0, height: 0.55)
+  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.58, width: 0.65, height: 0.40)
 
   private static let knownLangPattern =
     "(?:EN|JP|JA|DE|FR|IT|ES|SP|PT|KO|KR|RU|CS|CT|ZHS|ZHT|PH)"
@@ -173,7 +176,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
   private var prevLumaSignature: [Double]?
   private var prevIsLatched: Bool = false
   private var prevLatchedSignature: [Double]?
-  private var sawMotionSinceLatch: Bool = false
+  private var motionWakeRetriesRemaining: Int = 0
 
   public override init(proxy: VisionCameraProxyHolder, options: [AnyHashable: Any]! = [:]) {
     let mode = (options?["recognitionLevel"] as? String)?.lowercased() ?? "fast"
@@ -217,6 +220,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let enhanceContrast = readBool(arguments, "enhanceContrast", true)
     let isLatched = readBool(arguments, "isLatched", false)
     let wakeOcrDelta = readDouble(arguments, "wakeOcrDelta", 0.07)
+    let pendingRefine = readBool(arguments, "pendingRefine", false)
     let latchedSignature = readDoubleArray(arguments, "latchedSignature")
 
     let levelParam = (arguments?["recognitionLevel"] as? String)?.lowercased()
@@ -305,22 +309,22 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       prevLumaSignature = stats.lumaSignature
     }
 
-    // Track zero-tap stack-scanning wake state (`sawMotionSinceLatch`)
+    // Track zero-tap stack-scanning wake state (`motionWakeRetriesRemaining = 3`)
     let latchedChanged =
       (isLatched != prevIsLatched) ||
       (isLatched && signaturesDiffer(prevLatchedSignature, latchedSignature))
     if !isLatched || latchedChanged {
-      sawMotionSinceLatch = false
+      motionWakeRetriesRemaining = 0
     }
     prevIsLatched = isLatched
     prevLatchedSignature = (isLatched && latchedSignature != nil) ? latchedSignature : nil
 
     if isLatched && motionDelta >= Self.latchMotionSpikeThreshold {
-      sawMotionSinceLatch = true
+      motionWakeRetriesRemaining = Self.motionWakeRetryPasses
     }
 
     let wakeFromMotionSettled =
-      isLatched && sawMotionSinceLatch && motionDelta < Self.latchSettledMotionThreshold
+      isLatched && motionWakeRetriesRemaining > 0 && motionDelta < Self.latchSettledMotionThreshold
     let wakeFromSigDelta: Bool = {
       guard isLatched, let latched = latchedSignature, !latched.isEmpty, !stats.lumaSignature.isEmpty else {
         return false
@@ -328,7 +332,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       return computeSignatureDelta(latched, stats.lumaSignature) >= wakeOcrDelta
     }()
 
-    let latchedIdle = isLatched && !wakeFromMotionSettled && !wakeFromSigDelta
+    let latchedIdle = isLatched && !pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
     let gatesPass =
       !skipOcrIfGated || (
@@ -349,7 +353,9 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       stateLock.unlock()
 
       if acquiredFlight {
-        sawMotionSinceLatch = false
+        if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
+          motionWakeRetriesRemaining -= 1
+        }
 
         let fullCrop = cropUprightGrayscale(
           uprightWidth: uprightWidth,
@@ -359,6 +365,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
           enhanceContrast: enhanceContrast,
           forceInvert: false,
           upscaleIfNarrow: false,
+          bandRows: 4,
+          bandCols: 3,
           sampleLuma: sampleUprightLuma
         )
         let collectorCrop = cropUprightGrayscale(
@@ -369,6 +377,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
           enhanceContrast: enhanceContrast,
           forceInvert: true,
           upscaleIfNarrow: true,
+          bandRows: 2,
+          bandCols: 2,
           sampleLuma: sampleUprightLuma
         )
 
@@ -1115,6 +1125,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     enhanceContrast: Bool,
     forceInvert: Bool,
     upscaleIfNarrow: Bool,
+    bandRows: Int = 1,
+    bandCols: Int = 1,
     sampleLuma: (Int, Int) -> Int
   ) -> CroppedGrayscale? {
     let x0 = min(max(Int((Double(roi.origin.x) * Double(uprightWidth)).rounded()), 0), uprightWidth - 1)
@@ -1130,7 +1142,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       if cropW > maxTargetWidth {
         return Double(maxTargetWidth) / Double(cropW)
       }
-      if upscaleIfNarrow && cropW < Self.narrowCollectorUpscaleCutoff {
+      if upscaleIfNarrow && cropW < maxTargetWidth {
         return min(2.0, Double(maxTargetWidth) / Double(cropW))
       }
       return 1.0
@@ -1139,8 +1151,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let outW = max(8, Int((Double(cropW) * scale).rounded()))
     let outH = max(8, Int((Double(cropH) * scale).rounded()))
 
-    var lumaValues = [Int](repeating: 0, count: outW * outH)
-    var histogram = [Int](repeating: 0, count: 256)
+    let total = outW * outH
+    var oriented = [Int](repeating: 0, count: total)
     let useBilinear = scale > 1.01
     let maxUx = x0 + cropW - 1
     let maxUy = y0 + cropH - 1
@@ -1168,56 +1180,119 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
           let top = v00 * ix0 + v10 * fx
           let bot = v01 * ix0 + v11 * fx
-          let v = min(max(Int((top * iy0 + bot * fy).rounded()), 0), 255)
-          lumaValues[rowOffset + dx] = v
-          histogram[v] += 1
+          let raw = min(max(Int((top * iy0 + bot * fy).rounded()), 0), 255)
+          oriented[rowOffset + dx] = forceInvert ? (255 - raw) : raw
         }
       } else {
         let uy = y0 + ((dy * cropH) / outH)
         for dx in 0..<outW {
           let ux = x0 + ((dx * cropW) / outW)
-          let v = min(max(sampleLuma(ux, uy), 0), 255)
-          lumaValues[rowOffset + dx] = v
-          histogram[v] += 1
+          let raw = min(max(sampleLuma(ux, uy), 0), 255)
+          oriented[rowOffset + dx] = forceInvert ? (255 - raw) : raw
         }
       }
     }
 
-    let total = lumaValues.count
-    let pLowTarget = Int(Double(total) * 0.04)
-    let pHighTarget = Int(Double(total) * 0.96)
-
-    var lowCut = 0
-    var highCut = 255
-    var foundLow = false
-    var acc = 0
-    for i in 0..<256 {
-      acc += histogram[i]
-      if !foundLow && acc >= pLowTarget {
-        lowCut = i
-        foundLow = true
-      }
-      if acc >= pHighTarget {
-        highCut = i
-        break
-      }
-    }
-
-    let stretchLow = forceInvert ? (255 - highCut) : lowCut
-    let stretchHigh = forceInvert ? (255 - lowCut) : highCut
-    let span = max(1, stretchHigh - stretchLow)
-    let shouldStretch = enhanceContrast && span >= 16 && span < 245
-
     var pixels = [UInt8](repeating: 0, count: total)
-    for i in 0..<total {
-      let oriented = forceInvert ? (255 - lumaValues[i]) : lumaValues[i]
-      let v: Int
-      if shouldStretch {
-        v = min(max(((oriented - stretchLow) * 255) / span, 0), 255)
-      } else {
-        v = oriented
+    if !enhanceContrast {
+      for i in 0..<total {
+        pixels[i] = UInt8(oriented[i])
       }
-      pixels[i] = UInt8(v)
+    } else {
+      let rows = max(1, min(bandRows, outH / 8))
+      let cols = max(1, min(bandCols, outW / 8))
+      let lowPct = forceInvert ? 0.01 : 0.04
+      let highPct = 0.96
+
+      var tileLows = [Double](repeating: 0.0, count: rows * cols)
+      var tileHighs = [Double](repeating: 255.0, count: rows * cols)
+      var tileHist = [Int](repeating: 0, count: 256)
+
+      for by in 0..<rows {
+        let ry0 = (by * outH) / rows
+        let ry1 = ((by + 1) * outH) / rows
+        for bx in 0..<cols {
+          let rx0 = (bx * outW) / cols
+          let rx1 = ((bx + 1) * outW) / cols
+          for hIdx in 0..<256 { tileHist[hIdx] = 0 }
+          var count = 0
+          for y in ry0..<ry1 {
+            let rowOff = y * outW
+            for x in rx0..<rx1 {
+              tileHist[oriented[rowOff + x]] += 1
+              count += 1
+            }
+          }
+
+          var lowCut = 0
+          var highCut = 255
+          if count > 0 {
+            let pLowTarget = max(1, Int(Double(count) * lowPct))
+            let pHighTarget = max(pLowTarget, Int(Double(count) * highPct))
+            var foundLow = false
+            var acc = 0
+            for i in 0..<256 {
+              acc += tileHist[i]
+              if !foundLow && acc >= pLowTarget {
+                lowCut = i
+                foundLow = true
+              }
+              if acc >= pHighTarget {
+                highCut = i
+                break
+              }
+            }
+          }
+
+          let span = highCut - lowCut
+          let idx = by * cols + bx
+          if span >= 18 && span < 245 {
+            tileLows[idx] = Double(lowCut)
+            tileHighs[idx] = Double(highCut)
+          } else {
+            tileLows[idx] = 0.0
+            tileHighs[idx] = 255.0
+          }
+        }
+      }
+
+      let bandH = Double(outH) / Double(rows)
+      let bandW = Double(outW) / Double(cols)
+      for dy in 0..<outH {
+        let fyCoord = ((Double(dy) + 0.5) / bandH) - 0.5
+        let by0 = min(max(Int(floor(fyCoord)), 0), rows - 1)
+        let by1 = min(rows - 1, by0 + 1)
+        let wy = clamp(fyCoord - Double(by0), 0.0, 1.0)
+        let iwy = 1.0 - wy
+        let rowOff = dy * outW
+
+        for dx in 0..<outW {
+          let fxCoord = ((Double(dx) + 0.5) / bandW) - 0.5
+          let bx0 = min(max(Int(floor(fxCoord)), 0), cols - 1)
+          let bx1 = min(cols - 1, bx0 + 1)
+          let wx = clamp(fxCoord - Double(bx0), 0.0, 1.0)
+          let iwx = 1.0 - wx
+
+          let i00 = by0 * cols + bx0
+          let i10 = by0 * cols + bx1
+          let i01 = by1 * cols + bx0
+          let i11 = by1 * cols + bx1
+
+          let localLow =
+            (tileLows[i00] * iwx + tileLows[i10] * wx) * iwy +
+            (tileLows[i01] * iwx + tileLows[i11] * wx) * wy
+          let localHigh =
+            (tileHighs[i00] * iwx + tileHighs[i10] * wx) * iwy +
+            (tileHighs[i01] * iwx + tileHighs[i11] * wx) * wy
+
+          let localSpan = max(16.0, localHigh - localLow)
+          let v = min(
+            max(Int((((Double(oriented[rowOff + dx]) - localLow) * 255.0) / localSpan).rounded()), 0),
+            255
+          )
+          pixels[rowOff + dx] = UInt8(v)
+        }
+      }
     }
 
     let data = Data(pixels) as CFData

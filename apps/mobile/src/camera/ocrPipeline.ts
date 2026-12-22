@@ -9,6 +9,7 @@
 import {
   MultiFrameVoter,
   ScryfallRateLimitError,
+  normalizeCollectorNumber,
   normalizeOcrTitle,
   parseCollectorStrip,
   rankTitleCandidates,
@@ -54,6 +55,24 @@ export interface ScanCardDispatchInput {
   liveMatch?: ScryfallLiveCard;
 }
 
+export interface RefinePrintingDispatchInput {
+  scryfallId: string;
+  oracleId: string;
+  itemKey?: string;
+  language?: string;
+}
+
+export interface PendingCollectorRefineState {
+  oracleId: string;
+  scryfallId: string;
+  itemKey: string | null;
+  expiresAtMs: number;
+  attemptsRemaining: number;
+}
+
+export const DEFAULT_COLLECTOR_REFINE_WINDOW_MS = 1500;
+export const DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS = 2;
+
 export interface OcrPipelineDeps {
   catalogQueries: Pick<
     CatalogQueries,
@@ -65,6 +84,12 @@ export interface OcrPipelineDeps {
   >;
   /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
   scanCard: (input: ScanCardDispatchInput) => ScanStateItem | null;
+  /**
+   * Optional in-place printing refinement handler (`CHANGE_PRINTING` with preserved dedup latch)
+   * called when a subsequent steady frame reads an exact `(setCode, collectorNorm)` after a
+   * `canonical_fallback` title commit on a multi-printing card.
+   */
+  refinePrinting?: (input: RefinePrintingDispatchInput) => ScanStateItem | null;
   /** Optional Live Scryfall client for Live mode / automatic fallback scanning. */
   scryfallClient?: Pick<ScryfallLiveClient, 'lookupSetCollector' | 'lookupNamed'>;
   /** Minimum interval in ms between live Scryfall OCR lookups (defaults to 500 ms = 2 req/s). */
@@ -86,6 +111,7 @@ export interface OcrPipelineState {
   voter: MultiFrameVoter;
   dedupLatch: CardDedupLatch;
   gateConfig: FrameGateConfig;
+  pendingCollectorRefine?: PendingCollectorRefineState | null;
   lastLiveLookupAtMs?: number;
   liveInFlight?: boolean;
   lastLiveDedupKey?: string | null;
@@ -116,6 +142,8 @@ export interface OcrFrameOutcome {
   candidatePrintings: Printing[];
   scannedItem: ScanStateItem | null;
   elapsedMs: number;
+  /** True when a canonical_fallback scan was refined in place via a subsequent collector strip read. */
+  refined?: boolean;
   /** Optional error message when a Live Scryfall lookup fails or is rate-limited. */
   liveError?: string | null;
   /** Tight card rectangle detected on a light background (e.g. white chute), when present. */
@@ -231,6 +259,7 @@ export function processOcrFrame(
     );
     if (latchCleared) {
       state.voter.reset();
+      state.pendingCollectorRefine = null;
     }
   }
 
@@ -246,6 +275,20 @@ export function processOcrFrame(
     if (autoCleared) {
       latchCleared = true;
       state.voter.reset();
+      state.pendingCollectorRefine = null;
+    }
+  }
+
+  // Expire any stale progressive collector refinement window
+  if (state.pendingCollectorRefine) {
+    const latched = state.dedupLatch.getLatched();
+    if (
+      !latched ||
+      latched.oracleId !== state.pendingCollectorRefine.oracleId ||
+      timestampMs > state.pendingCollectorRefine.expiresAtMs ||
+      state.pendingCollectorRefine.attemptsRemaining <= 0
+    ) {
+      state.pendingCollectorRefine = null;
     }
   }
 
@@ -292,6 +335,13 @@ export function processOcrFrame(
   const rawBottom = frameResult.bottomText.trim();
   const rawCandidateLines = frameResult.candidateLines ?? [];
   if (frameResult.ocrSkipped || (!rawTitle && !rawBottom && rawCandidateLines.length === 0)) {
+    // Only consume a refinement attempt on an actual non-skipped OCR pass
+    if (!frameResult.ocrSkipped && state.pendingCollectorRefine) {
+      state.pendingCollectorRefine.attemptsRemaining -= 1;
+      if (state.pendingCollectorRefine.attemptsRemaining <= 0) {
+        state.pendingCollectorRefine = null;
+      }
+    }
     return {
       status: 'empty_ocr',
       gate,
@@ -333,6 +383,97 @@ export function processOcrFrame(
 
   let effectiveRawTitle = orderedLines[0] ?? rawTitle;
   let normalizedTitle = normalizeOcrTitle(effectiveRawTitle);
+
+  // 5b. Progressive Printing Refinement:
+  // If the previous frame committed on an exact title without a collector strip
+  // (`canonical_fallback` on a multi-printing card), and this next steady pass reads a valid
+  // `(setCode, collectorNorm)` belonging to the SAME latched `oracleId`, refine the focused
+  // item in place (`CHANGE_PRINTING`, zero duplicate copy added!).
+  if (
+    state.pendingCollectorRefine &&
+    parsedCollector?.setCode &&
+    parsedCollector?.collectorNorm
+  ) {
+    const pending = state.pendingCollectorRefine;
+    const targetSet = parsedCollector.setCode.toLowerCase();
+    const targetCol = normalizeCollectorNumber(parsedCollector.collectorNorm);
+
+    let exactPrinting = deps.catalogQueries.findPrintingBySetAndCollector(
+      targetSet,
+      targetCol,
+    );
+    if (!exactPrinting || exactPrinting.oracleId !== pending.oracleId) {
+      const oraclePrintings = deps.catalogQueries.findPrintingsForOracle(pending.oracleId);
+      exactPrinting =
+        oraclePrintings.find(
+          (p) =>
+            p.setCode.toLowerCase() === targetSet &&
+            normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
+        ) ?? null;
+    }
+
+    if (exactPrinting && exactPrinting.oracleId === pending.oracleId) {
+      state.pendingCollectorRefine = null;
+      state.voter.reset();
+
+      if (exactPrinting.scryfallId === pending.scryfallId) {
+        state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+        return {
+          status: 'deduped',
+          gate,
+          latchCleared,
+          normalizedTitle,
+          parsedCollector,
+          voteDecision: null,
+          oracleId: pending.oracleId,
+          scryfallId: exactPrinting.scryfallId,
+          printing: exactPrinting,
+          matchSource: 'exact_printing',
+          needsDisambiguation: false,
+          candidatePrintings: [exactPrinting],
+          scannedItem: null,
+          elapsedMs: Date.now() - startMs,
+          detectedCardRect,
+        };
+      }
+
+      const refinedItem = deps.refinePrinting
+        ? deps.refinePrinting({
+            scryfallId: exactPrinting.scryfallId,
+            oracleId: pending.oracleId,
+            itemKey: pending.itemKey ?? undefined,
+            language: parsedCollector.language ?? undefined,
+          })
+        : null;
+
+      state.dedupLatch.latch(
+        pending.oracleId,
+        exactPrinting.collectorNorm,
+        frameResult.lumaSignature,
+        timestampMs,
+      );
+
+      return {
+        status: 'matched',
+        refined: true,
+        gate,
+        latchCleared,
+        normalizedTitle,
+        parsedCollector,
+        voteDecision: null,
+        oracleId: pending.oracleId,
+        scryfallId: exactPrinting.scryfallId,
+        printing: exactPrinting,
+        matchSource: 'exact_printing',
+        needsDisambiguation: false,
+        candidatePrintings: [exactPrinting],
+        scannedItem: refinedItem,
+        elapsedMs: Date.now() - startMs,
+        detectedCardRect,
+      };
+    }
+  }
+
   let candidates = lookupOracleCandidatesForOcr(
     normalizedTitle,
     parsedCollector,
@@ -397,6 +538,12 @@ export function processOcrFrame(
 
   if (voteDecision.status === 'rejected' || !voteDecision.winner) {
     state.voter.reset();
+    if (state.pendingCollectorRefine) {
+      state.pendingCollectorRefine.attemptsRemaining -= 1;
+      if (state.pendingCollectorRefine.attemptsRemaining <= 0) {
+        state.pendingCollectorRefine = null;
+      }
+    }
     return {
       status: 'no_match',
       gate,
@@ -429,6 +576,12 @@ export function processOcrFrame(
   ) {
     state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
     state.voter.reset();
+    if (state.pendingCollectorRefine && state.pendingCollectorRefine.oracleId === winner.oracleId) {
+      state.pendingCollectorRefine.attemptsRemaining -= 1;
+      if (state.pendingCollectorRefine.attemptsRemaining <= 0) {
+        state.pendingCollectorRefine = null;
+      }
+    }
     return {
       status: 'deduped',
       gate,
@@ -481,6 +634,23 @@ export function processOcrFrame(
     language: bestCollector?.language ?? 'en',
     scannedAt: new Date(timestampMs).toISOString(),
   });
+
+  // Arm brief progressive collector-strip refinement when committing on title-only canonical fallback
+  if (
+    selected.matchSource === 'canonical_fallback' &&
+    printings.length > 1 &&
+    deps.refinePrinting
+  ) {
+    state.pendingCollectorRefine = {
+      oracleId: winner.oracleId,
+      scryfallId: resolvedScryfallId,
+      itemKey: scannedItem?.key ?? null,
+      expiresAtMs: timestampMs + DEFAULT_COLLECTOR_REFINE_WINDOW_MS,
+      attemptsRemaining: DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
+    };
+  } else {
+    state.pendingCollectorRefine = null;
+  }
 
   return {
     status: 'matched',
@@ -928,6 +1098,7 @@ export class CardOcrPipeline {
         sameCardCooldownMs: options.sameCardCooldownMs,
       }),
       gateConfig: options.gateConfig ?? {},
+      pendingCollectorRefine: null,
       lastLiveLookupAtMs: -Infinity,
       liveInFlight: false,
       lastLiveDedupKey: null,
@@ -958,6 +1129,7 @@ export class CardOcrPipeline {
   clearLatch(reason: DedupLatchClearReason = 'manual_tap'): void {
     this.state.dedupLatch.clear(reason);
     this.state.voter.reset();
+    this.state.pendingCollectorRefine = null;
     this.state.lastLiveDedupKey = null;
     this.state.lastLiveNormalizedTitle = null;
   }
@@ -967,6 +1139,7 @@ export class CardOcrPipeline {
     this.state.prevSignature = null;
     this.state.dedupLatch.clear('session_reset');
     this.state.voter.reset();
+    this.state.pendingCollectorRefine = null;
     this.state.lastLiveLookupAtMs = -Infinity;
     this.state.liveInFlight = false;
     this.state.lastLiveDedupKey = null;
@@ -980,6 +1153,20 @@ export class CardOcrPipeline {
 
   getLatchedSignature(): number[] | null {
     return this.state.dedupLatch.getLatchedSignature();
+  }
+
+  isPendingCollectorRefinement(nowMs?: number): boolean {
+    const pending = this.state.pendingCollectorRefine;
+    if (!pending) return false;
+    const latched = this.state.dedupLatch.getLatched();
+    if (!latched || latched.oracleId !== pending.oracleId) return false;
+    if (pending.attemptsRemaining <= 0) return false;
+    if (nowMs !== undefined && nowMs > pending.expiresAtMs) return false;
+    return true;
+  }
+
+  getPendingCollectorRefineOracleId(): string | null {
+    return this.state.pendingCollectorRefine?.oracleId ?? null;
   }
 
   getState(): Readonly<OcrPipelineState> {

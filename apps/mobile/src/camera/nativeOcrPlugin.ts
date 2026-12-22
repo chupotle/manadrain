@@ -44,12 +44,12 @@ export const FULL_CARD_OCR_REGION: NormalizedCardRect = {
   height: 1.0,
 };
 
-/** Generous lower-half dark-inverted collector OCR crop (Task B, always inverted). */
+/** Sharper high-res bottom-left dark-inverted collector OCR crop (Task B, always inverted + 2x upscale). */
 export const COLLECTOR_OCR_REGION: NormalizedCardRect = {
   x: 0.0,
-  y: 0.45,
-  width: 1.0,
-  height: 0.55,
+  y: 0.58,
+  width: 0.65,
+  height: 0.4,
 };
 
 /** Async dark-borderless title fallback crop (inverted) when Task A finds no candidate lines. */
@@ -94,6 +94,8 @@ export interface NativeOcrCallOptions {
   isLatched?: boolean;
   latchedSignature?: readonly number[] | null;
   wakeOcrDelta?: number;
+  /** Keep native OCR awake briefly while latched to refine a canonical_fallback commit via collector strip. */
+  pendingRefine?: boolean;
 }
 
 export interface NativeOcrFrameResult {
@@ -308,6 +310,7 @@ export function callNativeScanCardRois(
     ocrTimeoutMs: options.ocrTimeoutMs ?? 220,
     isLatched: Boolean(options.isLatched),
     wakeOcrDelta: options.wakeOcrDelta ?? 0.07,
+    pendingRefine: Boolean(options.pendingRefine),
   };
 
   // Copy into a plain JS array so react-native-worklets-core SharedValue C++ Proxy

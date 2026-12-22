@@ -84,7 +84,10 @@ export function ScannerUtilityPill({
   const recomputeTotal = useScanSessionStore((s) => s.recomputeTotal);
 
   const hasActiveLocks = foilLock || setLockCodes.length > 0 || !quickMode;
-  const hasMultipleCameras = availableCameras.length > 1;
+  const rearCameras = availableCameras.filter(
+    (cam) => cam.position === 'back' || cam.position === 'external',
+  );
+  const hasMultipleCameras = rearCameras.length > 1;
 
   const toggleSetLockChip = (code: string) => {
     const lower = code.toLowerCase();
@@ -128,10 +131,10 @@ export function ScannerUtilityPill({
             <Pressable
               style={({ pressed }) => [styles.pillBtn, pressed && styles.pillBtnPressed]}
               onPress={onCycleCamera}
-              accessibilityLabel="Switch camera lens"
+              accessibilityLabel="Switch rear camera lens"
             >
               <Ionicons
-                name="camera-reverse-outline"
+                name="aperture-outline"
                 size={20}
                 color={colors.textPrimary}
               />
@@ -223,7 +226,7 @@ export function ScannerUtilityPill({
                       </Text>
                     </Pressable>
 
-                    {availableCameras.map((cam) => {
+                    {rearCameras.map((cam) => {
                       const isSelected = preferredCameraId === cam.id;
                       const isRunningAuto =
                         preferredCameraId === null && activeCameraId === cam.id;

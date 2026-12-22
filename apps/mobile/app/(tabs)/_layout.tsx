@@ -5,6 +5,7 @@ import { colors } from '../../src/theme';
 export default function TabsLayout() {
   return (
     <Tabs
+      initialRouteName="search"
       screenOptions={{
         headerStyle: { backgroundColor: colors.surface },
         headerTintColor: colors.textPrimary,
@@ -17,16 +18,6 @@ export default function TabsLayout() {
         tabBarInactiveTintColor: colors.textMuted,
       }}
     >
-      <Tabs.Screen
-        name="scan"
-        options={{
-          title: 'Scan',
-          headerShown: false,
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="scan-outline" size={size} color={color} />
-          ),
-        }}
-      />
       <Tabs.Screen
         name="search"
         options={{
@@ -60,6 +51,16 @@ export default function TabsLayout() {
           title: 'Settings',
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="settings-outline" size={size} color={color} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="scan"
+        options={{
+          title: 'Scan',
+          headerShown: false,
+          tabBarIcon: ({ color, size }) => (
+            <Ionicons name="scan-outline" size={size} color={color} />
           ),
         }}
       />

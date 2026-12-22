@@ -417,6 +417,10 @@ export type ScanStateAction =
       finishesMask: number;
       language?: string;
       updatedSignals: FlagSignals;
+      /** Keep Stage 0 dedup latch active (used for progressive collector-strip refinement). */
+      preserveDedupLatch?: boolean;
+      /** When true and existing quantity > 1, refine only 1 newly scanned copy instead of the whole stack. */
+      splitSingleCopy?: boolean;
     }
   | {
       type: 'SELECT_ITEM';

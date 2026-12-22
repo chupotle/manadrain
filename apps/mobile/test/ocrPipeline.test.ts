@@ -14,10 +14,12 @@ import {
 import {
   CardDedupLatch,
   CardOcrPipeline,
+  DEFAULT_MOTION_WAKE_RETRY_PASSES,
   DEFAULT_REMOVAL_DEBOUNCE_MS,
   DEFAULT_REMOVAL_DELTA_THRESHOLD,
   DEFAULT_SAME_CARD_COOLDOWN_MS,
   DEFAULT_WAKE_OCR_DELTA,
+  NativeMotionWakeTracker,
   callNativeScanCardRois,
   coerceNativeOcrResult,
   computeSignatureDelta,
@@ -28,8 +30,10 @@ import {
   getNextCameraDeviceId,
   hasCardRectChangedSignificantly,
   insetCardRect,
+  isScannerCameraDevice,
   resetNativeOcrPluginCache,
   resolveSelectedCameraDevice,
+  sortCameraDevicesForSelection,
   type CameraDeviceLike,
   type NativeOcrFrameResult,
 } from '../src/camera';
@@ -256,6 +260,134 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         null,
         '2026-12-22T00:00:00.000Z',
       );
+
+    // Seed Agent Phil Coulson (regular MSH #112 + extended-art MSH #402) & Forensic Gadgeteer.
+    // Intentionally set canonical_scryfall_id to extended-art #402 to verify selectPrinting still
+    // defaults to regular #112 until Frame 2 reads `R 0402 / MSH · EN`!
+    rawCatalog
+      .prepare(
+        `INSERT INTO oracle_cards (
+          id, oracle_id, canonical_scryfall_id, name, front_name, name_norm,
+          layout, edhrec_slug, edhrec_rank, global_num_decks, global_potential_decks,
+          global_playrate_pct, salt, color_identity, type_line, mana_cost,
+          is_legal_commander, pair_role
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        101,
+        'orc-agent-coulson',
+        'sf-coulson-msh-402',
+        'Agent Phil Coulson',
+        'Agent Phil Coulson',
+        'agent phil coulson',
+        'normal',
+        'agent-phil-coulson',
+        4500,
+        'WU',
+        'Legendary Creature — Human Advisor',
+        '{1}{W}{U}',
+        1,
+        'none',
+      );
+    rawCatalog
+      .prepare(
+        `INSERT INTO oracle_cards (
+          id, oracle_id, canonical_scryfall_id, name, front_name, name_norm,
+          layout, edhrec_slug, edhrec_rank, global_num_decks, global_potential_decks,
+          global_playrate_pct, salt, color_identity, type_line, mana_cost,
+          is_legal_commander, pair_role
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        102,
+        'orc-forensic-gadgeteer',
+        'sf-gadgeteer-mkm-57',
+        'Forensic Gadgeteer',
+        'Forensic Gadgeteer',
+        'forensic gadgeteer',
+        'normal',
+        'forensic-gadgeteer',
+        2100,
+        'U',
+        'Creature — Vedalken Artificer Detective',
+        '{2}{U}',
+        0,
+        'none',
+      );
+    const insertPrintingStmt = rawCatalog.prepare(
+      `INSERT INTO printings (
+        scryfall_id, oracle_id, set_code, set_name, collector_number, collector_norm,
+        released_at, rarity, finishes_mask, border_color, frame_effects, promo_types,
+        tcgplayer_id, tcgplayer_etched_id, cardmarket_id, image_small, image_normal
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertPrintingStmt.run(
+      'sf-coulson-msh-112',
+      'orc-agent-coulson',
+      'msh',
+      'Marvel Super Heroes',
+      '112',
+      '112',
+      '2026-06-15',
+      'rare',
+      FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      'black',
+      null,
+      null,
+      700112,
+      null,
+      900112,
+      null,
+      null,
+    );
+    insertPrintingStmt.run(
+      'sf-coulson-msh-402',
+      'orc-agent-coulson',
+      'msh',
+      'Marvel Super Heroes',
+      '402',
+      '402',
+      '2026-06-15',
+      'rare',
+      FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      'black',
+      'extendedart',
+      'boosterfun',
+      700402,
+      null,
+      900402,
+      null,
+      null,
+    );
+    insertPrintingStmt.run(
+      'sf-gadgeteer-mkm-57',
+      'orc-forensic-gadgeteer',
+      'mkm',
+      'Murders at Karlov Manor',
+      '57',
+      '57',
+      '2024-02-09',
+      'rare',
+      FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      'black',
+      null,
+      null,
+      599057,
+      null,
+      899057,
+      null,
+      null,
+    );
+    const insertPriceStmt = rawCatalog.prepare(
+      `INSERT INTO prices (
+        scryfall_id, provider, finish, currency, market_cents, low_cents,
+        buylist_cents, buylist_qty, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertPriceStmt.run('sf-coulson-msh-112', 'tcgplayer', 'nonfoil', 'USD', 45, 30, null, null, '2026-12-22T00:00:00.000Z');
+    insertPriceStmt.run('sf-coulson-msh-402', 'tcgplayer', 'nonfoil', 'USD', 850, 720, null, null, '2026-12-22T00:00:00.000Z');
+    insertPriceStmt.run('sf-gadgeteer-mkm-57', 'tcgplayer', 'nonfoil', 'USD', 90, 65, null, null, '2026-12-22T00:00:00.000Z');
+    rawCatalog.exec(`INSERT INTO oracle_cards_fts(oracle_cards_fts) VALUES ('rebuild');`);
     rawCatalog.close();
 
     playedAudio = [];
@@ -362,6 +494,13 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     return new CardOcrPipeline({
       catalogQueries,
       scanCard: (input) => useScanSessionStore.getState().scanCard(input),
+      refinePrinting: (input) =>
+        useScanSessionStore.getState().changePrinting(
+          input.scryfallId,
+          input.itemKey,
+          input.language,
+          { preserveDedupLatch: true, splitSingleCopy: true },
+        ),
       getSetLockCodes: () => useScanSessionStore.getState().setLockCodes,
       getQuickMode: () => useSettingsStore.getState().quickMode,
       getClearDedupLatchFlag: () => useScanSessionStore.getState().machine.clearDedupLatch,
@@ -1059,6 +1198,195 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(partialRes.voteDecision?.reason).toBe('fast_commit');
     expect(partialRes.voteDecision?.framesSeen).toBe(1);
   });
+
+  it('progressively refines focused item in place (CHANGE_PRINTING, zero duplicate copy) when Frame 1 commits regular printing on exact title and Frame 2 reads R 0402 / MSH · EN', () => {
+    const pipeline = createBoundPipeline();
+    const cardSig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
+
+    // Frame 1: exact title read (`Agent Phil Coulson`) with missing collector strip.
+    // Even though catalog canonical_scryfall_id was extended-art #402, selectPrinting prefers regular #112!
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Agent Phil Coulson',
+        bottomText: '',
+        titleConfidence: 0.96,
+        lumaSignature: cardSig,
+        timestampMs: 6000,
+        asyncResult: true,
+      }),
+    );
+
+    expect(f1.status).toBe('matched');
+    expect(f1.oracleId).toBe('orc-agent-coulson');
+    expect(f1.scryfallId).toBe('sf-coulson-msh-112');
+    expect(f1.matchSource).toBe('canonical_fallback');
+    expect(f1.scannedItem?.quantity).toBe(1);
+    expect(f1.scannedItem?.priceCents).toBe(45);
+    expect(f1.scannedItem?.triageBucket).toBe('bulk');
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(6100)).toBe(true);
+    expect(pipeline.getPendingCollectorRefineOracleId()).toBe('orc-agent-coulson');
+
+    // Frame 2 (200 ms later): next steady async OCR pass reads `R 0402\nMSH · EN`
+    // Refines the focused item IN PLACE to Extended Art `MSH #402` ($8.50 -> SELL) with ZERO duplicate copy!
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Agent Phil Coulson',
+        bottomText: 'R 0402\nMSH · EN',
+        titleConfidence: 0.95,
+        bottomConfidence: 0.94,
+        lumaSignature: cardSig,
+        timestampMs: 6200,
+        asyncResult: true,
+      }),
+    );
+
+    expect(f2.status).toBe('matched');
+    expect(f2.refined).toBe(true);
+    expect(f2.scryfallId).toBe('sf-coulson-msh-402');
+    expect(f2.matchSource).toBe('exact_printing');
+    expect(f2.scannedItem?.setCode).toBe('msh');
+    expect(f2.scannedItem?.collectorNumber).toBe('402');
+    expect(f2.scannedItem?.quantity).toBe(1);
+    expect(f2.scannedItem?.priceCents).toBe(850);
+    expect(f2.scannedItem?.triageBucket).toBe('sell');
+
+    // Verify session has ONLY 1 copy total (zero duplicate!) and dedup latch stayed active!
+    const items = useScanSessionStore.getState().getItems();
+    expect(items).toHaveLength(1);
+    expect(items[0]?.scryfallId).toBe('sf-coulson-msh-402');
+    expect(items[0]?.quantity).toBe(1);
+    expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(false);
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(6250)).toBe(false);
+
+    // Subsequent identical frame while still holding the card is cleanly deduped
+    const f3 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Agent Phil Coulson',
+        bottomText: 'R 0402\nMSH · EN',
+        lumaSignature: cardSig,
+        timestampMs: 6400,
+        asyncResult: true,
+      }),
+    );
+    expect(f3.status).toBe('deduped');
+    expect(useScanSessionStore.getState().getItems()[0]?.quantity).toBe(1);
+  });
+
+  it('recovers from 1 blurry/empty settling frame after a similar-color card swap via motionWakeRetriesRemaining (3 passes)', () => {
+    const pipeline = createBoundPipeline();
+    const wakeTracker = new NativeMotionWakeTracker();
+    expect(DEFAULT_MOTION_WAKE_RETRY_PASSES).toBe(3);
+
+    // Structured signatures for two similar-color blue/white cards (correlation delta < 0.07 wakeOcrDelta)
+    const sigGadgeteer = Array.from({ length: 64 }, (_, i) => Math.sin(i * 0.35));
+    const sigSwapMotion = Array.from({ length: 64 }, (_, i) => Math.cos(i * 0.72));
+    const sigCoulsonSimilar = Array.from(
+      { length: 64 },
+      (_, i) => Math.sin(i * 0.35) + (i % 7 === 0 ? 0.25 : 0),
+    );
+    // Confirm the two cards are visually similar enough that static sigDelta alone wouldn't wake OCR
+    expect(computeSignatureDelta(sigGadgeteer, sigCoulsonSimilar)).toBeLessThan(
+      DEFAULT_WAKE_OCR_DELTA,
+    );
+
+    // 1. Scan and latch Card 1 (`Forensic Gadgeteer`)
+    const g1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Forensic Gadgeteer',
+        bottomText: 'R 0057 MKM · EN',
+        lumaSignature: sigGadgeteer,
+        timestampMs: 7000,
+        asyncResult: true,
+      }),
+    );
+    expect(g1.status).toBe('matched');
+    expect(g1.oracleId).toBe('orc-forensic-gadgeteer');
+    expect(pipeline.isLatched()).toBe(true);
+
+    // Steady frame while latched -> idle (0 retries)
+    const steady1 = wakeTracker.evaluateFrame({
+      isLatched: pipeline.isLatched(),
+      latchedSignature: pipeline.getLatchedSignature(),
+      currSignature: sigGadgeteer,
+    });
+    expect(steady1.latchedIdle).toBe(true);
+    expect(steady1.motionWakeRetriesRemaining).toBe(0);
+
+    // 2. Hand swaps Forensic Gadgeteer -> Agent Phil Coulson (motion spike arms 3 retries)
+    const spike = wakeTracker.evaluateFrame({
+      isLatched: pipeline.isLatched(),
+      latchedSignature: pipeline.getLatchedSignature(),
+      currSignature: sigSwapMotion,
+    });
+    expect(spike.motionDelta).toBeGreaterThanOrEqual(0.055);
+    expect(spike.motionWakeRetriesRemaining).toBe(3);
+
+    // 3. New card lands & settles (first frame after motion spike -> wait for low inter-frame delta)
+    wakeTracker.evaluateFrame({
+      isLatched: pipeline.isLatched(),
+      latchedSignature: pipeline.getLatchedSignature(),
+      currSignature: sigCoulsonSimilar,
+    });
+    const settlePass1 = wakeTracker.evaluateFrame({
+      isLatched: pipeline.isLatched(),
+      latchedSignature: pipeline.getLatchedSignature(),
+      currSignature: sigCoulsonSimilar,
+    });
+    expect(settlePass1.wakeFromMotionSettled).toBe(true);
+    expect(settlePass1.latchedIdle).toBe(false);
+    wakeTracker.consumeRetryOnLaunch(settlePass1.wakeFromMotionSettled);
+    expect(wakeTracker.getRetriesRemaining()).toBe(2);
+
+    // Async OCR pass #1 returns blurry/empty text -> pipeline stays latched on old card
+    const blurryPass1 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        lumaSignature: sigCoulsonSimilar,
+        timestampMs: 7300,
+        asyncResult: true,
+      }),
+    );
+    expect(blurryPass1.status).toBe('empty_ocr');
+    expect(pipeline.isLatched()).toBe(true);
+
+    // 4. Next steady frame STILL wakes OCR because motionWakeRetriesRemaining == 2 (NOT stuck!)
+    const settlePass2 = wakeTracker.evaluateFrame({
+      isLatched: pipeline.isLatched(),
+      latchedSignature: pipeline.getLatchedSignature(),
+      currSignature: sigCoulsonSimilar,
+    });
+    expect(settlePass2.wakeFromMotionSettled).toBe(true);
+    expect(settlePass2.latchedIdle).toBe(false);
+    wakeTracker.consumeRetryOnLaunch(settlePass2.wakeFromMotionSettled);
+    expect(wakeTracker.getRetriesRemaining()).toBe(1);
+
+    // Async OCR pass #2 reads `Agent Phil Coulson` cleanly and commits!
+    const sharpPass2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Agent Phil Coulson',
+        bottomText: 'R 0402\nMSH · EN',
+        lumaSignature: sigCoulsonSimilar,
+        timestampMs: 7450,
+        asyncResult: true,
+      }),
+    );
+    expect(sharpPass2.status).toBe('matched');
+    expect(sharpPass2.oracleId).toBe('orc-agent-coulson');
+    expect(sharpPass2.scryfallId).toBe('sf-coulson-msh-402');
+
+    // 5. Because latchedSignature changed to the new committed card, retries immediately reset to 0!
+    const postCommit = wakeTracker.evaluateFrame({
+      isLatched: pipeline.isLatched(),
+      latchedSignature: pipeline.getLatchedSignature(),
+      currSignature: sigCoulsonSimilar,
+    });
+    expect(postCommit.latchedChanged).toBe(true);
+    expect(postCommit.motionWakeRetriesRemaining).toBe(0);
+    expect(postCommit.latchedIdle).toBe(true);
+  });
 });
 
 describe('Multi-camera lens labeling, selection & cycling helpers', () => {
@@ -1123,13 +1451,13 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
     },
   ];
 
-  it('formats friendly camera labels including Multi-Cam, close-focus hints, and name fallback', () => {
-    expect(formatCameraDeviceLabel(singleCamera[0]!)).toBe('Back · Wide');
-    expect(formatCameraDeviceLabel(multiLensAndroid[4]!)).toBe('Back · Multi-Cam');
+  it('formats concise rear lens labels without redundant Back prefix and retains External prefix', () => {
+    expect(formatCameraDeviceLabel(singleCamera[0]!)).toBe('Wide');
+    expect(formatCameraDeviceLabel(multiLensAndroid[4]!)).toBe('Multi-Cam');
     expect(formatCameraDeviceLabel(multiLensAndroid[2]!)).toBe(
-      'Back · Ultra-Wide · Close Focus (4cm)',
+      'Ultra-Wide · Close Focus (4cm)',
     );
-    expect(formatCameraDeviceLabel(multiLensAndroid[1]!)).toBe('Back · Telephoto (25cm)');
+    expect(formatCameraDeviceLabel(multiLensAndroid[1]!)).toBe('Telephoto (25cm)');
     expect(formatCameraDeviceLabel(multiLensAndroid[0]!)).toBe('Front · Wide');
     expect(
       formatCameraDeviceLabel({
@@ -1142,26 +1470,40 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
     expect(
       formatCameraDeviceLabel({
         id: 'legacy-back',
-        name: 'Back Macro Sensor',
+        name: 'Macro',
         position: 'back',
         physicalDevices: [],
       }),
-    ).toBe('Back Macro Sensor');
+    ).toBe('Macro');
   });
 
-  it('resolves saved preferred camera ID and falls back cleanly when missing or on single-camera phones', () => {
+  it('excludes front selfie cameras and falls back to default back camera if preferredCameraId was a front camera', () => {
     const fallbackBack = multiLensAndroid[3]!;
+
+    expect(isScannerCameraDevice(multiLensAndroid[0]!)).toBe(false);
+    expect(isScannerCameraDevice(multiLensAndroid[1]!)).toBe(true);
+    expect(sortCameraDevicesForSelection(multiLensAndroid).map((d) => d.id)).toEqual([
+      'back-multi',
+      'back-wide',
+      'back-uw',
+      'back-tele',
+    ]);
+
+    // Single rear camera + front camera phone -> only 1 scanner camera (no switch button shown!)
+    const oneRearOneFront = [singleCamera[0]!, multiLensAndroid[0]!];
+    expect(sortCameraDevicesForSelection(oneRearOneFront)).toHaveLength(1);
 
     // Single camera phone
     expect(resolveSelectedCameraDevice(singleCamera, null, singleCamera[0])?.id).toBe('0');
     expect(resolveSelectedCameraDevice(singleCamera, 'missing-id', singleCamera[0])?.id).toBe('0');
 
-    // Exact saved ID match on multi-lens phone
+    // Exact saved rear ID match on multi-lens phone
     expect(resolveSelectedCameraDevice(multiLensAndroid, 'back-uw', fallbackBack)?.id).toBe(
       'back-uw',
     );
+    // Previously saved front camera ID MUST NOT be selected -> falls back to default back camera!
     expect(resolveSelectedCameraDevice(multiLensAndroid, 'front-1', fallbackBack)?.id).toBe(
-      'front-1',
+      'back-wide',
     );
 
     // Null or missing saved ID falls back to fallbackBackDevice, then first back device
@@ -1176,14 +1518,14 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
     );
   });
 
-  it('cycles back lenses first, then front, and wraps cleanly', () => {
+  it('cycles strictly through rear/external lenses (excluding front camera) and wraps cleanly', () => {
     expect(getNextCameraDeviceId([], null)).toBeNull();
     expect(getNextCameraDeviceId(singleCamera, '0')).toBe('0');
 
-    // Expected sorted order: back-multi -> back-wide -> back-uw -> back-tele -> front-1 -> wrap
+    // Expected sorted order: back-multi -> back-wide -> back-uw -> back-tele -> wrap (NO front-1!)
     const order: string[] = [];
     let current: string | null = 'back-multi';
-    for (let i = 0; i < multiLensAndroid.length; i++) {
+    for (let i = 0; i < 4; i++) {
       current = getNextCameraDeviceId(multiLensAndroid, current);
       order.push(current!);
     }
@@ -1191,7 +1533,6 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
       'back-wide',
       'back-uw',
       'back-tele',
-      'front-1',
       'back-multi',
     ]);
   });

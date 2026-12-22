@@ -28,6 +28,7 @@ import {
   fetchManaPoolPrices,
   fetchMtgjsonPrices,
   fetchScryfallBulkMetadata,
+  isBetterCanonical,
   MANAPOOL_PRICES_SINGLES_URL,
   MTGJSON_ALL_PRICES_TODAY_URL,
   MTGJSON_CARD_IDENTIFIERS_CSV_URL,
@@ -35,6 +36,7 @@ import {
   SCRYFALL_BULK_DATA_URL,
   stripManaPoolBuyerFee,
   verifySnapshot,
+  type CanonicalPrintingCandidate,
   type FetchFn,
   type RawScryfallCard,
 } from '../src/index.js';
@@ -1294,5 +1296,78 @@ describe('End-to-End Catalog Snapshot ETL Pipeline + Verify + Benchmark', () => 
     expect(parsed.skipOverlays).toBe(true);
     expect(parsed.productionChecks).toBe(true);
     expect(parsed.downloadUrlBase).toBe('https://example.com/releases');
+  });
+
+  it('isBetterCanonical prefers regular black-border base-set printings over promo/serialized/borderless/extended-art variants', () => {
+    const base: CanonicalPrintingCandidate = {
+      scryfallId: 'zzzz-msh-57',
+      setCode: 'msh',
+      collectorNumber: '57',
+      collectorNorm: '57',
+      isDigital: false,
+      lang: 'en',
+      releasedAt: '2026-06-15',
+      finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    };
+    const extendedArt: CanonicalPrintingCandidate = {
+      ...base,
+      scryfallId: '0001-msh-402',
+      collectorNumber: '402',
+      collectorNorm: '402',
+      frameEffects: ['extendedart'],
+    };
+    const borderlessPromo: CanonicalPrintingCandidate = {
+      ...base,
+      scryfallId: '0002-msh-450',
+      collectorNumber: '450',
+      collectorNorm: '450',
+      borderColor: 'borderless',
+      promoTypes: ['boosterfun'],
+    };
+    const serializedPromo: CanonicalPrintingCandidate = {
+      ...base,
+      scryfallId: '0000-msh-510',
+      collectorNumber: '510',
+      collectorNorm: '510',
+      finishesMask: FINISH_MASK_FOIL,
+      borderColor: 'borderless',
+      frameEffects: ['showcase'],
+      promoTypes: ['serialized', 'textured'],
+    };
+    const newerPromo: CanonicalPrintingCandidate = {
+      ...base,
+      scryfallId: '0003-sld-999',
+      setCode: 'sld',
+      collectorNumber: '999',
+      collectorNorm: '999',
+      releasedAt: '2026-12-01',
+      borderColor: 'borderless',
+      promoTypes: ['boosterfun'],
+    };
+
+    expect(isBetterCanonical(base, extendedArt)).toBe(true);
+    expect(isBetterCanonical(extendedArt, base)).toBe(false);
+
+    expect(isBetterCanonical(base, borderlessPromo)).toBe(true);
+    expect(isBetterCanonical(borderlessPromo, base)).toBe(false);
+
+    expect(isBetterCanonical(base, serializedPromo)).toBe(true);
+    expect(isBetterCanonical(serializedPromo, base)).toBe(false);
+
+    expect(isBetterCanonical(base, newerPromo)).toBe(true);
+    expect(isBetterCanonical(newerPromo, base)).toBe(false);
+
+    // Same-set, same-tier tie breaks by lowest numeric collector number (#57 < #402)
+    const highCollectorRegular: CanonicalPrintingCandidate = {
+      ...base,
+      scryfallId: '0000-msh-402-plain',
+      collectorNumber: '402',
+      collectorNorm: '402',
+    };
+    expect(isBetterCanonical(base, highCollectorRegular)).toBe(true);
+    expect(isBetterCanonical(highCollectorRegular, base)).toBe(false);
   });
 });
