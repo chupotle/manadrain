@@ -6,6 +6,7 @@ import android.graphics.ImageFormat
 import android.media.Image
 import androidx.annotation.Keep
 import com.facebook.proguard.annotations.DoNotStrip
+import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -18,7 +19,9 @@ import com.mrousavy.camera.frameprocessors.FrameProcessorPlugin
 import com.mrousavy.camera.frameprocessors.VisionCameraProxy
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -28,13 +31,16 @@ import kotlin.math.roundToInt
  * - Computes `meanLuma`, `sharpness` (4-neighbor Laplacian variance), `glareRatio`
  *   (saturated pixel ratio >= 248), and an 8x8 downsampled `lumaSignature` inside
  *   the portrait card guide ROI with zero full-frame bitmap allocations.
+ * - Tracks previous frame luma signature natively to skip OCR during rapid hand motion
+ *   and skips OCR in `<1 ms` when holding a latched card whose signature delta stays
+ *   below `wakeOcrDelta`.
  *
- * Stage 1 (native dual-ROI crop + ML Kit):
- * - Only when sharpness/glare gates pass, crops ONLY the top title strip (~6%-16%
- *   of the card guide) and bottom collector strip (~88%-98% of the card guide)
- *   directly from the Y-plane into upright grayscale bitmaps, applies a fast
- *   local contrast stretch, and runs ML Kit Text Recognition synchronously on the
- *   VisionCamera background thread via `Tasks.await`.
+ * Stage 1 (native dual-ROI crop + concurrent ML Kit):
+ * - Only when motion/latch/sharpness/glare gates pass, crops ONLY the top title strip
+ *   (~6%-16% of the card guide) and bottom collector strip (~88%-98% of the card guide)
+ *   directly from the Y-plane into compact upright grayscale bitmaps (`<= 480 px` wide),
+ *   applies a fast local contrast stretch, and runs both ML Kit Text Recognition tasks
+ *   concurrently via `Tasks.whenAllComplete`.
  */
 @DoNotStrip
 @Keep
@@ -45,6 +51,9 @@ class ManadrainOcrFrameProcessorPlugin(
 
   private val recognizer: TextRecognizer =
     TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+  @Volatile
+  private var prevLumaSignature: List<Double>? = null
 
   private data class NormalizedRect(
     val x: Double,
@@ -116,10 +125,15 @@ class ManadrainOcrFrameProcessorPlugin(
 
     val minSharpness = readDouble(params, "minSharpness", 18.0)
     val maxGlareRatio = readDouble(params, "maxGlareRatio", 0.18)
+    val minMeanLuma = readDouble(params, "minMeanLuma", 12.0)
+    val maxMotionDelta = readDouble(params, "maxMotionDelta", 0.11)
     val runOcr = readBoolean(params, "runOcr", true)
     val skipOcrIfGated = readBoolean(params, "skipOcrIfGated", true)
     val enhanceContrast = readBoolean(params, "enhanceContrast", true)
     val timeoutMs = readDouble(params, "ocrTimeoutMs", 220.0).toLong().coerceIn(50L, 1000L)
+    val isLatched = readBoolean(params, "isLatched", false)
+    val wakeOcrDelta = readDouble(params, "wakeOcrDelta", 0.14)
+    val latchedSignature = readDoubleList(params, "latchedSignature")
 
     // Stage 0: Fast Y-plane luma, sharpness, glare, and 8x8 signature inside card guide
     val stats = computeYPlaneStats(
@@ -134,8 +148,28 @@ class ManadrainOcrFrameProcessorPlugin(
       cardRect = cardRect
     )
 
+    // Native frame-to-frame motion delta (skip bitmaps + ML Kit immediately when moving fast)
+    val motionDelta = computeSignatureDelta(prevLumaSignature, stats.lumaSignature)
+    if (stats.lumaSignature.isNotEmpty()) {
+      prevLumaSignature = stats.lumaSignature
+    }
+
+    // Native latched idle fast-skip (<1 ms, zero bitmap allocations, zero ML Kit calls)
+    val latchedIdle =
+      isLatched &&
+        latchedSignature != null &&
+        latchedSignature.isNotEmpty() &&
+        stats.lumaSignature.isNotEmpty() &&
+        computeSignatureDelta(latchedSignature, stats.lumaSignature) < wakeOcrDelta
+
     val gatedOut =
-      !runOcr || (skipOcrIfGated && (stats.sharpness < minSharpness || stats.glareRatio > maxGlareRatio))
+      !runOcr ||
+        latchedIdle ||
+        (skipOcrIfGated &&
+          (motionDelta > maxMotionDelta ||
+            stats.meanLuma < minMeanLuma ||
+            stats.sharpness < minSharpness ||
+            stats.glareRatio > maxGlareRatio))
 
     if (gatedOut) {
       return buildResultMap(
@@ -166,6 +200,8 @@ class ManadrainOcrFrameProcessorPlugin(
 
     var titleBitmap: Bitmap? = null
     var bottomBitmap: Bitmap? = null
+    var titleTask: Task<Text>? = null
+    var bottomTask: Task<Text>? = null
 
     try {
       titleBitmap = cropUprightGrayscaleBitmap(
@@ -178,7 +214,7 @@ class ManadrainOcrFrameProcessorPlugin(
         uprightWidth = uprightWidth,
         uprightHeight = uprightHeight,
         roi = titleRect,
-        maxTargetWidth = 640,
+        maxTargetWidth = 480,
         enhanceContrast = enhanceContrast
       )
 
@@ -192,12 +228,34 @@ class ManadrainOcrFrameProcessorPlugin(
         uprightWidth = uprightWidth,
         uprightHeight = uprightHeight,
         roi = bottomRect,
-        maxTargetWidth = 640,
+        maxTargetWidth = 480,
         enhanceContrast = enhanceContrast
       )
 
-      val titleOcr = recognizeBitmap(titleBitmap, timeoutMs)
-      val bottomOcr = recognizeBitmap(bottomBitmap, timeoutMs)
+      // Launch both ML Kit recognition tasks concurrently and await once
+      val tBmp = titleBitmap
+      if (tBmp != null && tBmp.width >= 8 && tBmp.height >= 8) {
+        titleTask = recognizer.process(InputImage.fromBitmap(tBmp, 0))
+      }
+      val bBmp = bottomBitmap
+      if (bBmp != null && bBmp.width >= 8 && bBmp.height >= 8) {
+        bottomTask = recognizer.process(InputImage.fromBitmap(bBmp, 0))
+      }
+
+      val pendingTasks = ArrayList<Task<*>>(2)
+      if (titleTask != null) pendingTasks.add(titleTask)
+      if (bottomTask != null) pendingTasks.add(bottomTask)
+
+      if (pendingTasks.isNotEmpty()) {
+        try {
+          Tasks.await(Tasks.whenAllComplete(pendingTasks), timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+          // Timed out or interrupted; read any completed strip below
+        }
+      }
+
+      val titleOcr = extractCompletedOcr(titleTask)
+      val bottomOcr = extractCompletedOcr(bottomTask)
 
       return buildResultMap(
         titleText = titleOcr.text,
@@ -209,18 +267,30 @@ class ManadrainOcrFrameProcessorPlugin(
         startNs = startNs
       )
     } finally {
-      titleBitmap?.recycle()
-      bottomBitmap?.recycle()
+      val tTask = titleTask
+      val tBmp = titleBitmap
+      if (tTask == null || tTask.isComplete) {
+        tBmp?.recycle()
+      } else if (tBmp != null) {
+        tTask.addOnCompleteListener { tBmp.recycle() }
+      }
+
+      val bTask = bottomTask
+      val bBmp = bottomBitmap
+      if (bTask == null || bTask.isComplete) {
+        bBmp?.recycle()
+      } else if (bBmp != null) {
+        bTask.addOnCompleteListener { bBmp.recycle() }
+      }
     }
   }
 
-  private fun recognizeBitmap(bitmap: Bitmap?, timeoutMs: Long): OcrStripResult {
-    if (bitmap == null || bitmap.width < 8 || bitmap.height < 8) {
+  private fun extractCompletedOcr(task: Task<Text>?): OcrStripResult {
+    if (task == null || !task.isSuccessful) {
       return OcrStripResult("", 0.0)
     }
     return try {
-      val inputImage = InputImage.fromBitmap(bitmap, 0)
-      val result: Text = Tasks.await(recognizer.process(inputImage), timeoutMs, TimeUnit.MILLISECONDS)
+      val result = task.result ?: return OcrStripResult("", 0.0)
       val rawText = result.text.trim()
       if (rawText.isEmpty()) {
         return OcrStripResult("", 0.0)
@@ -230,6 +300,41 @@ class ManadrainOcrFrameProcessorPlugin(
     } catch (_: Throwable) {
       OcrStripResult("", 0.0)
     }
+  }
+
+  private fun computeSignatureDelta(a: List<Double>?, b: List<Double>?): Double {
+    if (a == null || b == null) {
+      return 0.0
+    }
+    val len = min(a.size, b.size)
+    if (len == 0) {
+      return 0.0
+    }
+    var sum = 0.0
+    for (i in 0 until len) {
+      sum += abs(b[i] - a[i])
+    }
+    return sum / len.toDouble()
+  }
+
+  private fun readDoubleList(params: Map<String, Any>?, key: String): List<Double>? {
+    val raw = params?.get(key) ?: return null
+    if (raw is List<*>) {
+      if (raw.isEmpty()) return null
+      val out = ArrayList<Double>(raw.size)
+      for (item in raw) {
+        val value = (item as? Number)?.toDouble() ?: continue
+        if (value.isFinite()) {
+          out.add(value)
+        }
+      }
+      return if (out.isEmpty()) null else out
+    }
+    if (raw is DoubleArray) {
+      if (raw.isEmpty()) return null
+      return raw.toList()
+    }
+    return null
   }
 
   private fun extractTextConfidence(result: Text): Double {

@@ -22,6 +22,7 @@ import {
 import { getAppServices, hasAppServices } from './serviceRegistry';
 
 export const LOOKUP_MODE_KEY = 'lookup_mode';
+export const PREFERRED_CAMERA_ID_KEY = 'preferred_camera_id';
 
 /**
  * Returns `true` when card/commander lookups and OCR scans should route through
@@ -57,6 +58,7 @@ export function shouldAutoSyncCatalog(state: {
 export interface SettingsState {
   hydrated: boolean;
   lookupMode: LookupMode;
+  preferredCameraId: string | null;
   pricingProvider: PricingProvider;
   priceMetric: PriceMetric;
   activePresetId: string;
@@ -85,6 +87,7 @@ export interface SettingsState {
   hydrate: () => void;
   getActivePreset: () => FlagPreset;
   setLookupMode: (mode: LookupMode) => void;
+  setPreferredCameraId: (cameraId: string | null) => void;
   setPricingProvider: (provider: PricingProvider) => void;
   setPriceMetric: (metric: PriceMetric) => void;
   setActivePreset: (presetId: string) => void;
@@ -133,6 +136,7 @@ let activeSyncRunId = 0;
 const INITIAL_DATA = {
   hydrated: false,
   lookupMode: 'offline' as LookupMode,
+  preferredCameraId: null as string | null,
   pricingProvider: 'tcgplayer' as PricingProvider,
   priceMetric: 'market' as PriceMetric,
   activePresetId: DEFAULT_FLAG_PRESET_ID,
@@ -177,6 +181,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ? rawLookupMode
         : 'offline';
 
+    const preferredCameraId = raw[PREFERRED_CAMERA_ID_KEY]?.trim() || null;
+
     const rawProvider = raw.pricing_provider as PricingProvider | undefined;
     const pricingProvider =
       rawProvider && VALID_PROVIDERS.has(rawProvider) ? rawProvider : 'tcgplayer';
@@ -194,6 +200,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set({
       hydrated: true,
       lookupMode,
+      preferredCameraId,
       pricingProvider,
       priceMetric,
       activePresetId,
@@ -229,6 +236,19 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       sessionSkippedCatalog:
         lookupMode === 'offline' ? false : state.sessionSkippedCatalog,
     }));
+  },
+
+  setPreferredCameraId: (cameraId) => {
+    const normalized = cameraId?.trim() || null;
+    if (hasAppServices()) {
+      const { userRepo } = getAppServices();
+      if (normalized) {
+        userRepo.setSetting(PREFERRED_CAMERA_ID_KEY, normalized);
+      } else {
+        userRepo.deleteSetting(PREFERRED_CAMERA_ID_KEY);
+      }
+    }
+    set({ preferredCameraId: normalized });
   },
 
   setPricingProvider: (pricingProvider) => {

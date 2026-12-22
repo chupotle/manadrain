@@ -14,11 +14,19 @@ import {
 import {
   CardDedupLatch,
   CardOcrPipeline,
+  DEFAULT_REMOVAL_DEBOUNCE_MS,
+  DEFAULT_REMOVAL_DELTA_THRESHOLD,
+  DEFAULT_SAME_CARD_COOLDOWN_MS,
+  callNativeScanCardRois,
   coerceNativeOcrResult,
   computeSignatureDelta,
   evaluateFrameGate,
+  formatCameraDeviceLabel,
   getNativeOcrPlugin,
+  getNextCameraDeviceId,
   resetNativeOcrPluginCache,
+  resolveSelectedCameraDevice,
+  type CameraDeviceLike,
   type NativeOcrFrameResult,
 } from '../src/camera';
 import type { HapticImpactKind } from '../src/services/audioHaptics';
@@ -28,7 +36,10 @@ import {
   resetAppContext,
 } from '../src/store/appContext';
 import { useScanSessionStore } from '../src/store/scanSessionStore';
-import { useSettingsStore } from '../src/store/settingsStore';
+import {
+  PREFERRED_CAMERA_ID_KEY,
+  useSettingsStore,
+} from '../src/store/settingsStore';
 import { useWatchlistStore } from '../src/store/watchlistStore';
 import {
   BetterSqliteTestDriver,
@@ -558,12 +569,489 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(finalMachine.itemsByKey[foilKey]?.triageBucket).toBe('sell');
     expect(finalMachine.itemsByKey[nonfoilKey]?.triageBucket).toBe('bulk');
   });
+
+  it('prevents noisy collector# misreads, hand shake, and transient shadow clears from double-scanning while allowing instant card swap and re-anchoring signature', () => {
+    const pipeline = createBoundPipeline();
+    const baseSig = makeSignature(0.4);
+    const shakeSig = makeSignature(0.58); // delta = 0.18 (below 0.26 removal threshold, above 0.14 wake threshold)
+    const tableSig = makeSignature(0.75); // delta = 0.35 (>= 0.26 removal threshold)
+
+    expect(DEFAULT_REMOVAL_DELTA_THRESHOLD).toBe(0.26);
+    expect(DEFAULT_REMOVAL_DEBOUNCE_MS).toBe(450);
+    expect(DEFAULT_SAME_CARD_COOLDOWN_MS).toBe(2500);
+
+    // 1. Scan Rhystic Study MKM #183
+    const initial = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic Study',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.98,
+        lumaSignature: baseSig,
+        timestampMs: 1000,
+      }),
+    );
+    expect(initial.status).toBe('matched');
+    expect(initial.oracleId).toBe('orc-rhystic');
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.getLatchedSignature()).toEqual(baseSig);
+
+    // 2. Noisy collector# misread on the SAME card ('188' and null) MUST stay deduped!
+    const noisyCol = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic Study',
+        bottomText: 'R 0188 MKM · EN',
+        titleConfidence: 0.98,
+        lumaSignature: baseSig,
+        timestampMs: 1250,
+      }),
+    );
+    expect(noisyCol.status).toBe('deduped');
+
+    const missingCol = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic Study',
+        bottomText: '',
+        titleConfidence: 0.98,
+        lumaSignature: baseSig,
+        timestampMs: 1500,
+      }),
+    );
+    // Missing collector strip enters voter (1 frame) or dedups on frame 2 without adding
+    if (missingCol.status === 'voting') {
+      const missingCol2 = pipeline.processFrame(
+        makeFrame({
+          titleText: 'Rhystic Study',
+          bottomText: '',
+          titleConfidence: 0.98,
+          lumaSignature: baseSig,
+          timestampMs: 1600,
+        }),
+      );
+      expect(missingCol2.status).toBe('deduped');
+    } else {
+      expect(missingCol.status).toBe('deduped');
+    }
+
+    // 3. Hand shake (delta = 0.18 over 300ms) MUST NOT drop latch or re-scan,
+    //    and once steady at the shifted pose, suppressed duplicate re-anchors lumaSignature!
+    const shake1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic Study',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.98,
+        lumaSignature: makeSignature(0.49), // step delta = 0.09 (passes motion gate)
+        timestampMs: 1700,
+      }),
+    );
+    expect(shake1.status).toBe('deduped');
+    expect(pipeline.isLatched()).toBe(true);
+
+    // Re-anchor to shifted pose (delta = 0.18 from original 0.40) after smooth drift
+    const driftLatch = new CardDedupLatch();
+    driftLatch.latch('orc-rhystic', '183', baseSig, 1000);
+    expect(driftLatch.updatePresence(shakeSig, 1100)).toBe(false);
+    expect(driftLatch.updatePresence(shakeSig, 1400)).toBe(false); // 300ms at delta=0.18 < 0.26 -> NEVER clears
+    expect(driftLatch.isLatched()).toBe(true);
+    expect(driftLatch.isDuplicate('orc-rhystic', '188', 1400)).toBe(true);
+    driftLatch.reanchorSignature(shakeSig, 1400);
+    expect(driftLatch.getLatchedSignature()).toEqual(shakeSig);
+
+    // Verify pipeline also re-anchored its latched signature to 0.49 on the deduped frame
+    expect(pipeline.getLatchedSignature()).toEqual(makeSignature(0.49));
+
+    // 4. Instant swap to a DIFFERENT card commits immediately while still latched!
+    const diffCard = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Sol Ring',
+        bottomText: 'U 0410 CMM · EN',
+        titleConfidence: 0.98,
+        lumaSignature: makeSignature(0.55), // delta 0.06 from prev (passes motion gate)
+        timestampMs: 1950,
+      }),
+    );
+    expect(diffCard.status).toBe('matched');
+    expect(diffCard.oracleId).toBe('orc-sol-ring');
+    expect(diffCard.scannedItem?.cardName).toBe('Sol Ring');
+
+    // 5. Same-card 2500ms cooldown blocks auto-re-scan even after card_removed clears the latch,
+    //    while explicit manual_tap & finish_toggle clear cooldown immediately!
+    const cooldownLatch = new CardDedupLatch();
+    cooldownLatch.latch('orc-sol-ring', '410', baseSig, 2000);
+    // Brief shadow (300ms < 450ms) does not clear
+    expect(cooldownLatch.updatePresence(tableSig, 2100)).toBe(false);
+    expect(cooldownLatch.updatePresence(tableSig, 2400)).toBe(false);
+    expect(cooldownLatch.isLatched()).toBe(true);
+    // Sustained >= 450ms auto-clears latch via card_removed
+    expect(cooldownLatch.updatePresence(tableSig, 2600)).toBe(true);
+    expect(cooldownLatch.isLatched()).toBe(false);
+    expect(cooldownLatch.getLastClearReason()).toBe('card_removed');
+    // Still blocked within 2500ms cooldown (2000 + 2500 = 4500)
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 3000)).toBe(true);
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '999', 4499)).toBe(true);
+    // Different card is NOT blocked during cooldown
+    expect(cooldownLatch.isDuplicate('orc-rhystic', '183', 3000)).toBe(false);
+    // Once 2500ms elapsed, same card is allowed again
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 4500)).toBe(false);
+
+    // Explicit manual_tap clears both latch AND cooldown immediately (0ms delay)
+    cooldownLatch.latch('orc-sol-ring', '410', baseSig, 5000);
+    cooldownLatch.clear('manual_tap');
+    expect(cooldownLatch.isLatched()).toBe(false);
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 5010)).toBe(false);
+
+    // Explicit finish_toggle clears both latch AND cooldown immediately (0ms delay)
+    cooldownLatch.latch('orc-sol-ring', '410', baseSig, 6000);
+    cooldownLatch.clear('finish_toggle');
+    expect(cooldownLatch.isLatched()).toBe(false);
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 6010)).toBe(false);
+
+    // Verify only 1 Rhystic Study and 1 Sol Ring were ever added to session!
+    const rhysticKey = makeScanItemKey('sf-rhystic-mkm-183', 'nonfoil', 'en');
+    const solKey = makeScanItemKey('sf-sol-cmm', 'nonfoil', 'en');
+    const items = useScanSessionStore.getState().machine.itemsByKey;
+    expect(items[rhysticKey]?.quantity).toBe(1);
+    expect(items[solKey]?.quantity).toBe(1);
+  });
+
+  it('protects processOcrFrameLive against duplicate re-scans, flickering strips, cooldown re-entry, and concurrent in-flight lookups', async () => {
+    const { catalogQueries } = getAppServices();
+    let resolvePendingLookup: (() => void) | null = null;
+    let lookupCalls = 0;
+
+    const solOracle = catalogQueries.findOracleById('orc-sol-ring')!;
+    const solPrinting = catalogQueries.findPrintingBySetAndCollector('cmm', '410')!;
+    const liveCardPayload = {
+      oracleCard: solOracle,
+      printing: solPrinting,
+      prices: [
+        {
+          scryfallId: solPrinting.scryfallId,
+          provider: 'tcgplayer' as const,
+          finish: 'nonfoil' as const,
+          currency: 'USD' as const,
+          marketCents: 150,
+          lowCents: 120,
+          buylistCents: null,
+          buylistQty: null,
+          updatedAt: '2026-12-22T00:00:00.000Z',
+        },
+      ],
+      oraclePriceSummary: {
+        oracleId: solOracle.oracleId,
+        provider: 'tcgplayer' as const,
+        currency: 'USD' as const,
+        minNonfoilCents: 150,
+        maxNonfoilCents: 150,
+        minFoilCents: null,
+        maxFoilCents: null,
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+    };
+
+    const mockScryfallClient = {
+      lookupSetCollector: vi.fn(async () => {
+        lookupCalls += 1;
+        if (lookupCalls === 1) {
+          await new Promise<void>((resolve) => {
+            resolvePendingLookup = resolve;
+          });
+        }
+        return liveCardPayload;
+      }),
+      lookupNamed: vi.fn(async () => {
+        lookupCalls += 1;
+        return liveCardPayload;
+      }),
+    };
+
+    const pipeline = new CardOcrPipeline({
+      catalogQueries,
+      scryfallClient: mockScryfallClient,
+      scanCard: (input) => useScanSessionStore.getState().scanCard(input),
+      liveMinIntervalMs: 100,
+    });
+
+    const sig1 = makeSignature(0.42);
+    const sigShifted = makeSignature(0.5); // delta 0.08 (steady hand shift)
+    const sigTable = makeSignature(0.8); // delta 0.30 (>= 0.26 removal)
+
+    // 1. Kick off first live lookup and send an overlapping frame while it is in flight
+    const p1 = pipeline.processFrameLive(
+      makeFrame({
+        titleText: 'Sol Ring',
+        bottomText: 'U 0410 CMM · EN',
+        lumaSignature: sig1,
+        timestampMs: 1000,
+      }),
+    );
+
+    const overlapping = await pipeline.processFrameLive(
+      makeFrame({
+        titleText: 'Sol Ring',
+        bottomText: 'U 0410 CMM · EN',
+        lumaSignature: sig1,
+        timestampMs: 1050,
+      }),
+    );
+    expect(overlapping.status).toBe('voting');
+    expect(lookupCalls).toBe(1);
+
+    resolvePendingLookup!();
+    const res1 = await p1;
+    expect(res1.status).toBe('matched');
+    expect(pipeline.isLatched()).toBe(true);
+
+    // 2. Flickering collector strip on same card -> fast-path dedup (no extra API call) + reanchorSignature!
+    const flickerDup = await pipeline.processFrameLive(
+      makeFrame({
+        titleText: 'Sol Ring',
+        bottomText: '',
+        lumaSignature: sigShifted,
+        timestampMs: 1500,
+      }),
+    );
+    expect(flickerDup.status).toBe('deduped');
+    expect(flickerDup.oracleId).toBe('orc-sol-ring');
+    expect(lookupCalls).toBe(1);
+    expect(pipeline.getLatchedSignature()).toEqual(sigShifted);
+
+    // 3. Even if transient card_removed clears latch, same-card 2500ms cooldown blocks re-commit!
+    await pipeline.processFrameLive(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        ocrSkipped: true,
+        lumaSignature: sigTable,
+        timestampMs: 1700,
+      }),
+    );
+    await pipeline.processFrameLive(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        ocrSkipped: true,
+        lumaSignature: sigTable,
+        timestampMs: 2200, // 500ms >= 450ms -> card_removed
+      }),
+    );
+    expect(pipeline.isLatched()).toBe(false);
+
+    // Card reappears at t=2600 (within 2500ms of t=1000 commit) -> blocked by cooldown!
+    const cooldownBlocked = await pipeline.processFrameLive(
+      makeFrame({
+        titleText: 'Sol Ring',
+        bottomText: 'U 0410 CMM · EN',
+        lumaSignature: sigTable,
+        timestampMs: 2600,
+      }),
+    );
+    expect(cooldownBlocked.status).toBe('deduped');
+
+    const solKey = makeScanItemKey('sf-sol-cmm', 'nonfoil', 'en');
+    expect(useScanSessionStore.getState().machine.itemsByKey[solKey]?.quantity).toBe(1);
+  });
+
+  it('persists preferredCameraId in settingsStore across restarts and resets cleanly to Auto (null)', () => {
+    expect(useSettingsStore.getState().preferredCameraId).toBeNull();
+
+    useSettingsStore.getState().setPreferredCameraId('cam-back-ultrawide');
+    expect(useSettingsStore.getState().preferredCameraId).toBe('cam-back-ultrawide');
+    expect(getAppServices().userRepo.getSetting(PREFERRED_CAMERA_ID_KEY)).toBe(
+      'cam-back-ultrawide',
+    );
+
+    // Re-hydrate from persisted SQLite user_settings
+    useSettingsStore.getState().reset();
+    expect(useSettingsStore.getState().preferredCameraId).toBeNull();
+    useSettingsStore.getState().hydrate();
+    expect(useSettingsStore.getState().preferredCameraId).toBe('cam-back-ultrawide');
+
+    // Reset back to Auto (null) deletes persisted setting
+    useSettingsStore.getState().setPreferredCameraId(null);
+    expect(useSettingsStore.getState().preferredCameraId).toBeNull();
+    expect(getAppServices().userRepo.getSetting(PREFERRED_CAMERA_ID_KEY)).toBeNull();
+  });
+});
+
+describe('Multi-camera lens labeling, selection & cycling helpers', () => {
+  const singleCamera: CameraDeviceLike[] = [
+    {
+      id: '0',
+      name: 'Back Camera',
+      position: 'back',
+      physicalDevices: ['wide-angle-camera'],
+      isMultiCam: false,
+      hasTorch: true,
+    },
+  ];
+
+  const multiLensAndroid: CameraDeviceLike[] = [
+    {
+      id: 'front-1',
+      name: 'Front Wide',
+      position: 'front',
+      physicalDevices: ['wide-angle-camera'],
+      isMultiCam: false,
+      hasTorch: false,
+    },
+    {
+      id: 'back-tele',
+      name: 'Telephoto',
+      position: 'back',
+      physicalDevices: ['telephoto-camera'],
+      isMultiCam: false,
+      hasTorch: true,
+      minFocusDistance: 25,
+    },
+    {
+      id: 'back-uw',
+      name: 'Ultra Wide',
+      position: 'back',
+      physicalDevices: ['ultra-wide-angle-camera'],
+      isMultiCam: false,
+      hasTorch: true,
+      minFocusDistance: 4,
+    },
+    {
+      id: 'back-wide',
+      name: 'Main Wide',
+      position: 'back',
+      physicalDevices: ['wide-angle-camera'],
+      isMultiCam: false,
+      hasTorch: true,
+      minFocusDistance: 10,
+    },
+    {
+      id: 'back-multi',
+      name: 'Triple Camera',
+      position: 'back',
+      physicalDevices: [
+        'ultra-wide-angle-camera',
+        'wide-angle-camera',
+        'telephoto-camera',
+      ],
+      isMultiCam: true,
+      hasTorch: true,
+    },
+  ];
+
+  it('formats friendly camera labels including Multi-Cam, close-focus hints, and name fallback', () => {
+    expect(formatCameraDeviceLabel(singleCamera[0]!)).toBe('Back · Wide');
+    expect(formatCameraDeviceLabel(multiLensAndroid[4]!)).toBe('Back · Multi-Cam');
+    expect(formatCameraDeviceLabel(multiLensAndroid[2]!)).toBe(
+      'Back · Ultra-Wide · Close Focus (4cm)',
+    );
+    expect(formatCameraDeviceLabel(multiLensAndroid[1]!)).toBe('Back · Telephoto (25cm)');
+    expect(formatCameraDeviceLabel(multiLensAndroid[0]!)).toBe('Front · Wide');
+    expect(
+      formatCameraDeviceLabel({
+        id: 'usb-1',
+        name: 'USB Desk Cam',
+        position: 'external',
+        physicalDevices: [],
+      }),
+    ).toBe('External · USB Desk Cam');
+    expect(
+      formatCameraDeviceLabel({
+        id: 'legacy-back',
+        name: 'Back Macro Sensor',
+        position: 'back',
+        physicalDevices: [],
+      }),
+    ).toBe('Back Macro Sensor');
+  });
+
+  it('resolves saved preferred camera ID and falls back cleanly when missing or on single-camera phones', () => {
+    const fallbackBack = multiLensAndroid[3]!;
+
+    // Single camera phone
+    expect(resolveSelectedCameraDevice(singleCamera, null, singleCamera[0])?.id).toBe('0');
+    expect(resolveSelectedCameraDevice(singleCamera, 'missing-id', singleCamera[0])?.id).toBe('0');
+
+    // Exact saved ID match on multi-lens phone
+    expect(resolveSelectedCameraDevice(multiLensAndroid, 'back-uw', fallbackBack)?.id).toBe(
+      'back-uw',
+    );
+    expect(resolveSelectedCameraDevice(multiLensAndroid, 'front-1', fallbackBack)?.id).toBe(
+      'front-1',
+    );
+
+    // Null or missing saved ID falls back to fallbackBackDevice, then first back device
+    expect(resolveSelectedCameraDevice(multiLensAndroid, null, fallbackBack)?.id).toBe(
+      'back-wide',
+    );
+    expect(resolveSelectedCameraDevice(multiLensAndroid, 'stale-id', fallbackBack)?.id).toBe(
+      'back-wide',
+    );
+    expect(resolveSelectedCameraDevice(multiLensAndroid, 'stale-id', null)?.id).toBe(
+      'back-multi',
+    );
+  });
+
+  it('cycles back lenses first, then front, and wraps cleanly', () => {
+    expect(getNextCameraDeviceId([], null)).toBeNull();
+    expect(getNextCameraDeviceId(singleCamera, '0')).toBe('0');
+
+    // Expected sorted order: back-multi -> back-wide -> back-uw -> back-tele -> front-1 -> wrap
+    const order: string[] = [];
+    let current: string | null = 'back-multi';
+    for (let i = 0; i < multiLensAndroid.length; i++) {
+      current = getNextCameraDeviceId(multiLensAndroid, current);
+      order.push(current!);
+    }
+    expect(order).toEqual([
+      'back-wide',
+      'back-uw',
+      'back-tele',
+      'front-1',
+      'back-multi',
+    ]);
+  });
 });
 
 describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
-  it('gracefully returns null for native plugin in Node and coerces raw JSI dictionaries', () => {
+  it('gracefully returns null for native plugin in Node, forwards latch/motion options as plain arrays, and coerces raw JSI dictionaries', () => {
     resetNativeOcrPluginCache();
     expect(getNativeOcrPlugin()).toBeNull();
+
+    const capturedCalls: Array<Record<string, unknown>> = [];
+    const mockPlugin = {
+      call: (_frame: unknown, options?: Record<string, unknown>) => {
+        if (options) capturedCalls.push(options);
+        return {
+          titleText: '',
+          bottomText: '',
+          titleConfidence: 0,
+          bottomConfidence: 0,
+          meanLuma: 128,
+          sharpness: 50,
+          glareRatio: 0.01,
+          lumaSignature: [0.4, 0.4],
+          ocrSkipped: true,
+          nativeMs: 0.6,
+        };
+      },
+    };
+
+    const sig = [0.4, 0.42, 0.41];
+    const nativeRes = callNativeScanCardRois(
+      mockPlugin as never,
+      {} as never,
+      {
+        isLatched: true,
+        latchedSignature: sig,
+        wakeOcrDelta: 0.14,
+        maxMotionDelta: 0.11,
+      },
+    );
+    expect(nativeRes?.ocrSkipped).toBe(true);
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0]?.isLatched).toBe(true);
+    expect(capturedCalls[0]?.wakeOcrDelta).toBe(0.14);
+    expect(capturedCalls[0]?.maxMotionDelta).toBe(0.11);
+    expect(Array.isArray(capturedCalls[0]?.latchedSignature)).toBe(true);
+    expect(capturedCalls[0]?.latchedSignature).toEqual(sig);
+    expect(capturedCalls[0]?.latchedSignature).not.toBe(sig);
 
     expect(coerceNativeOcrResult(null)).toBeNull();
     const coerced = coerceNativeOcrResult(

@@ -33,15 +33,22 @@ import {
   Camera,
   runAtTargetFps,
   useCameraDevice,
+  useCameraDevices,
+  useCameraFormat,
   useCameraPermission,
   useFrameProcessor,
 } from 'react-native-vision-camera';
-import { useRunOnJS } from 'react-native-worklets-core';
+import { Worklets, useRunOnJS } from 'react-native-worklets-core';
 import {
   CardOcrPipeline,
   DEFAULT_CARD_GUIDE_RECT,
+  DEFAULT_WAKE_OCR_DELTA,
   callNativeScanCardRois,
+  formatCameraDeviceLabel,
   getNativeOcrPlugin,
+  getNextCameraDeviceId,
+  resolveSelectedCameraDevice,
+  sortCameraDevicesForSelection,
   type NativeOcrFrameResult,
   type OcrFrameOutcome,
 } from '../../src/camera';
@@ -49,7 +56,10 @@ import { CardGuideOverlay } from '../../src/components/CardGuideOverlay';
 import { QuickActionPill } from '../../src/components/QuickActionPill';
 import { ScanBucketSheet } from '../../src/components/ScanBucketSheet';
 import { ScannerHUD } from '../../src/components/ScannerHUD';
-import { ScannerUtilityPill } from '../../src/components/ScannerUtilityPill';
+import {
+  ScannerUtilityPill,
+  type CameraOptionItem,
+} from '../../src/components/ScannerUtilityPill';
 import { useScanSessionStore } from '../../src/store/scanSessionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
@@ -83,11 +93,48 @@ export default function ScanScreen() {
   const cameraRef = useRef<Camera | null>(null);
   const lastTapAtRef = useRef<number>(0);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const simIndexRef = useRef<number>(0);
   const simTickRef = useRef<number>(1000);
+  const lastSyncedLatchedRef = useRef<boolean>(false);
+  const lastSyncedSigRef = useRef<number[] | null>(null);
 
   const { hasPermission, requestPermission } = useCameraPermission();
-  const device = useCameraDevice('back');
+  const allDevices = useCameraDevices();
+  const fallbackBackDevice = useCameraDevice('back');
+
+  const preferredCameraId = useSettingsStore((s) => s.preferredCameraId);
+  const setPreferredCameraId = useSettingsStore((s) => s.setPreferredCameraId);
+
+  const sortedDevices = useMemo(
+    () => sortCameraDevicesForSelection(allDevices),
+    [allDevices],
+  );
+  const activeDevice = useMemo(
+    () =>
+      resolveSelectedCameraDevice(
+        sortedDevices,
+        preferredCameraId,
+        fallbackBackDevice,
+      ),
+    [sortedDevices, preferredCameraId, fallbackBackDevice],
+  );
+  // Explicit 720p/30fps format keeps Camera2/AVFoundation buffers fast and prevents 12MP–48MP frame starvation
+  const format = useCameraFormat(activeDevice, [
+    { videoResolution: { width: 1280, height: 720 } },
+    { fps: 30 },
+  ]);
+  const targetFps = format ? Math.min(30, format.maxFps) : undefined;
+
+  const availableCameras: CameraOptionItem[] = useMemo(
+    () =>
+      sortedDevices.map((d) => ({
+        id: d.id,
+        label: formatCameraDeviceLabel(d),
+        position: d.position,
+      })),
+    [sortedDevices],
+  );
 
   const [screenFocused, setScreenFocused] = useState(true);
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
@@ -100,6 +147,16 @@ export default function ScanScreen() {
   const [statusHint, setStatusHint] = useState<string | null>(null);
   const [flashBucket, setFlashBucket] = useState<TriageBucket | null>(null);
   const [flashTrigger, setFlashTrigger] = useState(0);
+
+  // Shared worklet values so native OCR plugin skips ML Kit / Vision in <1 ms while holding a latched card
+  const isLatchedShared = useMemo(
+    () => Worklets.createSharedValue<boolean>(false),
+    [],
+  );
+  const latchedSigShared = useMemo(
+    () => Worklets.createSharedValue<number[]>([]),
+    [],
+  );
 
   const clearDedupLatchFlag = useScanSessionStore((s) => s.machine.clearDedupLatch);
   const resetDedupLatch = useScanSessionStore((s) => s.resetDedupLatch);
@@ -129,12 +186,49 @@ export default function ScanScreen() {
     };
   }, []);
 
+  // Automatically disable torch if the newly selected camera device has no torch
+  useEffect(() => {
+    if (torchEnabled && (!activeDevice || !activeDevice.hasTorch)) {
+      setTorchEnabled(false);
+    }
+  }, [activeDevice, torchEnabled]);
+
   // Ensure an active scan session (with hydrated WatchlistRamCache) exists on entry
   useEffect(() => {
     if (hasAppServices() && !hasSession) {
       startSession();
     }
   }, [hasSession, startSession]);
+
+  const showTemporaryHint = useCallback((hint: string, durationMs = 1200) => {
+    if (hintTimerRef.current) {
+      clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setStatusHint((prev) => (prev === hint ? prev : hint));
+    hintTimerRef.current = setTimeout(() => {
+      hintTimerRef.current = null;
+      setStatusHint((prev) => (prev === hint ? null : prev));
+    }, durationMs);
+  }, []);
+
+  const syncLatchState = useCallback(
+    (pipeline: CardOcrPipeline | null) => {
+      const nextLatched = pipeline ? pipeline.isLatched() : false;
+      const nextSig = pipeline ? pipeline.getLatchedSignature() : null;
+
+      if (nextLatched !== lastSyncedLatchedRef.current) {
+        lastSyncedLatchedRef.current = nextLatched;
+        isLatchedShared.value = nextLatched;
+      }
+      if (nextSig !== lastSyncedSigRef.current) {
+        lastSyncedSigRef.current = nextSig;
+        latchedSigShared.value = nextSig ? [...nextSig] : [];
+      }
+      setIsLatched((prev) => (prev === nextLatched ? prev : nextLatched));
+    },
+    [isLatchedShared, latchedSigShared],
+  );
 
   // Lazily create stateful Stage 0 + Stage 1 OCR pipeline bound to local SQLite, Live Scryfall & stores
   const pipelineRef = useRef<CardOcrPipeline | null>(null);
@@ -166,15 +260,18 @@ export default function ScanScreen() {
     if (pipeline) {
       pipeline.clearLatch('finish_toggle');
     }
-    setIsLatched(false);
+    syncLatchState(pipeline);
     resetDedupLatch();
-  }, [clearDedupLatchFlag, resetDedupLatch]);
+  }, [clearDedupLatchFlag, resetDedupLatch, syncLatchState]);
 
-  // Clean up single-tap debounce timer on unmount
+  // Clean up timers on unmount
   useEffect(() => {
     return () => {
       if (singleTapTimerRef.current) {
         clearTimeout(singleTapTimerRef.current);
+      }
+      if (hintTimerRef.current) {
+        clearTimeout(hintTimerRef.current);
       }
     };
   }, []);
@@ -186,25 +283,30 @@ export default function ScanScreen() {
 
   const applyOutcome = useCallback(
     (outcome: OcrFrameOutcome, pipeline: CardOcrPipeline) => {
-      setIsLatched(pipeline.isLatched());
+      syncLatchState(pipeline);
 
       if (outcome.status === 'gated') {
-        if (outcome.gate.reason === 'glare') {
-          setStatusHint('TILT SLIGHTLY TO REDUCE GLARE');
-        } else if (outcome.gate.reason === 'blur') {
-          setStatusHint('HOLD STEADY · FOCUSING');
-        } else {
-          setStatusHint(null);
+        const nextHint =
+          outcome.gate.reason === 'glare'
+            ? 'TILT SLIGHTLY TO REDUCE GLARE'
+            : outcome.gate.reason === 'blur'
+              ? 'HOLD STEADY · FOCUSING'
+              : null;
+        if (!hintTimerRef.current) {
+          setStatusHint((prev) => (prev === nextHint ? prev : nextHint));
         }
         return;
       }
 
       if (outcome.liveError) {
-        setStatusHint(outcome.liveError.toUpperCase());
+        const errHint = outcome.liveError.toUpperCase();
+        setStatusHint((prev) => (prev === errHint ? prev : errHint));
         return;
       }
 
-      setStatusHint(null);
+      if (!hintTimerRef.current) {
+        setStatusHint((prev) => (prev === null ? prev : null));
+      }
 
       if (outcome.status === 'matched' && outcome.scannedItem) {
         triggerBorderFlash(outcome.scannedItem.triageBucket);
@@ -213,7 +315,7 @@ export default function ScanScreen() {
         }
       }
     },
-    [triggerBorderFlash],
+    [syncLatchState, triggerBorderFlash],
   );
 
   const handleNativeFrame = useCallback(
@@ -248,21 +350,61 @@ export default function ScanScreen() {
       if (!nativeOcrPlugin) {
         return;
       }
-      // Run at ~8 fps (~125 ms budget) to stay comfortably under thermal/battery limits
-      runAtTargetFps(8, () => {
+      // Run at ~4 fps (250 ms cadence) to keep Camera2/AVFoundation preview silky smooth
+      runAtTargetFps(4, () => {
         'worklet';
+        const latched = isLatchedShared.value;
+        const latchedSig = latched ? latchedSigShared.value : undefined;
         const result = callNativeScanCardRois(nativeOcrPlugin, frame, {
           cardRect: DEFAULT_CARD_GUIDE_RECT,
           skipOcrIfGated: true,
           enhanceContrast: true,
           recognitionLevel: 'fast',
+          isLatched: latched,
+          latchedSignature: latchedSig,
+          wakeOcrDelta: DEFAULT_WAKE_OCR_DELTA,
         });
         if (result) {
           dispatchFrameToJs(result);
         }
       });
     },
-    [nativeOcrPlugin, dispatchFrameToJs],
+    [nativeOcrPlugin, dispatchFrameToJs, isLatchedShared, latchedSigShared],
+  );
+
+  const handleCycleCamera = useCallback(() => {
+    const nextId = getNextCameraDeviceId(sortedDevices, activeDevice?.id);
+    if (!nextId) {
+      return;
+    }
+    setPreferredCameraId(nextId);
+    setFocusLocked(false);
+    const nextDev = sortedDevices.find((d) => d.id === nextId);
+    if (nextDev) {
+      if (!nextDev.hasTorch) {
+        setTorchEnabled(false);
+      }
+      showTemporaryHint(formatCameraDeviceLabel(nextDev).toUpperCase(), 1400);
+    }
+  }, [sortedDevices, activeDevice?.id, setPreferredCameraId, showTemporaryHint]);
+
+  const handleSelectCamera = useCallback(
+    (cameraId: string | null) => {
+      setPreferredCameraId(cameraId);
+      setFocusLocked(false);
+      if (cameraId === null) {
+        showTemporaryHint('CAMERA · AUTO (BEST BACK)', 1400);
+        return;
+      }
+      const nextDev = sortedDevices.find((d) => d.id === cameraId);
+      if (nextDev) {
+        if (!nextDev.hasTorch) {
+          setTorchEnabled(false);
+        }
+        showTemporaryHint(formatCameraDeviceLabel(nextDev).toUpperCase(), 1400);
+      }
+    },
+    [sortedDevices, setPreferredCameraId, showTemporaryHint],
   );
 
   // Single-tap -> clear dedup latch (rescan consecutive copy); Double-tap -> lock/unlock focus
@@ -280,7 +422,7 @@ export default function ScanScreen() {
 
         const nextLocked = !focusLocked;
         setFocusLocked(nextLocked);
-        if (nextLocked && cameraRef.current && device?.supportsFocus) {
+        if (nextLocked && cameraRef.current && activeDevice?.supportsFocus) {
           void cameraRef.current.focus({ x: locationX, y: locationY }).catch(() => undefined);
         }
         return;
@@ -294,12 +436,17 @@ export default function ScanScreen() {
           pipeline.clearLatch('manual_tap');
         }
         resetDedupLatch();
-        setIsLatched(false);
-        setStatusHint('READY FOR NEXT COPY');
-        setTimeout(() => setStatusHint((prev) => (prev === 'READY FOR NEXT COPY' ? null : prev)), 900);
+        syncLatchState(pipeline);
+        showTemporaryHint('READY FOR NEXT COPY', 900);
       }, DOUBLE_TAP_WINDOW_MS);
     },
-    [device?.supportsFocus, focusLocked, resetDedupLatch],
+    [
+      activeDevice?.supportsFocus,
+      focusLocked,
+      resetDedupLatch,
+      syncLatchState,
+      showTemporaryHint,
+    ],
   );
 
   // Simulate Scan (runs through the exact same Stage 0 -> Stage 1 / Live Scryfall -> Store pipeline!)
@@ -312,6 +459,7 @@ export default function ScanScreen() {
 
     // Clear latch so consecutive simulated taps can test different or duplicate cards cleanly
     pipeline.clearLatch('manual_tap');
+    syncLatchState(pipeline);
     const sample = SIMULATED_OCR_CARDS[simIndexRef.current % SIMULATED_OCR_CARDS.length]!;
     simIndexRef.current += 1;
 
@@ -360,7 +508,7 @@ export default function ScanScreen() {
     if (outcome.status === 'no_match') {
       setStatusHint(`NO CATALOG MATCH FOR "${sample.titleText}"`);
     }
-  }, [getOrCreatePipeline, applyOutcome, handleNativeFrame]);
+  }, [getOrCreatePipeline, applyOutcome, handleNativeFrame, syncLatchState]);
 
   const handleAfterItemMutation = useCallback(
     (updatedItem: ScanStateItem | null) => {
@@ -368,36 +516,38 @@ export default function ScanScreen() {
         triggerBorderFlash(updatedItem.triageBucket);
       }
       if (pipelineRef.current) {
-        setIsLatched(pipelineRef.current.isLatched());
+        syncLatchState(pipelineRef.current);
       }
     },
-    [triggerBorderFlash],
+    [triggerBorderFlash, syncLatchState],
   );
 
   const handleStartNewSession = useCallback(() => {
     pipelineRef.current?.reset();
-    setIsLatched(false);
+    syncLatchState(pipelineRef.current);
     setStatusHint(null);
     if (hasAppServices()) {
       startSession();
     }
-  }, [startSession]);
+  }, [startSession, syncLatchState]);
 
-  const cameraReady = Boolean(hasPermission && device);
+  const cameraReady = Boolean(hasPermission && activeDevice);
   const cameraIsActive = cameraReady && screenFocused && appActive && !bucketsOpen;
   const topInset = insets.top + 10;
 
   return (
     <View style={styles.root}>
       {/* Full-bleed Camera Viewfinder OR Permission / Emulator Fallback */}
-      {cameraReady && device ? (
+      {cameraReady && activeDevice ? (
         <Pressable style={StyleSheet.absoluteFill} onPress={handleViewfinderPress}>
           <Camera
             ref={cameraRef}
             style={StyleSheet.absoluteFill}
-            device={device}
+            device={activeDevice}
+            format={format}
+            fps={targetFps}
             isActive={cameraIsActive}
-            torch={torchEnabled && device.hasTorch ? 'on' : 'off'}
+            torch={torchEnabled && activeDevice.hasTorch ? 'on' : 'off'}
             pixelFormat="yuv"
             frameProcessor={nativeOcrPlugin ? frameProcessor : undefined}
           />
@@ -468,11 +618,16 @@ export default function ScanScreen() {
         toastBottomOffset={76}
       />
 
-      {/* Top-Right Compact Floating Vertical Pill (Quick Scan, Torch [OFF], Settings) */}
+      {/* Top-Right Compact Floating Vertical Pill (Quick Scan, Camera Switch, Torch [OFF], Settings) */}
       <ScannerUtilityPill
         torchEnabled={torchEnabled}
         onToggleTorch={() => setTorchEnabled((prev) => !prev)}
         onQuickManualScan={handleSimulateScan}
+        availableCameras={availableCameras}
+        activeCameraId={activeDevice?.id ?? null}
+        preferredCameraId={preferredCameraId}
+        onCycleCamera={handleCycleCamera}
+        onSelectCamera={handleSelectCamera}
         topOffset={topInset}
       />
 
