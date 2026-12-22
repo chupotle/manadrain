@@ -184,6 +184,23 @@ function joinCatalogFilePath(directory: string, version: number): string {
   return `${cleanDir}/catalog-v${version}.db`;
 }
 
+/**
+ * Resolves a manifest `downloadUrl` (either absolute HTTPS URL or relative
+ * asset filename like `catalog-v20261222.sqlite.gz`) against `manifestUrl`.
+ */
+export function resolveCatalogDownloadUrl(downloadUrl: string, manifestUrl: string): string {
+  const trimmed = downloadUrl.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    return new URL(trimmed, manifestUrl).toString();
+  } catch {
+    const base = manifestUrl.replace(/[^/]*$/, '');
+    return `${base}${trimmed.replace(/^\/+/, '')}`;
+  }
+}
+
 export class CatalogSyncService {
   private readonly dbManager: DatabaseManager;
   private readonly userRepo: UserRepository;
@@ -261,7 +278,8 @@ export class CatalogSyncService {
       }
 
       notify('downloading');
-      const compressedBytes = await this.downloadBytes(manifest.downloadUrl);
+      const resolvedDownloadUrl = resolveCatalogDownloadUrl(manifest.downloadUrl, manifestUrl);
+      const compressedBytes = await this.downloadBytes(resolvedDownloadUrl);
 
       notify('verifying');
       const actualSha256 = (await this.sha256Hex(compressedBytes)).toLowerCase();

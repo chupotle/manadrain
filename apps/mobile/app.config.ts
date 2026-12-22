@@ -1,19 +1,34 @@
 import type { ConfigContext, ExpoConfig } from 'expo/config';
+import mobilePkg from './package.json';
 
 const DEFAULT_CATALOG_MANIFEST_URL =
-  'https://chupotle.github.io/manadrain/catalog/manifest.json';
+  'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json';
+
+const ANDROID_VERSION_CODE = Math.max(
+  1,
+  Number.parseInt(process.env.ANDROID_VERSION_CODE ?? process.env.GITHUB_RUN_NUMBER ?? '1', 10) ||
+    1,
+);
+
+const IOS_BUILD_NUMBER = String(
+  Math.max(
+    1,
+    Number.parseInt(process.env.IOS_BUILD_NUMBER ?? process.env.GITHUB_RUN_NUMBER ?? '1', 10) || 1,
+  ),
+);
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'ManaDrain',
   slug: 'manadrain',
-  version: '0.1.0',
+  version: process.env.MANADRAIN_APP_VERSION ?? mobilePkg.version,
   scheme: 'manadrain',
   orientation: 'portrait',
   userInterfaceStyle: 'dark',
   newArchEnabled: true,
   ios: {
     bundleIdentifier: 'com.manadrain.app',
+    buildNumber: IOS_BUILD_NUMBER,
     supportsTablet: false,
     infoPlist: {
       NSCameraUsageDescription:
@@ -22,6 +37,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   android: {
     package: 'com.manadrain.app',
+    versionCode: ANDROID_VERSION_CODE,
     edgeToEdgeEnabled: true,
     permissions: ['android.permission.CAMERA'],
     adaptiveIcon: {
@@ -58,6 +74,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   extra: {
     catalogManifestUrl:
-      process.env.EXPO_PUBLIC_CATALOG_MANIFEST_URL ?? DEFAULT_CATALOG_MANIFEST_URL,
+      process.env.MANADRAIN_CATALOG_MANIFEST_URL ??
+      process.env.EXPO_PUBLIC_CATALOG_MANIFEST_URL ??
+      DEFAULT_CATALOG_MANIFEST_URL,
   },
 });

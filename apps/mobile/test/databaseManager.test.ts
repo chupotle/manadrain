@@ -279,4 +279,93 @@ describe('DatabaseManager & CatalogSyncService', () => {
     const secondRes = await syncService.syncIfNeeded('https://example.test/manifest.json');
     expect(secondRes.status).toBe('up_to_date');
   });
+
+  it('resolves both absolute and relative manifest downloadUrl against manifestUrl', async () => {
+    const userRepo = new UserRepository(dbManager);
+    const rawV2Bytes = new Uint8Array(fs.readFileSync(catalogV2Path));
+    const gzBytes = gzipSync(rawV2Bytes);
+    const sha256 = createHash('sha256').update(gzBytes).digest('hex');
+
+    fs.unlinkSync(catalogV2Path);
+
+    const requestedUrls: string[] = [];
+    const relativeManifest: CatalogManifest = {
+      schemaVersion: CATALOG_SCHEMA_VERSION,
+      catalogVersion: 2,
+      builtAt: '2026-12-22T08:00:00.000Z',
+      downloadUrl: 'catalog-v2.sqlite.gz',
+      filename: 'catalog-v2.sqlite.gz',
+      compressedBytes: gzBytes.byteLength,
+      uncompressedBytes: rawV2Bytes.byteLength,
+      sha256,
+      counts: {
+        oracleCards: 12,
+        printings: 16,
+        prices: 14,
+        oraclePriceSummaries: 10,
+        edhrecCommanders: 2,
+      },
+      sources: {
+        scryfallUpdatedAt: null,
+        mtgjsonDate: null,
+        cardkingdomUpdatedAt: null,
+        manapoolUpdatedAt: null,
+        edhrecUpdatedAt: null,
+      },
+    };
+
+    const relSync = new CatalogSyncService({
+      dbManager,
+      userRepo,
+      catalogDirectory: tmpDir,
+      fetchJson: async () => relativeManifest,
+      downloadBytes: async (url) => {
+        requestedUrls.push(url);
+        return gzBytes;
+      },
+      writeFile: async (p, bytes) => {
+        fs.writeFileSync(p, bytes);
+      },
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+    });
+
+    const relRes = await relSync.syncIfNeeded(
+      'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json',
+    );
+    expect(relRes.status).toBe('updated');
+    expect(requestedUrls).toEqual([
+      'https://github.com/chupotle/manadrain/releases/download/catalog-latest/catalog-v2.sqlite.gz',
+    ]);
+
+    const absUrl =
+      'https://github.com/chupotle/manadrain/releases/download/catalog-v20261222/catalog-v20261222.sqlite.gz';
+    const absSync = new CatalogSyncService({
+      dbManager,
+      userRepo,
+      catalogDirectory: tmpDir,
+      fetchJson: async () => ({
+        ...relativeManifest,
+        catalogVersion: 20261222,
+        downloadUrl: absUrl,
+      }),
+      downloadBytes: async (url) => {
+        requestedUrls.push(url);
+        return gzBytes;
+      },
+      writeFile: async (p, bytes) => {
+        fs.writeFileSync(p, bytes);
+      },
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+    });
+
+    const absRes = await absSync.syncIfNeeded(
+      'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json',
+    );
+    expect(absRes.status).toBe('updated');
+    expect(requestedUrls[1]).toBe(absUrl);
+  });
 });

@@ -38,3 +38,14 @@ jobs:
 
       - name: Build packages
         run: pnpm build
+
+      - name: Verify Android Metro production bundle (Hermes)
+        run: CI=1 pnpm --filter @manadrain/mobile exec expo export --platform android --output-dir dist-ci
+
+      - name: Verify Android Expo prebuild & native OCR plugin
+        run: |
+          CI=1 pnpm --filter @manadrain/mobile exec expo prebuild --platform android --clean --no-install
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainOcrFrameProcessorPlugin.kt
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainOcrFrameProcessorPluginPackage.kt
+          grep -q 'com.google.mlkit:text-recognition' apps/mobile/android/app/build.gradle
+          grep -q 'ManadrainOcrFrameProcessorPluginPackage' apps/mobile/android/app/src/main/java/com/manadrain/app/MainApplication.kt

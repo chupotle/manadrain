@@ -33,7 +33,7 @@ import { useSettingsStore } from '../../src/store/settingsStore';
 import { colors, radius, spacing } from '../../src/theme';
 
 const DEFAULT_CATALOG_MANIFEST_URL =
-  'https://chupotle.github.io/manadrain/catalog/manifest.json';
+  'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json';
 
 interface MarketplaceOption {
   provider: PricingProvider;

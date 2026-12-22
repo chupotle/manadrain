@@ -108,21 +108,39 @@ jobs:
         run: |
           TAG="${{ steps.version.outputs.release_tag }}"
           GZ_FILE="${{ github.workspace }}/catalog-out/catalog-v${{ steps.version.outputs.catalog_version }}.sqlite.gz"
+          GZ_NAME="$(basename "${GZ_FILE}")"
           MANIFEST_FILE="${{ github.workspace }}/catalog-out/manifest.json"
 
+          # Publish immutable versioned snapshot tag (do not displace app v* Latest release)
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${GZ_FILE}" "${MANIFEST_FILE}" --clobber
           else
             gh release create "${TAG}" "${GZ_FILE}" "${MANIFEST_FILE}" \
+              --latest=false \
               --title "Catalog Snapshot v${{ steps.version.outputs.catalog_version }}" \
               --notes "Automated daily ManaDrain catalog snapshot (${TAG})."
           fi
 
-          # Also maintain a rolling catalog-latest tag pointing at the newest manifest.json
+          # Maintain stable rolling catalog-latest release so
+          # https://github.com/<repo>/releases/download/catalog-latest/manifest.json
+          # always resolves to the newest daily snapshot.
+          LATEST_NOTES="Rolling latest ManaDrain catalog snapshot (currently \`${TAG}\`)."
           if gh release view "catalog-latest" >/dev/null 2>&1; then
             gh release upload "catalog-latest" "${MANIFEST_FILE}" "${GZ_FILE}" --clobber
+            gh release edit "catalog-latest" \
+              --latest=false \
+              --title "Catalog Snapshot (Latest)" \
+              --notes "${LATEST_NOTES}"
+            # Prune previous catalog-v*.sqlite.gz files from catalog-latest (manifest.downloadUrl
+            # points to the immutable catalog-v{N} release, so in-flight downloads are unaffected).
+            for asset in $(gh release view "catalog-latest" --json assets --jq '.assets[].name'); do
+              if [[ "${asset}" == catalog-v*.sqlite.gz && "${asset}" != "${GZ_NAME}" ]]; then
+                gh release delete-asset "catalog-latest" "${asset}" --yes || true
+              fi
+            done
           else
             gh release create "catalog-latest" "${MANIFEST_FILE}" "${GZ_FILE}" \
+              --latest=false \
               --title "Catalog Snapshot (Latest)" \
-              --notes "Rolling latest ManaDrain catalog snapshot manifest and gzipped SQLite DB."
+              --notes "${LATEST_NOTES}"
           fi
