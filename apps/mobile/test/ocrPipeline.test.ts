@@ -97,7 +97,12 @@ describe('Stage 0 Frame Gate & CardDedupLatch', () => {
     expect(blurRes.pass).toBe(false);
     expect(blurRes.reason).toBe('blur');
 
-    const glareRes = evaluateFrameGate(prev, steady, 80, 0.27);
+    // Moderate white-chute / sleeve brightness (0.27) passes under relaxed 0.45 glare gate
+    const moderateBrightRes = evaluateFrameGate(prev, steady, 80, 0.27);
+    expect(moderateBrightRes.pass).toBe(true);
+    expect(moderateBrightRes.reason).toBe('ok');
+
+    const glareRes = evaluateFrameGate(prev, steady, 80, 0.5);
     expect(glareRes.pass).toBe(false);
     expect(glareRes.reason).toBe('glare');
 
@@ -1016,6 +1021,44 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(useSettingsStore.getState().preferredCameraId).toBeNull();
     expect(getAppServices().userRepo.getSetting(PREFERRED_CAMERA_ID_KEY)).toBeNull();
   });
+
+  it('skips peeking-card top noise via candidateLines fallback and commits off-center / partial-frame cards on Frame 1', () => {
+    const pipeline = createBoundPipeline();
+
+    // 1. Peeking card at top of frame produces non-matching flavor text as line 0 (`titleText`),
+    //    while the actual off-center/bottom-half card title ("Rhystic Study") is candidateLines[1]!
+    const peekingRes = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Shadows hide every secret',
+        candidateLines: ['Shadows hide every secret', 'Rhystic Study'],
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.95,
+        lumaSignature: makeSignature(0.41),
+        timestampMs: 5000,
+      }),
+    );
+    expect(peekingRes.status).toBe('matched');
+    expect(peekingRes.oracleId).toBe('orc-rhystic');
+    expect(peekingRes.scryfallId).toBe('sf-rhystic-mkm-183');
+    expect(peekingRes.normalizedTitle).toBe('rhystic study');
+
+    // 2. Partial-frame card: only top half of "Sol Ring" is in frame -> bottom collector strip cut off (`bottomText = ''`)!
+    //    Still matches and commits cleanly on Frame 1 via exact-title fast commit!
+    const partialRes = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Sol Ring',
+        candidateLines: ['Sol Ring'],
+        bottomText: '',
+        titleConfidence: 0.95,
+        lumaSignature: makeSignature(0.42),
+        timestampMs: 5200,
+      }),
+    );
+    expect(partialRes.status).toBe('matched');
+    expect(partialRes.oracleId).toBe('orc-sol-ring');
+    expect(partialRes.voteDecision?.reason).toBe('fast_commit');
+    expect(partialRes.voteDecision?.framesSeen).toBe(1);
+  });
 });
 
 describe('Multi-camera lens labeling, selection & cycling helpers', () => {
@@ -1271,6 +1314,7 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
         return {
           titleText: 'Coastal Piracy',
           bottomText: 'U 0156\nTLE · EN NATHANIEL HIMAWAN',
+          candidateLines: ['Coastal Piracy', 'Draw a card'],
           titleConfidence: 0.95,
           bottomConfidence: 0.95,
           meanLuma: 118,
@@ -1287,6 +1331,8 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
 
     const res = callNativeScanCardRois(mockPlugin as never, {} as never, {});
     expect(capturedDefaults[0]?.wakeOcrDelta).toBe(0.07);
+    expect(capturedDefaults[0]?.minSharpness).toBe(10.0);
+    expect(capturedDefaults[0]?.maxGlareRatio).toBe(0.45);
     expect(capturedDefaults[0]?.titleYStart).toBe(0.02);
     expect(capturedDefaults[0]?.titleYEnd).toBe(0.15);
     expect(capturedDefaults[0]?.titleXStart).toBe(0.03);
@@ -1295,6 +1341,7 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(capturedDefaults[0]?.bottomYEnd).toBe(0.97);
     expect(capturedDefaults[0]?.bottomXStart).toBe(0.02);
     expect(capturedDefaults[0]?.bottomXEnd).toBe(0.65);
+    expect(res?.candidateLines).toEqual(['Coastal Piracy', 'Draw a card']);
     expect(res?.detectedCardRect).toEqual({ x: 0.17, y: 0.19, width: 0.65, height: 0.54 });
     expect(res?.asyncResult).toBe(true);
 

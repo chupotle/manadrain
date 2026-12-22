@@ -330,18 +330,40 @@ export default function ScanScreen() {
         return;
       }
 
-      if (!hintTimerRef.current) {
-        setStatusHint((prev) => (prev === null ? prev : null));
+      if (outcome.status === 'no_match' && outcome.normalizedTitle) {
+        showTemporaryHint(
+          `NO MATCH: "${outcome.normalizedTitle.toUpperCase()}"`,
+          1500,
+        );
+        return;
+      }
+
+      if (outcome.status === 'voting' && outcome.normalizedTitle) {
+        showTemporaryHint(
+          `READING: ${outcome.normalizedTitle.toUpperCase()}...`,
+          900,
+        );
+        return;
       }
 
       if (outcome.status === 'matched' && outcome.scannedItem) {
+        if (hintTimerRef.current) {
+          clearTimeout(hintTimerRef.current);
+          hintTimerRef.current = null;
+        }
+        setStatusHint((prev) => (prev === null ? prev : null));
         triggerBorderFlash(outcome.scannedItem.triageBucket);
         if (outcome.needsDisambiguation && outcome.candidatePrintings.length > 1) {
           setStrictPickerOpen(true);
         }
+        return;
+      }
+
+      if (!hintTimerRef.current) {
+        setStatusHint((prev) => (prev === null ? prev : null));
       }
     },
-    [syncLatchState, triggerBorderFlash],
+    [syncLatchState, triggerBorderFlash, showTemporaryHint],
   );
 
   const handleNativeFrame = useCallback(

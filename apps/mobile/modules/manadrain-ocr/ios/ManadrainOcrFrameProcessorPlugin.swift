@@ -9,32 +9,117 @@ import VisionCamera
 
 /// Thin non-blocking native iOS VisionCamera v4 Frame Processor Plugin (`"scanCardRois"`).
 ///
-/// Stage 0 (`<0.5 ms` Y-plane):
-/// - Detects card bounds on light backgrounds (e.g. white 3D-printed chute) via a 64x64 strided
-///   luma/edge scan, falling back cleanly to `arguments["cardRect"]` on dark playmats.
-/// - Computes `meanLuma`, `sharpness` (4-neighbor Laplacian variance), and an exposure-immune
-///   z-scored 8x8 `lumaSignature` inside the 8%-inset interior of the detected card, evaluated
-///   with `1 - Pearson` correlation distance.
-/// - Measures `glareRatio` strictly across the Title + Bottom Collector ROI strips so glossy
-///   foil center-art glare never rejects frames with readable text strips.
-/// - Tracks native motion and `sawMotionSinceLatch` for zero-tap stack scanning.
+/// Full-frame, off-center & partial-card OCR architecture:
+///
+/// Stage 0 (`<0.5 ms` Y-plane on camera thread):
+/// - Measures `meanLuma`, `glareRatio` (`luma >= 250`), an exposure-immune z-scored 8x8
+///   `lumaSignature`, and 4x4 top-quartile tile `sharpness` across the full frame (`0.05..0.95`).
+/// - Top-3-tile Laplacian variance ensures a sharp card in ANY corner or partially in frame
+///   passes sharpness even when 70%+ of the frame is a smooth white chute/desk background.
+/// - Tracks native motion (`1 - Pearson`) and `sawMotionSinceLatch` for zero-tap stack scanning.
 ///
 /// Stage 1 (100% non-blocking async Apple Vision):
-/// - Crops compact upright grayscale `CGImage` strips with automatic dark-strip inversion
-///   (`255 - v` when median luma < 110), soft contrast stretch, and up to 2x bilinear upscale
-///   on narrow bottom collector crops (`cropW < 360`, capped at 480 px).
-/// - Dispatches `VNRecognizeTextRequest` on `DispatchQueue.global(qos: .userInitiated)` without
-///   retaining `CVPixelBuffer` across threads; returns immediately in `<2 ms`.
+/// - Task A: Full upright frame (`x = 0..1, y = 0..1`, `maxTargetWidth = 640`, normal polarity)
+///   extracts up to 8 top-to-bottom `candidateLines` + `titleText` + any collector lines
+///   anywhere in the frame (no vertical/horizontal cutoff).
+/// - Task B: Generous dark-inverted lower half (`x = 0..1, y = 0.45..1.0`, `maxTargetWidth = 640`,
+///   ALWAYS inverted `255 - v` + soft contrast stretch + 2x upscale if narrow) reads white-on-black
+///   collector strips (`C 0103 MKM·EN`, `R 0184 SOS·EN`, etc.) at any stack height or offset.
+/// - Dark borderless title fallback: if Task A finds no candidate lines (e.g. `Warleader's Call`),
+///   derives an inverted upper-60% `CGImage` from Task A's grayscale pixels on the background queue
+///   and runs a quick Vision pass before publishing `completedOcr`.
 @objc(ManadrainOcrFrameProcessorPlugin)
 public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private static let latchMotionSpikeThreshold = 0.055
   private static let latchSettledMotionThreshold = 0.045
-  private static let cardInteriorInset = 0.08
-  private static let boundsGridSize = 64
-  private static let darkStripInvertPivot = 110
   private static let narrowCollectorUpscaleCutoff = 360
   private static let zScoreMinStd = 2.0
+  private static let maxCandidateLines = 8
+  private static let defaultFallbackConfidence = 0.95
+  private static let glareLumaThreshold = 250
+
+  private static let fullFrameStatsRect = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
+  private static let fullFrameOcrRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.45, width: 1.0, height: 0.55)
+
+  private static let knownLangPattern =
+    "(?:EN|JP|JA|DE|FR|IT|ES|SP|PT|KO|KR|RU|CS|CT|ZHS|ZHT|PH)"
+
+  private static let collectorSetLangRegex = try! NSRegularExpression(
+    pattern: "(?:^|[\\s·•\\-|,])([A-Z0-9]{3,5})\\s*[·•\\-|.,:]\\s*\(knownLangPattern)(?=$|[\\s·•\\-|,])",
+    options: [.caseInsensitive]
+  )
+  private static let collectorSpaceSetLangRegex = try! NSRegularExpression(
+    pattern: "^[A-Z0-9]{3,4}\\s+\(knownLangPattern)(?=$|\\s)",
+    options: []
+  )
+  private static let collectorRarityNumRegex = try! NSRegularExpression(
+    pattern: "(?:^|[\\s·•\\-|])([CURMPLSBT])\\s+([O0-9]{2,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])",
+    options: []
+  )
+  private static let collectorLeadingRarityNumRegex = try! NSRegularExpression(
+    pattern: "^([CURMPLSBT])\\s+(\\d{1,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])",
+    options: []
+  )
+  private static let collectorFractionRegex = try! NSRegularExpression(
+    pattern: "(?:^|[\\s·•\\-|])[O0-9]{1,4}[a-zA-Z]{0,2}[★☆*]?\\s*/\\s*\\d{2,4}(?=$|[\\s·•\\-|])",
+    options: []
+  )
+  private static let collectorPaddedNumRegex = try! NSRegularExpression(
+    pattern: "(?:^|[\\s·•\\-|])0\\d{2,3}[a-zA-Z]{0,2}[★☆*]?(?=$|[\\s·•\\-|])",
+    options: []
+  )
+  private static let standaloneTypeLineRegex = try! NSRegularExpression(
+    pattern: "^(?:(?:legendary|basic|snow|token|kindred|tribal|world|ongoing)\\s+)*(?:artifact|battle|creature|enchantment|instant|land|planeswalker|sorcery)(?:\\s*[—–\\-]\\s*.*)?$",
+    options: [.caseInsensitive]
+  )
+  private static let pureManaCostLineRegex = try! NSRegularExpression(
+    pattern: "^(?:\\{[0-9WUBRGXCSPTQE/\\s]+\\}|[0-9]{1,2}[WUBRGXCO@©®]{0,6}|X[0-9]{0,2}[WUBRGXC]{0,5}|[WUBRGXC]{1,2}|[0-9]+)(?:\\s+(?:\\{[0-9WUBRGXCSPTQE/\\s]+\\}|[0-9]{1,2}|[WUBRGXC]{1,3}|[O@©®•●○]))*$",
+    options: []
+  )
+  private static let leadingFrameJunkRegex = try! NSRegularExpression(
+    pattern: "^[\\s|\\[\\]_=—–~•·*]+",
+    options: []
+  )
+  private static let trailingFrameJunkRegex = try! NSRegularExpression(
+    pattern: "[\\s|\\[\\]_=—–~•·*]+$",
+    options: []
+  )
+  private static let trailingBracesRegex = try! NSRegularExpression(
+    pattern: "(?:\\s*\\{[0-9WUBRGXCSPTQE/\\s]+\\})+\\s*$",
+    options: [.caseInsensitive]
+  )
+  private static let trailingGlyphsRegex = try! NSRegularExpression(
+    pattern: "[\\s|]*[\\u2460-\\u2473\\u24EA\\u25CF\\u25CB\\u25CE\\u25C9\\u2022\\u00A9\\u00AE\\u2122\\u2600-\\u26FF\\u2700-\\u27BF]+(?:\\s*[\\u2460-\\u2473\\u24EA\\u25CF\\u25CB\\u25CE\\u25C9\\u2022\\u00A9\\u00AE\\u2122\\u2600-\\u26FF\\u2700-\\u27BF]+)*\\s*$",
+    options: []
+  )
+  private static let trailingParensRegex = try! NSRegularExpression(
+    pattern: "(?:\\s*\\((?:[0-9]{1,2}|[WUBRGXC]{1,3}|[0-9]/[WUBRG]|[WUBRG]/[WUBRG]|[WUBRG]/P)\\))+\\s*$",
+    options: []
+  )
+  private static let trailingManaRegex = try! NSRegularExpression(
+    pattern: "(?:\\s{2,}|\\s+\\|\\s*|\\s+)(?:(?:[0-9]{1,2}[WUBRGXCO@©®]{0,6}|[WUBRGXC]{1,6}|X[0-9]{0,2}[WUBRGXC]{0,5})(?:\\s+(?:[0-9]{1,2}|[WUBRGXC]{1,4}|[O@©®•]))*)\\s*$",
+    options: []
+  )
+  private static let trailingWordGuardRegex = try! NSRegularExpression(
+    pattern: "^(?:and|of|the|in|to)$",
+    options: [.caseInsensitive]
+  )
+  private static let multiSpaceORegex = try! NSRegularExpression(
+    pattern: "\\s{2,}O\\s*$",
+    options: []
+  )
+  private static let setCodeTokenRegex = try! NSRegularExpression(pattern: "^[A-Z0-9]{3,5}$", options: [])
+  private static let setCodeAdjacentRegex = try! NSRegularExpression(pattern: "^[A-Z0-9]{3,4}$", options: [])
+  private static let collectorNumShapeRegex = try! NSRegularExpression(pattern: "^0\\d+[A-Z]$|^\\d{3,4}[A-Z]$", options: [])
+  private static let fourDigitRegex = try! NSRegularExpression(pattern: "^\\d{4}$", options: [])
+
+  private static let setCodeStopwords: Set<String> = [
+    "THE", "AND", "FOR", "NOT", "INC", "LLC", "WIZ", "ILL", "ART", "TM",
+    "OF", "BY", "CO", "WOTC", "MTG", "NEW", "ALL", "YES", "NO", "YOU",
+    "ARE", "WAS", "HAS", "HAD", "CAN", "MAY", "ITS", "ONE", "TWO", "END"
+  ]
 
   private struct YStats {
     let meanLuma: Double
@@ -43,13 +128,41 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let lumaSignature: [Double]
   }
 
+  private struct CroppedGrayscale {
+    let image: CGImage
+    let pixels: [UInt8]
+    let width: Int
+    let height: Int
+  }
+
+  private struct DetectedLine {
+    let text: String
+    let left: Double
+    let top: Double
+    let right: Double
+    let bottom: Double
+    let confidence: Double
+  }
+
+  private struct ExtractedTitle {
+    let titleText: String
+    let titleConfidence: Double
+    let candidateLines: [String]
+  }
+
+  private struct ExtractedCollector {
+    let lines: [String]
+    let text: String
+    let confidence: Double
+  }
+
   private struct CompletedOcrPayload {
     let titleText: String
     let bottomText: String
     let titleConfidence: Double
     let bottomConfidence: Double
+    let candidateLines: [String]
     let stats: YStats
-    let detectedCardRect: CGRect?
   }
 
   private let defaultRecognitionLevel: VNRequestTextRecognitionLevel
@@ -83,8 +196,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         bottomText: ready.bottomText,
         titleConfidence: ready.titleConfidence,
         bottomConfidence: ready.bottomConfidence,
+        candidateLines: ready.candidateLines,
         stats: ready.stats,
-        detectedCardRect: ready.detectedCardRect,
         ocrSkipped: false,
         asyncResult: true,
         startTime: startTime
@@ -95,25 +208,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       return emptyResult(startTime: startTime, ocrSkipped: true)
     }
 
-    let cardRect = parseRect(
-      arguments?["cardRect"] as? [AnyHashable: Any],
-      defaultX: 0.14,
-      defaultY: 0.17,
-      defaultW: 0.72,
-      defaultH: 0.56
-    )
-
-    let titleYStart = clamp(readDouble(arguments, "titleYStart", 0.02), 0.0, 0.45)
-    let titleYEnd = clamp(readDouble(arguments, "titleYEnd", 0.15), titleYStart + 0.02, 0.50)
-    let titleXStart = clamp(readDouble(arguments, "titleXStart", 0.03), 0.0, 0.50)
-    let titleXEnd = clamp(readDouble(arguments, "titleXEnd", 0.80), titleXStart + 0.20, 1.0)
-    let bottomYStart = clamp(readDouble(arguments, "bottomYStart", 0.85), 0.55, 0.96)
-    let bottomYEnd = clamp(readDouble(arguments, "bottomYEnd", 0.97), bottomYStart + 0.02, 1.0)
-    let bottomXStart = clamp(readDouble(arguments, "bottomXStart", 0.02), 0.0, 0.50)
-    let bottomXEnd = clamp(readDouble(arguments, "bottomXEnd", 0.65), bottomXStart + 0.20, 1.0)
-
-    let minSharpness = readDouble(arguments, "minSharpness", 18.0)
-    let maxGlareRatio = readDouble(arguments, "maxGlareRatio", 0.18)
+    let minSharpness = readDouble(arguments, "minSharpness", 10.0)
+    let maxGlareRatio = readDouble(arguments, "maxGlareRatio", 0.45)
     let minMeanLuma = readDouble(arguments, "minMeanLuma", 12.0)
     let maxMotionDelta = readDouble(arguments, "maxMotionDelta", 0.11)
     let runOcr = readBool(arguments, "runOcr", true)
@@ -132,7 +228,6 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
     let orientation = frame.orientation
 
-    // Lock pixelBuffer once for Stage 0 analysis AND (if eligible) tiny dual-strip CGImage crops
     CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -197,38 +292,14 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       return (29 * b + 150 * g + 77 * r) >> 8
     }
 
-    // 2. Stage 0: Light-bg card-bounds detection + 8%-inset z-scored interior stats + ROI-scoped glare
-    let detectedCardRect = detectCardBoundsOnLightBg(
-      uprightWidth: uprightWidth,
-      uprightHeight: uprightHeight,
-      sampleLuma: sampleUprightLuma
-    )
-    let effectiveCardRect = detectedCardRect ?? cardRect
-    let statsRect = insetRect(effectiveCardRect, insetFraction: Self.cardInteriorInset)
-
-    let titleRect = CGRect(
-      x: effectiveCardRect.origin.x + effectiveCardRect.size.width * titleXStart,
-      y: effectiveCardRect.origin.y + effectiveCardRect.size.height * titleYStart,
-      width: effectiveCardRect.size.width * (titleXEnd - titleXStart),
-      height: effectiveCardRect.size.height * (titleYEnd - titleYStart)
-    )
-    let bottomRect = CGRect(
-      x: effectiveCardRect.origin.x + effectiveCardRect.size.width * bottomXStart,
-      y: effectiveCardRect.origin.y + effectiveCardRect.size.height * bottomYStart,
-      width: effectiveCardRect.size.width * (bottomXEnd - bottomXStart),
-      height: effectiveCardRect.size.height * (bottomYEnd - bottomYStart)
-    )
-
+    // 2. Stage 0: Full-frame (`0.05..0.95`) Y-plane stats with 4x4 top-quartile tile sharpness
     let stats = computeYPlaneStats(
       uprightWidth: uprightWidth,
       uprightHeight: uprightHeight,
-      statsRect: statsRect,
-      titleRect: titleRect,
-      bottomRect: bottomRect,
+      statsRect: Self.fullFrameStatsRect,
       sampleLuma: sampleUprightLuma
     )
 
-    // Exposure-immune frame-to-frame motion delta (`1 - Pearson`) inside the card interior
     let motionDelta = computeSignatureDelta(prevLumaSignature, stats.lumaSignature)
     if !stats.lumaSignature.isEmpty {
       prevLumaSignature = stats.lumaSignature
@@ -267,7 +338,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         stats.glareRatio <= maxGlareRatio
       )
 
-    // 3. Crop compact preprocessed grayscale strips & dispatch Apple Vision asynchronously
+    // 3. Crop compact upright grayscale buffers & dispatch Apple Vision asynchronously
     if runOcr && !latchedIdle && gatesPass {
       var acquiredFlight = false
       stateLock.lock()
@@ -280,34 +351,34 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       if acquiredFlight {
         sawMotionSinceLatch = false
 
-        let titleImage = cropUprightGrayscaleCGImage(
+        let fullCrop = cropUprightGrayscale(
           uprightWidth: uprightWidth,
           uprightHeight: uprightHeight,
-          roi: titleRect,
-          maxTargetWidth: 480,
+          roi: Self.fullFrameOcrRect,
+          maxTargetWidth: 640,
           enhanceContrast: enhanceContrast,
-          invertIfDark: true,
+          forceInvert: false,
           upscaleIfNarrow: false,
           sampleLuma: sampleUprightLuma
         )
-        let bottomImage = cropUprightGrayscaleCGImage(
+        let collectorCrop = cropUprightGrayscale(
           uprightWidth: uprightWidth,
           uprightHeight: uprightHeight,
-          roi: bottomRect,
-          maxTargetWidth: 480,
+          roi: Self.lowerCollectorOcrRect,
+          maxTargetWidth: 640,
           enhanceContrast: enhanceContrast,
-          invertIfDark: true,
+          forceInvert: true,
           upscaleIfNarrow: true,
           sampleLuma: sampleUprightLuma
         )
 
-        if titleImage == nil && bottomImage == nil {
+        if fullCrop == nil && collectorCrop == nil {
           stateLock.lock()
           ocrInFlight = false
           stateLock.unlock()
         } else {
           let capturedStats = stats
-          let capturedRect = detectedCardRect
+          let capturedEnhance = enhanceContrast
 
           DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -317,32 +388,96 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
               self.stateLock.unlock()
             }
 
-            var titleOut: (text: String, confidence: Double) = ("", 0.0)
-            var bottomOut: (text: String, confidence: Double) = ("", 0.0)
+            var linesA: [DetectedLine] = []
+            var linesB: [DetectedLine] = []
+            let resultsLock = NSLock()
+            let group = DispatchGroup()
 
-            if let tImg = titleImage {
-              let req = self.makeTextRequest(level: recognitionLevel)
-              let handler = VNImageRequestHandler(cgImage: tImg, orientation: .up, options: [:])
-              if (try? handler.perform([req])) != nil {
-                titleOut = self.extractText(from: req)
+            if let fc = fullCrop {
+              group.enter()
+              DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                let req = self.makeTextRequest(level: recognitionLevel)
+                let handler = VNImageRequestHandler(cgImage: fc.image, orientation: .up, options: [:])
+                if (try? handler.perform([req])) != nil {
+                  let extracted = self.extractDetectedLines(from: req, imgW: fc.width, imgH: fc.height)
+                  resultsLock.lock()
+                  linesA = extracted
+                  resultsLock.unlock()
+                }
               }
             }
 
-            if let bImg = bottomImage {
-              let req = self.makeTextRequest(level: recognitionLevel)
-              let handler = VNImageRequestHandler(cgImage: bImg, orientation: .up, options: [:])
-              if (try? handler.perform([req])) != nil {
-                bottomOut = self.extractText(from: req)
+            if let cc = collectorCrop {
+              group.enter()
+              DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                let req = self.makeTextRequest(level: recognitionLevel)
+                let handler = VNImageRequestHandler(cgImage: cc.image, orientation: .up, options: [:])
+                if (try? handler.perform([req])) != nil {
+                  let extracted = self.extractDetectedLines(from: req, imgW: cc.width, imgH: cc.height)
+                  resultsLock.lock()
+                  linesB = extracted
+                  resultsLock.unlock()
+                }
               }
+            }
+
+            group.wait()
+
+            let fullW = fullCrop?.width ?? 0
+            let fullH = fullCrop?.height ?? 0
+            let colW = collectorCrop?.width ?? 0
+            let colH = collectorCrop?.height ?? 0
+
+            var titleRes = self.extractTitleFromLines(linesA, imgW: fullW, imgH: fullH)
+            let collectorA = self.extractTaskACollectorLines(linesA, imgW: fullW, imgH: fullH)
+            let combinedCollector = self.combineCollectorLines(
+              taskBLines: linesB,
+              taskBImgW: colW,
+              taskBImgH: colH,
+              taskACollectorLines: collectorA.lines,
+              taskACollectorConfidence: collectorA.confidence
+            )
+
+            // Dark borderless title fallback (e.g. Warleader's Call: white text on dark art)
+            if titleRes.candidateLines.isEmpty {
+              var invTitle = ExtractedTitle(titleText: "", titleConfidence: 0.0, candidateLines: [])
+              if let fc = fullCrop,
+                 let invSub = self.createInvertedSubCGImage(
+                   from: fc,
+                   widthRatio: 1.0,
+                   heightRatio: 0.60,
+                   enhanceContrast: capturedEnhance
+                 ) {
+                let req = self.makeTextRequest(level: recognitionLevel)
+                let handler = VNImageRequestHandler(cgImage: invSub.image, orientation: .up, options: [:])
+                if (try? handler.perform([req])) != nil {
+                  let invLines = self.extractDetectedLines(from: req, imgW: invSub.width, imgH: invSub.height)
+                  invTitle = self.extractTitleFromLines(invLines, imgW: invSub.width, imgH: invSub.height)
+                }
+              }
+
+              let lowerInvTitle = self.extractTitleFromLines(linesB, imgW: colW, imgH: colH)
+              let merged = self.mergeCandidateLists(invTitle.candidateLines, lowerInvTitle.candidateLines)
+              let finalTitle = merged.first ?? ""
+              let finalConf: Double = !invTitle.titleText.isEmpty
+                ? invTitle.titleConfidence
+                : (!lowerInvTitle.titleText.isEmpty ? lowerInvTitle.titleConfidence : 0.0)
+              titleRes = ExtractedTitle(
+                titleText: finalTitle,
+                titleConfidence: finalConf,
+                candidateLines: merged
+              )
             }
 
             let payload = CompletedOcrPayload(
-              titleText: titleOut.text,
-              bottomText: bottomOut.text,
-              titleConfidence: titleOut.confidence,
-              bottomConfidence: bottomOut.confidence,
-              stats: capturedStats,
-              detectedCardRect: capturedRect
+              titleText: titleRes.titleText,
+              bottomText: combinedCollector.text,
+              titleConfidence: titleRes.titleConfidence,
+              bottomConfidence: combinedCollector.confidence,
+              candidateLines: titleRes.candidateLines,
+              stats: capturedStats
             )
 
             self.stateLock.lock()
@@ -359,13 +494,17 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       bottomText: "",
       titleConfidence: 0.0,
       bottomConfidence: 0.0,
+      candidateLines: [],
       stats: stats,
-      detectedCardRect: detectedCardRect,
       ocrSkipped: true,
       asyncResult: false,
       startTime: startTime
     )
   }
+
+  // ---------------------------------------------------------------------------
+  // Bounding-Box Line Extraction (mirrors `ocrLineExtractor.ts`)
+  // ---------------------------------------------------------------------------
 
   private func makeTextRequest(
     level: VNRequestTextRecognitionLevel
@@ -377,69 +516,472 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     return request
   }
 
-  private func extractText(from request: VNRecognizeTextRequest) -> (text: String, confidence: Double) {
-    guard let observations = request.results, !observations.isEmpty else {
-      return ("", 0.0)
+  private func extractDetectedLines(
+    from request: VNRecognizeTextRequest,
+    imgW: Int,
+    imgH: Int
+  ) -> [DetectedLine] {
+    guard let observations = request.results, !observations.isEmpty, imgW > 0, imgH > 0 else {
+      return []
     }
-
-    var lines: [String] = []
-    var confSum = 0.0
-    var confCount = 0
-
+    var out: [DetectedLine] = []
+    out.reserveCapacity(observations.count)
+    let w = Double(imgW)
+    let h = Double(imgH)
     for obs in observations {
       guard let candidate = obs.topCandidates(1).first else { continue }
       let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !trimmed.isEmpty {
-        lines.append(trimmed)
-        confSum += Double(candidate.confidence)
-        confCount += 1
+      if trimmed.isEmpty { continue }
+      // Vision boundingBox uses bottom-left normalized origin -> convert to top-left pixels
+      let box = obs.boundingBox
+      let left = Double(box.minX) * w
+      let right = Double(box.maxX) * w
+      let top = (1.0 - Double(box.maxY)) * h
+      let bottom = (1.0 - Double(box.minY)) * h
+      let rawConf = Double(candidate.confidence)
+      let conf = rawConf > 0.0 ? clamp(rawConf, 0.0, 1.0) : Self.defaultFallbackConfidence
+      out.append(DetectedLine(text: trimmed, left: left, top: top, right: right, bottom: bottom, confidence: conf))
+    }
+    return out
+  }
+
+  private func sortLinesTopThenLeft(_ lines: [DetectedLine]) -> [DetectedLine] {
+    return lines
+      .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+      .sorted { lhs, rhs in
+        if lhs.top != rhs.top { return lhs.top < rhs.top }
+        return lhs.left < rhs.left
+      }
+  }
+
+  private func countLetters(_ text: String) -> Int {
+    var count = 0
+    for ch in text {
+      if ch.isLetter { count += 1 }
+    }
+    return count
+  }
+
+  private func countAlnum(_ text: String) -> Int {
+    var count = 0
+    for ch in text {
+      if ch.isLetter || ch.isNumber { count += 1 }
+    }
+    return count
+  }
+
+  private func regexMatches(_ regex: NSRegularExpression, in text: String) -> Bool {
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    return regex.firstMatch(in: text, options: [], range: range) != nil
+  }
+
+  private func regexFirstMatch(_ regex: NSRegularExpression, in text: String) -> NSTextCheckingResult? {
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    return regex.firstMatch(in: text, options: [], range: range)
+  }
+
+  private func regexReplace(_ regex: NSRegularExpression, in text: String, with replacement: String) -> String {
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+  }
+
+  private func captureGroup(_ match: NSTextCheckingResult, at index: Int, in text: String) -> String? {
+    guard index < match.numberOfRanges else { return nil }
+    let r = match.range(at: index)
+    guard r.location != NSNotFound, let swiftRange = Range(r, in: text) else { return nil }
+    return String(text[swiftRange])
+  }
+
+  private func isLikelyCopyrightYear(_ raw: String) -> Bool {
+    guard regexMatches(Self.fourDigitRegex, in: raw), let n = Int(raw) else { return false }
+    return n >= 1993 && n <= 2035
+  }
+
+  private func isPlausibleSetCodeToken(_ token: String) -> Bool {
+    let upper = token.uppercased()
+    guard upper.count >= 3 && upper.count <= 5 else { return false }
+    guard regexMatches(Self.setCodeTokenRegex, in: upper) else { return false }
+    guard upper.contains(where: { $0 >= "A" && $0 <= "Z" }) else { return false }
+    if regexMatches(Self.collectorNumShapeRegex, in: upper) { return false }
+    return !Self.setCodeStopwords.contains(upper)
+  }
+
+  private func cleanCandidateTitleLine(_ raw: String) -> String {
+    var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    text = regexReplace(Self.leadingFrameJunkRegex, in: text, with: "")
+    text = regexReplace(Self.trailingFrameJunkRegex, in: text, with: "")
+    text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { return "" }
+
+    let afterBraces = regexReplace(Self.trailingBracesRegex, in: text, with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if countLetters(afterBraces) >= 2 {
+      text = afterBraces
+    }
+
+    let afterGlyphs = regexReplace(Self.trailingGlyphsRegex, in: text, with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if countLetters(afterGlyphs) >= 2 {
+      text = afterGlyphs
+    }
+
+    let afterParens = regexReplace(Self.trailingParensRegex, in: text, with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if countLetters(afterParens) >= 2 {
+      text = afterParens
+    }
+
+    for _ in 0..<3 {
+      guard let match = regexFirstMatch(Self.trailingManaRegex, in: text),
+            let swiftRange = Range(match.range, in: text) else {
+        break
+      }
+      let candidatePrefix = String(text[..<swiftRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let strippedSegment = String(text[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+      if countLetters(candidatePrefix) < 2 { break }
+
+      let lastWord = candidatePrefix.split(whereSeparator: { $0.isWhitespace }).last.map(String.init) ?? ""
+      if regexMatches(Self.trailingWordGuardRegex, in: lastWord) { break }
+
+      if strippedSegment == "O" && !regexMatches(Self.multiSpaceORegex, in: text) { break }
+
+      text = candidatePrefix
+    }
+
+    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private func isPureManaCostLine(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return true }
+    if countLetters(trimmed) < 2 { return true }
+    return regexMatches(Self.pureManaCostLineRegex, in: trimmed)
+  }
+
+  private func looksLikeCollectorLine(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return false }
+
+    if let match = regexFirstMatch(Self.collectorSetLangRegex, in: trimmed),
+       let setTok = captureGroup(match, at: 1, in: trimmed),
+       isPlausibleSetCodeToken(setTok) {
+      return true
+    }
+
+    if regexMatches(Self.collectorSpaceSetLangRegex, in: trimmed) {
+      let firstTok = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+      if isPlausibleSetCodeToken(firstTok) {
+        return true
       }
     }
 
-    let avgConf = confCount > 0 ? clamp(confSum / Double(confCount), 0.0, 1.0) : 0.0
-    return (lines.joined(separator: "\n"), avgConf)
+    if let match = regexFirstMatch(Self.collectorRarityNumRegex, in: trimmed),
+       let num = captureGroup(match, at: 2, in: trimmed),
+       num.contains(where: { $0.isNumber }),
+       (!isLikelyCopyrightYear(num) || num.hasPrefix("0")) {
+      return true
+    }
+
+    if let match = regexFirstMatch(Self.collectorLeadingRarityNumRegex, in: trimmed),
+       let num = captureGroup(match, at: 2, in: trimmed),
+       (!isLikelyCopyrightYear(num) || num.hasPrefix("0")) {
+      return true
+    }
+
+    if regexMatches(Self.collectorFractionRegex, in: trimmed) {
+      return true
+    }
+
+    if regexMatches(Self.collectorPaddedNumRegex, in: trimmed) {
+      return true
+    }
+
+    return false
   }
 
-  private func sampleStripGlareRatio(
-    uprightWidth: Int,
-    uprightHeight: Int,
-    titleRect: CGRect,
-    bottomRect: CGRect,
-    sampleLuma: (Int, Int) -> Int
-  ) -> Double {
-    var saturated = 0
-    var total = 0
+  private func isBoilerplateLine(_ raw: String) -> Bool {
+    let lower = raw.lowercased()
+    return lower.contains("wizards of the coast") ||
+      lower.contains("illustrated by") ||
+      lower.contains("illus.") ||
+      lower.contains("™ & ©") ||
+      lower.contains("tm & ©") ||
+      lower.contains("© 199") ||
+      lower.contains("© 20")
+  }
 
-    func scanStrip(_ rect: CGRect) {
-      let x0 = min(max(Int((Double(rect.origin.x) * Double(uprightWidth)).rounded()), 0), uprightWidth - 1)
-      let y0 = min(max(Int((Double(rect.origin.y) * Double(uprightHeight)).rounded()), 0), uprightHeight - 1)
-      let w = min(max(4, Int((Double(rect.size.width) * Double(uprightWidth)).rounded())), uprightWidth - x0)
-      let h = min(max(4, Int((Double(rect.size.height) * Double(uprightHeight)).rounded())), uprightHeight - y0)
-      let cols = 16
-      let rows = 4
-      for ry in 0..<rows {
-        let uy = y0 + ((ry * 2 + 1) * h) / (rows * 2)
-        for rx in 0..<cols {
-          let ux = x0 + ((rx * 2 + 1) * w) / (cols * 2)
-          if sampleLuma(ux, uy) >= 248 {
-            saturated += 1
+  private func isCopyrightOnlyLine(_ raw: String) -> Bool {
+    return isBoilerplateLine(raw) && !looksLikeCollectorLine(raw)
+  }
+
+  private func looksLikeAdjacentSetCodeLine(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || isBoilerplateLine(trimmed) { return false }
+    let seps = CharacterSet(charactersIn: " \t\n\r·•-|.,:")
+    let firstTok = trimmed.components(separatedBy: seps).first(where: { !$0.isEmpty }) ?? ""
+    return regexMatches(Self.setCodeAdjacentRegex, in: firstTok) && isPlausibleSetCodeToken(firstTok)
+  }
+
+  private func extractTitleFromLines(
+    _ lines: [DetectedLine],
+    imgW: Int,
+    imgH: Int
+  ) -> ExtractedTitle {
+    guard imgW > 0, imgH > 0, !lines.isEmpty else {
+      return ExtractedTitle(titleText: "", titleConfidence: 0.0, candidateLines: [])
+    }
+
+    let sorted = sortLinesTopThenLeft(lines)
+    var strong: [(String, Double)] = []
+    var short: [(String, Double)] = []
+    var seen = Set<String>()
+
+    for line in sorted {
+      let raw = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if raw.isEmpty { continue }
+      if isBoilerplateLine(raw) || looksLikeCollectorLine(raw) || isPureManaCostLine(raw) {
+        continue
+      }
+
+      let cleaned = cleanCandidateTitleLine(raw)
+      if cleaned.isEmpty || countLetters(cleaned) < 2 { continue }
+      if regexMatches(Self.standaloneTypeLineRegex, in: cleaned) { continue }
+      if cleaned.count > 56 || cleaned.contains(". ") { continue }
+
+      let key = cleaned.lowercased()
+      if !seen.insert(key).inserted { continue }
+
+      if cleaned.count >= 3 && countAlnum(cleaned) >= 3 {
+        strong.append((cleaned, line.confidence))
+        if strong.count >= Self.maxCandidateLines { break }
+      } else if short.count < 2 {
+        short.append((cleaned, line.confidence))
+      }
+    }
+
+    let ordered = !strong.isEmpty ? strong : short
+    guard let first = ordered.first else {
+      return ExtractedTitle(titleText: "", titleConfidence: 0.0, candidateLines: [])
+    }
+
+    return ExtractedTitle(
+      titleText: first.0,
+      titleConfidence: first.1,
+      candidateLines: ordered.prefix(Self.maxCandidateLines).map { $0.0 }
+    )
+  }
+
+  private func extractTaskACollectorLines(
+    _ lines: [DetectedLine],
+    imgW: Int,
+    imgH: Int
+  ) -> ExtractedCollector {
+    guard imgW > 0, imgH > 0, !lines.isEmpty else {
+      return ExtractedCollector(lines: [], text: "", confidence: 0.0)
+    }
+
+    let sorted = sortLinesTopThenLeft(lines)
+    var selected: [String] = []
+    var seen = Set<String>()
+    var confSum = 0.0
+    var confCount = 0
+
+    for i in 0..<sorted.count {
+      let line = sorted[i]
+      let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if text.isEmpty { continue }
+
+      if looksLikeCollectorLine(text) {
+        if seen.insert(text.lowercased()).inserted {
+          selected.append(text)
+          confSum += line.confidence
+          confCount += 1
+        }
+        if i + 1 < sorted.count {
+          let next = sorted[i + 1]
+          if (next.top - line.top) <= Double(imgH) * 0.10 {
+            let nextText = next.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nextText.isEmpty &&
+               !looksLikeCollectorLine(nextText) &&
+               looksLikeAdjacentSetCodeLine(nextText) &&
+               seen.insert(nextText.lowercased()).inserted {
+              selected.append(nextText)
+              confSum += next.confidence
+              confCount += 1
+            }
           }
-          total += 1
         }
       }
     }
 
-    scanStrip(titleRect)
-    scanStrip(bottomRect)
-    return total > 0 ? Double(saturated) / Double(total) : 0.0
+    let avgConf = confCount > 0 ? confSum / Double(confCount) : 0.0
+    return ExtractedCollector(lines: selected, text: selected.joined(separator: "\n"), confidence: avgConf)
   }
+
+  private func combineCollectorLines(
+    taskBLines: [DetectedLine],
+    taskBImgW: Int,
+    taskBImgH: Int,
+    taskACollectorLines: [String],
+    taskACollectorConfidence: Double
+  ) -> ExtractedCollector {
+    let sortedB = sortLinesTopThenLeft(taskBLines)
+    var matched: [String] = []
+    var seen = Set<String>()
+    var confSum = 0.0
+    var confCount = 0
+
+    func addLine(_ text: String, _ conf: Double) {
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty { return }
+      if !seen.insert(trimmed.lowercased()).inserted { return }
+      matched.append(trimmed)
+      confSum += conf
+      confCount += 1
+    }
+
+    for i in 0..<sortedB.count {
+      let line = sortedB[i]
+      let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if text.isEmpty { continue }
+
+      if looksLikeCollectorLine(text) {
+        addLine(text, line.confidence)
+        if i + 1 < sortedB.count {
+          let next = sortedB[i + 1]
+          if taskBImgH <= 0 || (next.top - line.top) <= Double(taskBImgH) * 0.25 {
+            let nextText = next.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nextText.isEmpty &&
+               !looksLikeCollectorLine(nextText) &&
+               looksLikeAdjacentSetCodeLine(nextText) {
+              addLine(nextText, next.confidence)
+            }
+          }
+        }
+      }
+    }
+
+    let taskAConf = taskACollectorConfidence > 0.0 ? taskACollectorConfidence : Self.defaultFallbackConfidence
+    for lineText in taskACollectorLines {
+      addLine(lineText, taskAConf)
+    }
+
+    if !matched.isEmpty {
+      let avgConf = confCount > 0 ? confSum / Double(confCount) : Self.defaultFallbackConfidence
+      return ExtractedCollector(lines: matched, text: matched.joined(separator: "\n"), confidence: avgConf)
+    }
+
+    let nonCopyrightB = sortedB.filter {
+      !isCopyrightOnlyLine($0.text) && (taskBImgW <= 0 || $0.text.trimmingCharacters(in: .whitespacesAndNewlines).count <= 48)
+    }
+    if nonCopyrightB.isEmpty {
+      return ExtractedCollector(lines: [], text: "", confidence: 0.0)
+    }
+
+    let lowerHalf = taskBImgH > 0
+      ? nonCopyrightB.filter { $0.top >= Double(taskBImgH) * 0.45 }
+      : nonCopyrightB
+    let pool = !lowerHalf.isEmpty ? lowerHalf : Array(nonCopyrightB.suffix(1))
+    let tail = Array(pool.suffix(2))
+    let fallbackLines = tail.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let avgConf = tail.reduce(0.0) { $0 + $1.confidence } / Double(tail.count)
+    return ExtractedCollector(lines: fallbackLines, text: fallbackLines.joined(separator: "\n"), confidence: avgConf)
+  }
+
+  private func mergeCandidateLists(_ primary: [String], _ secondary: [String]) -> [String] {
+    var merged: [String] = []
+    var seen = Set<String>()
+    for item in primary {
+      if merged.count >= Self.maxCandidateLines { break }
+      if seen.insert(item.lowercased()).inserted { merged.append(item) }
+    }
+    for item in secondary {
+      if merged.count >= Self.maxCandidateLines { break }
+      if seen.insert(item.lowercased()).inserted { merged.append(item) }
+    }
+    return merged
+  }
+
+  private func createInvertedSubCGImage(
+    from source: CroppedGrayscale,
+    widthRatio: Double,
+    heightRatio: Double,
+    enhanceContrast: Bool
+  ) -> (image: CGImage, width: Int, height: Int)? {
+    let subW = min(max(8, Int((Double(source.width) * widthRatio).rounded())), source.width)
+    let subH = min(max(8, Int((Double(source.height) * heightRatio).rounded())), source.height)
+    let total = subW * subH
+
+    var inverted = [Int](repeating: 0, count: total)
+    var histogram = [Int](repeating: 0, count: 256)
+    for y in 0..<subH {
+      let srcRow = y * source.width
+      let dstRow = y * subW
+      for x in 0..<subW {
+        let inv = 255 - Int(source.pixels[srcRow + x])
+        inverted[dstRow + x] = inv
+        histogram[inv] += 1
+      }
+    }
+
+    let pLowTarget = Int(Double(total) * 0.04)
+    let pHighTarget = Int(Double(total) * 0.96)
+    var lowCut = 0
+    var highCut = 255
+    var foundLow = false
+    var acc = 0
+    for i in 0..<256 {
+      acc += histogram[i]
+      if !foundLow && acc >= pLowTarget {
+        lowCut = i
+        foundLow = true
+      }
+      if acc >= pHighTarget {
+        highCut = i
+        break
+      }
+    }
+
+    let span = max(1, highCut - lowCut)
+    let shouldStretch = enhanceContrast && span >= 16 && span < 245
+
+    var outPixels = [UInt8](repeating: 0, count: total)
+    for i in 0..<total {
+      let v = shouldStretch
+        ? min(max(((inverted[i] - lowCut) * 255) / span, 0), 255)
+        : inverted[i]
+      outPixels[i] = UInt8(v)
+    }
+
+    let data = Data(outPixels) as CFData
+    guard let provider = CGDataProvider(data: data),
+          let cgImage = CGImage(
+            width: subW,
+            height: subH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 8,
+            bytesPerRow: subW,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo(rawValue: 0),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+          ) else {
+      return nil
+    }
+    return (cgImage, subW, subH)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 0 Full-Frame Y-Plane Stats & Grayscale Cropping
+  // ---------------------------------------------------------------------------
 
   private func computeYPlaneStats(
     uprightWidth: Int,
     uprightHeight: Int,
     statsRect: CGRect,
-    titleRect: CGRect,
-    bottomRect: CGRect,
     sampleLuma: (Int, Int) -> Int
   ) -> YStats {
     let x0 = min(max(Int(Double(statsRect.origin.x) * Double(uprightWidth)), 0), uprightWidth - 1)
@@ -447,10 +989,11 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let roiW = min(max(8, Int(Double(statsRect.size.width) * Double(uprightWidth))), uprightWidth - x0)
     let roiH = min(max(8, Int(Double(statsRect.size.height) * Double(uprightHeight))), uprightHeight - y0)
 
-    // 1. Dense area-averaged 8x8 interior cells -> z-scored exposure-immune signature
+    // 1. Dense area-averaged 8x8 full-frame cells -> z-scored exposure-immune signature + meanLuma + glare
     let gridSize = 8
     var rawCells = [Double](repeating: 0.0, count: gridSize * gridSize)
     var totalLuma = 0.0
+    var saturatedSamples = 0
     var samples = 0
 
     for gy in 0..<gridSize {
@@ -469,10 +1012,13 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         while py < cellY1 {
           var px = cellX0
           while px < cellX1 {
-            let luma = Double(sampleLuma(px, py))
-            cellSum += luma
+            let luma = sampleLuma(px, py)
+            cellSum += Double(luma)
             cellCount += 1
-            totalLuma += luma
+            totalLuma += Double(luma)
+            if luma >= Self.glareLumaThreshold {
+              saturatedSamples += 1
+            }
             samples += 1
             px += stepX
           }
@@ -501,45 +1047,57 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       }
     }
 
-    // 2. Fast strided 4-neighbor Laplacian variance across card interior (sharpness proxy)
-    let stepX = max(2, roiW / 32)
-    let stepY = max(2, roiH / 32)
-    var lapSum = 0.0
-    var lapSqSum = 0.0
-    var lapCount = 0
+    // 2. 4x4 tile 4-neighbor Laplacian variance -> mean of top 3 tiles (top quartile).
+    //    Ensures a sharp off-center or partial card passes even if 75% of the frame is blank white.
+    let tileGrid = 4
+    var tileVars = [Double](repeating: 0.0, count: tileGrid * tileGrid)
+    let tileSamplesPerAxis = 8
 
-    var py = y0 + stepY
-    while py < y0 + roiH - stepY {
-      var px = x0 + stepX
-      while px < x0 + roiW - stepX {
-        let c = sampleLuma(px, py)
-        let l = sampleLuma(px - 1, py)
-        let r = sampleLuma(px + 1, py)
-        let u = sampleLuma(px, py - 1)
-        let d = sampleLuma(px, py + 1)
-        let lap = Double(4 * c - l - r - u - d)
-        lapSum += lap
-        lapSqSum += lap * lap
-        lapCount += 1
-        px += stepX
+    for ty in 0..<tileGrid {
+      let tileY0 = y0 + (ty * roiH) / tileGrid
+      let tileY1 = y0 + ((ty + 1) * roiH) / tileGrid
+      let stepY = max(2, (tileY1 - tileY0) / tileSamplesPerAxis)
+
+      for tx in 0..<tileGrid {
+        let tileX0 = x0 + (tx * roiW) / tileGrid
+        let tileX1 = x0 + ((tx + 1) * roiW) / tileGrid
+        let stepX = max(2, (tileX1 - tileX0) / tileSamplesPerAxis)
+
+        var lapSum = 0.0
+        var lapSqSum = 0.0
+        var lapCount = 0
+
+        var py = max(1, tileY0 + stepY / 2)
+        let maxPy = min(uprightHeight - 2, tileY1 - 1)
+        while py <= maxPy {
+          var px = max(1, tileX0 + stepX / 2)
+          let maxPx = min(uprightWidth - 2, tileX1 - 1)
+          while px <= maxPx {
+            let c = sampleLuma(px, py)
+            let l = sampleLuma(px - 1, py)
+            let r = sampleLuma(px + 1, py)
+            let u = sampleLuma(px, py - 1)
+            let d = sampleLuma(px, py + 1)
+            let lap = Double(4 * c - l - r - u - d)
+            lapSum += lap
+            lapSqSum += lap * lap
+            lapCount += 1
+            px += stepX
+          }
+          py += stepY
+        }
+
+        if lapCount > 0 {
+          let meanLap = lapSum / Double(lapCount)
+          tileVars[ty * tileGrid + tx] = max(0.0, (lapSqSum / Double(lapCount)) - (meanLap * meanLap))
+        }
       }
-      py += stepY
     }
 
+    tileVars.sort()
+    let sharpness = (tileVars[13] + tileVars[14] + tileVars[15]) / 3.0
     let meanLuma = samples > 0 ? totalLuma / Double(samples) : 0.0
-    // 3. ROI-scoped glare strictly across Title + Bottom Collector strips
-    let glareRatio = sampleStripGlareRatio(
-      uprightWidth: uprightWidth,
-      uprightHeight: uprightHeight,
-      titleRect: titleRect,
-      bottomRect: bottomRect,
-      sampleLuma: sampleLuma
-    )
-    let sharpness: Double = {
-      guard lapCount > 0 else { return 0.0 }
-      let meanLap = lapSum / Double(lapCount)
-      return max(0.0, (lapSqSum / Double(lapCount)) - (meanLap * meanLap))
-    }()
+    let glareRatio = samples > 0 ? Double(saturatedSamples) / Double(samples) : 0.0
 
     return YStats(
       meanLuma: meanLuma,
@@ -549,20 +1107,16 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     )
   }
 
-  /// Crops a compact upright 8-bit grayscale `CGImage` for a single ROI with:
-  /// - Optional 2x bilinear upscale for narrow bottom collector strips (`cropW < 360`, capped at 480 px)
-  /// - Automatic dark-strip inversion (`255 - v` when median luma < 110)
-  /// - Soft 4th–96th percentile contrast stretch (no hard Otsu binarization).
-  private func cropUprightGrayscaleCGImage(
+  private func cropUprightGrayscale(
     uprightWidth: Int,
     uprightHeight: Int,
     roi: CGRect,
     maxTargetWidth: Int,
     enhanceContrast: Bool,
-    invertIfDark: Bool,
+    forceInvert: Bool,
     upscaleIfNarrow: Bool,
     sampleLuma: (Int, Int) -> Int
-  ) -> CGImage? {
+  ) -> CroppedGrayscale? {
     let x0 = min(max(Int((Double(roi.origin.x) * Double(uprightWidth)).rounded()), 0), uprightWidth - 1)
     let y0 = min(max(Int((Double(roi.origin.y) * Double(uprightHeight)).rounded()), 0), uprightHeight - 1)
     let cropW = min(max(1, Int((Double(roi.size.width) * Double(uprightWidth)).rounded())), uprightWidth - x0)
@@ -631,14 +1185,11 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
     let total = lumaValues.count
     let pLowTarget = Int(Double(total) * 0.04)
-    let pMedianTarget = total / 2
     let pHighTarget = Int(Double(total) * 0.96)
 
     var lowCut = 0
-    var medianLuma = 128
     var highCut = 255
     var foundLow = false
-    var foundMedian = false
     var acc = 0
     for i in 0..<256 {
       acc += histogram[i]
@@ -646,25 +1197,20 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         lowCut = i
         foundLow = true
       }
-      if !foundMedian && acc >= pMedianTarget {
-        medianLuma = i
-        foundMedian = true
-      }
       if acc >= pHighTarget {
         highCut = i
         break
       }
     }
 
-    let shouldInvert = invertIfDark && medianLuma < Self.darkStripInvertPivot
-    let stretchLow = shouldInvert ? (255 - highCut) : lowCut
-    let stretchHigh = shouldInvert ? (255 - lowCut) : highCut
+    let stretchLow = forceInvert ? (255 - highCut) : lowCut
+    let stretchHigh = forceInvert ? (255 - lowCut) : highCut
     let span = max(1, stretchHigh - stretchLow)
     let shouldStretch = enhanceContrast && span >= 16 && span < 245
 
     var pixels = [UInt8](repeating: 0, count: total)
     for i in 0..<total {
-      let oriented = shouldInvert ? (255 - lumaValues[i]) : lumaValues[i]
+      let oriented = forceInvert ? (255 - lumaValues[i]) : lumaValues[i]
       let v: Int
       if shouldStretch {
         v = min(max(((oriented - stretchLow) * 255) / span, 0), 255)
@@ -675,252 +1221,23 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     }
 
     let data = Data(pixels) as CFData
-    guard let provider = CGDataProvider(data: data) else {
+    guard let provider = CGDataProvider(data: data),
+          let cgImage = CGImage(
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 8,
+            bytesPerRow: outW,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo(rawValue: 0),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+          ) else {
       return nil
     }
-    return CGImage(
-      width: outW,
-      height: outH,
-      bitsPerComponent: 8,
-      bitsPerPixel: 8,
-      bytesPerRow: outW,
-      space: CGColorSpaceCreateDeviceGray(),
-      bitmapInfo: CGBitmapInfo(rawValue: 0),
-      provider: provider,
-      decode: nil,
-      shouldInterpolate: true,
-      intent: .defaultIntent
-    )
-  }
-
-  private func detectCardBoundsOnLightBg(
-    uprightWidth: Int,
-    uprightHeight: Int,
-    sampleLuma: (Int, Int) -> Int
-  ) -> CGRect? {
-    guard uprightWidth >= 64, uprightHeight >= 64 else {
-      return nil
-    }
-
-    let g = Self.boundsGridSize
-    var grid = [Int](repeating: 0, count: g * g)
-    var borderHist = [Int](repeating: 0, count: 256)
-    var borderCount = 0
-    var centerSum = 0
-    var centerCount = 0
-
-    for gy in 0..<g {
-      let uy = min(max(Int(((Double(gy) + 0.5) * Double(uprightHeight)) / Double(g)), 0), uprightHeight - 1)
-      let rowOffset = gy * g
-      let isBorderRow = gy < 3 || gy >= g - 3
-      let isCenterRow = gy >= 20 && gy <= 43
-
-      for gx in 0..<g {
-        let ux = min(max(Int(((Double(gx) + 0.5) * Double(uprightWidth)) / Double(g)), 0), uprightWidth - 1)
-        let luma = sampleLuma(ux, uy)
-        grid[rowOffset + gx] = luma
-
-        if isBorderRow || gx < 3 || gx >= g - 3 {
-          borderHist[min(max(luma, 0), 255)] += 1
-          borderCount += 1
-        }
-        if isCenterRow && gx >= 20 && gx <= 43 {
-          centerSum += luma
-          centerCount += 1
-        }
-      }
-    }
-
-    guard borderCount > 0, centerCount > 0 else {
-      return nil
-    }
-
-    let p75Target = (borderCount * 3) / 4
-    var acc = 0
-    var bgLuma = 0
-    for i in 0..<256 {
-      acc += borderHist[i]
-      if acc >= p75Target {
-        bgLuma = i
-        break
-      }
-    }
-
-    let centerLuma = Double(centerSum) / Double(centerCount)
-    guard bgLuma >= 120, (Double(bgLuma) - centerLuma) >= 18.0 else {
-      return nil
-    }
-
-    let darkCutoff = bgLuma - 28
-    let edgeLumaCutoff = bgLuma - 8
-    var isCard = [Bool](repeating: false, count: g * g)
-
-    for gy in 1..<(g - 1) {
-      let rowOffset = gy * g
-      for gx in 1..<(g - 1) {
-        let idx = rowOffset + gx
-        let c = grid[idx]
-        if c < darkCutoff {
-          isCard[idx] = true
-        } else if c < edgeLumaCutoff {
-          let l = grid[idx - 1]
-          let r = grid[idx + 1]
-          let u = grid[idx - g]
-          let d = grid[idx + g]
-          let maxGrad = max(max(abs(c - l), abs(c - r)), max(abs(c - u), abs(c - d)))
-          if maxGrad >= 18 {
-            isCard[idx] = true
-          }
-        }
-      }
-    }
-
-    // Pass 1: initial row span across inner columns [2..61]
-    var rowActive = [Bool](repeating: false, count: g)
-    for gy in 1..<(g - 1) {
-      let rowOffset = gy * g
-      var count = 0
-      for gx in 2..<(g - 2) {
-        if isCard[rowOffset + gx] { count += 1 }
-      }
-      rowActive[gy] = count >= 15
-    }
-    guard let initialRowSpan = findLongestSpan(rowActive) else {
-      return nil
-    }
-    var topRow = initialRowSpan.0
-    var bottomRow = initialRowSpan.1
-    let initialRowCount = bottomRow - topRow + 1
-    guard initialRowCount >= 16 else {
-      return nil
-    }
-
-    // Pass 2: column span within [topRow..bottomRow]
-    let colThreshold = max(4, Int(Double(initialRowCount) * 0.25))
-    var colActive = [Bool](repeating: false, count: g)
-    for gx in 1..<(g - 1) {
-      var count = 0
-      for gy in topRow...bottomRow {
-        if isCard[gy * g + gx] { count += 1 }
-      }
-      colActive[gx] = count >= colThreshold
-    }
-    guard let colSpan = findLongestSpan(colActive) else {
-      return nil
-    }
-    let leftCol = colSpan.0
-    let rightCol = colSpan.1
-    let colCount = rightCol - leftCol + 1
-    guard colCount >= 14 else {
-      return nil
-    }
-
-    // Pass 3: refine [topRow..bottomRow] within [leftCol..rightCol]
-    let refinedRowThreshold = max(4, Int(Double(colCount) * 0.25))
-    var refinedRowActive = [Bool](repeating: false, count: g)
-    for gy in 1..<(g - 1) {
-      let rowOffset = gy * g
-      var count = 0
-      for gx in leftCol...rightCol {
-        if isCard[rowOffset + gx] { count += 1 }
-      }
-      refinedRowActive[gy] = count >= refinedRowThreshold
-    }
-    if let refinedSpan = findLongestSpan(refinedRowActive),
-       (refinedSpan.1 - refinedSpan.0 + 1) >= 16 {
-      topRow = refinedSpan.0
-      bottomRow = refinedSpan.1
-    }
-
-    let x = Double(leftCol) / Double(g)
-    let y = Double(topRow) / Double(g)
-    let width = Double(rightCol - leftCol + 1) / Double(g)
-    let height = Double(bottomRow - topRow + 1) / Double(g)
-
-    guard width >= 0.30, width <= 0.95, height >= 0.35, height <= 0.92 else {
-      return nil
-    }
-
-    let physAspect = (width * Double(uprightWidth)) / max(1.0, height * Double(uprightHeight))
-    guard physAspect >= 0.45, physAspect <= 1.15 else {
-      return nil
-    }
-
-    let clampedX = clamp(x, 0.0, 0.70)
-    let clampedY = clamp(y, 0.0, 0.65)
-    let clampedW = clamp(width, 0.30, max(0.30, 1.0 - clampedX))
-    let clampedH = clamp(height, 0.35, max(0.35, 1.0 - clampedY))
-    return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
-  }
-
-  private func findLongestSpan(_ active: [Bool]) -> (Int, Int)? {
-    let n = active.count
-    var bridged = active
-    if n >= 3 {
-      for i in 1..<(n - 1) {
-        if !bridged[i] && active[i - 1] && active[i + 1] {
-          bridged[i] = true
-        }
-      }
-    }
-
-    var bestStart = -1
-    var bestEnd = -1
-    var bestLen = 0
-    let center = Double(n - 1) / 2.0
-
-    var i = 0
-    while i < n {
-      if !bridged[i] {
-        i += 1
-        continue
-      }
-      let start = i
-      while i < n && bridged[i] {
-        i += 1
-      }
-      let end = i - 1
-      let len = end - start + 1
-      if len > bestLen {
-        bestStart = start
-        bestEnd = end
-        bestLen = len
-      } else if len == bestLen && bestStart >= 0 {
-        let mid = Double(start + end) / 2.0
-        let bestMid = Double(bestStart + bestEnd) / 2.0
-        if abs(mid - center) < abs(bestMid - center) {
-          bestStart = start
-          bestEnd = end
-        }
-      }
-    }
-
-    return bestStart >= 0 ? (bestStart, bestEnd) : nil
-  }
-
-  private func insetRect(_ rect: CGRect, insetFraction: Double) -> CGRect {
-    let clampedInset = clamp(insetFraction, 0.0, 0.25)
-    let insetX = Double(rect.size.width) * clampedInset
-    let insetY = Double(rect.size.height) * clampedInset
-    let newX = clamp(Double(rect.origin.x) + insetX, 0.0, 0.90)
-    let newY = clamp(Double(rect.origin.y) + insetY, 0.0, 0.90)
-    let newW = clamp(Double(rect.size.width) * (1.0 - 2.0 * clampedInset), 0.08, max(0.08, 1.0 - newX))
-    let newH = clamp(Double(rect.size.height) * (1.0 - 2.0 * clampedInset), 0.08, max(0.08, 1.0 - newY))
-    return CGRect(x: newX, y: newY, width: newW, height: newH)
-  }
-
-  private func parseRect(
-    _ raw: [AnyHashable: Any]?,
-    defaultX: Double,
-    defaultY: Double,
-    defaultW: Double,
-    defaultH: Double
-  ) -> CGRect {
-    let x = clamp((raw?["x"] as? NSNumber)?.doubleValue ?? defaultX, 0.0, 0.9)
-    let y = clamp((raw?["y"] as? NSNumber)?.doubleValue ?? defaultY, 0.0, 0.9)
-    let w = clamp((raw?["width"] as? NSNumber)?.doubleValue ?? defaultW, 0.1, max(0.1, 1.0 - x))
-    let h = clamp((raw?["height"] as? NSNumber)?.doubleValue ?? defaultH, 0.1, max(0.1, 1.0 - y))
-    return CGRect(x: x, y: y, width: w, height: h)
+    return CroppedGrayscale(image: cgImage, pixels: pixels, width: outW, height: outH)
   }
 
   private func readDouble(_ dict: [AnyHashable: Any]?, _ key: String, _ fallback: Double) -> Double {
@@ -961,9 +1278,6 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     return false
   }
 
-  /// Exposure-immune perceptual distance in `[0, 1]`:
-  /// - Uses `clamp(1 - Pearson(a, b), 0, 1)` when both signatures have real spatial variance.
-  /// - Falls back cleanly to clamped L1 mean-abs diff when either signature is near-constant.
   private func computeSignatureDelta(_ a: [Double]?, _ b: [Double]?) -> Double {
     guard let lhs = a, let rhs = b else {
       return 0.0
@@ -1016,8 +1330,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     bottomText: String,
     titleConfidence: Double,
     bottomConfidence: Double,
+    candidateLines: [String],
     stats: YStats,
-    detectedCardRect: CGRect?,
     ocrSkipped: Bool,
     asyncResult: Bool,
     startTime: CFAbsoluteTime
@@ -1035,13 +1349,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       "ocrSkipped": ocrSkipped,
       "nativeMs": nativeMs,
     ]
-    if let rect = detectedCardRect {
-      dict["detectedCardRect"] = [
-        "x": Double(rect.origin.x),
-        "y": Double(rect.origin.y),
-        "width": Double(rect.size.width),
-        "height": Double(rect.size.height),
-      ]
+    if !candidateLines.isEmpty {
+      dict["candidateLines"] = candidateLines
     }
     if asyncResult {
       dict["asyncResult"] = true
@@ -1055,8 +1364,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       bottomText: "",
       titleConfidence: 0.0,
       bottomConfidence: 0.0,
+      candidateLines: [],
       stats: YStats(meanLuma: 0, sharpness: 0, glareRatio: 0, lumaSignature: []),
-      detectedCardRect: nil,
       ocrSkipped: ocrSkipped,
       asyncResult: false,
       startTime: startTime

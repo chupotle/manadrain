@@ -1,11 +1,12 @@
 /**
- * CardGuideOverlay — Portrait card alignment guide over the live camera viewfinder.
+ * CardGuideOverlay — Minimal, non-restrictive framing hint & 180 ms bucket border flash.
  *
- * Features:
- * - Clean corner brackets aligned to `DEFAULT_CARD_GUIDE_RECT` (~2.5:3.5 ratio)
- * - Subtle top title (~6%-16%) and bottom collector-strip (~88%-98%) OCR zone ticks
- * - Animated 180 ms border color flash color-coded to the winning TriageBucket
- * - Compact non-intrusive status hint (focus lock, Stage 0 glare/motion hint, or latched tap-to-rescan)
+ * Because ManaDrain scans the full upright frame (supporting centered, off-center,
+ * and partially-in-frame cards), this overlay intentionally avoids tight boxes or
+ * misleading inner TITLE / SET sub-zones:
+ * - Soft corner brackets as an optional visual framing cue
+ * - Full-viewfinder-edge 180 ms border flash color-coded to the winning TriageBucket
+ * - Compact non-intrusive status hint (live OCR feedback, focus lock, glare/blur, or latch)
  */
 
 import type { TriageBucket } from '@manadrain/core';
@@ -13,7 +14,6 @@ import { useEffect, useRef } from 'react';
 import { Animated, StyleSheet, Text, View } from 'react-native';
 import {
   DEFAULT_CARD_GUIDE_RECT,
-  DEFAULT_OCR_ROI_BANDS,
   type NormalizedCardRect,
 } from '../camera/nativeOcrPlugin';
 import { bucketTheme, colors, radius, spacing } from '../theme';
@@ -27,14 +27,14 @@ export interface CardGuideOverlayProps {
   isLatched?: boolean;
   /** True when user double-tapped to lock focus. */
   focusLocked?: boolean;
-  /** Optional transient Stage 0 hint (e.g. 'Hold steady' / 'Reduce glare'). */
+  /** Optional transient Stage 0 / live OCR status hint. */
   statusHint?: string | null;
-  /** Auto-detected tight card rectangle on a light background (e.g. white chute). */
+  /** Optional detected card rect (retained for prop compatibility). */
   detectedCardRect?: NormalizedCardRect | null;
 }
 
-const CORNER_SIZE = 24;
-const CORNER_THICKNESS = 3;
+const CORNER_SIZE = 20;
+const CORNER_THICKNESS = 2.5;
 
 export function CardGuideOverlay({
   flashBucket,
@@ -61,27 +61,12 @@ export function CardGuideOverlay({
 
   const flashColor = flashBucket ? bucketTheme[flashBucket].color : colors.accent;
   const activeRect = detectedCardRect ?? DEFAULT_CARD_GUIDE_RECT;
-  const hasAutoLock = detectedCardRect !== null;
 
   const guideStyle = {
     left: `${activeRect.x * 100}%` as const,
     top: `${activeRect.y * 100}%` as const,
     width: `${activeRect.width * 100}%` as const,
     height: `${activeRect.height * 100}%` as const,
-  };
-
-  const titleBandStyle = {
-    top: `${DEFAULT_OCR_ROI_BANDS.titleYStart * 100}%` as const,
-    height: `${(DEFAULT_OCR_ROI_BANDS.titleYEnd - DEFAULT_OCR_ROI_BANDS.titleYStart) * 100}%` as const,
-    left: `${DEFAULT_OCR_ROI_BANDS.titleXStart * 100}%` as const,
-    width: `${(DEFAULT_OCR_ROI_BANDS.titleXEnd - DEFAULT_OCR_ROI_BANDS.titleXStart) * 100}%` as const,
-  };
-
-  const bottomBandStyle = {
-    top: `${DEFAULT_OCR_ROI_BANDS.bottomYStart * 100}%` as const,
-    height: `${(DEFAULT_OCR_ROI_BANDS.bottomYEnd - DEFAULT_OCR_ROI_BANDS.bottomYStart) * 100}%` as const,
-    left: `${DEFAULT_OCR_ROI_BANDS.bottomXStart * 100}%` as const,
-    width: `${(DEFAULT_OCR_ROI_BANDS.bottomXEnd - DEFAULT_OCR_ROI_BANDS.bottomXStart) * 100}%` as const,
   };
 
   const hintTopPct = Math.min(84, (activeRect.y + activeRect.height) * 100 + 1.5);
@@ -94,55 +79,28 @@ export function CardGuideOverlay({
         ? 'CARD LATCHED · TAP TO RESCAN'
         : null;
 
-  const cornerHighlightStyle = hasAutoLock
-    ? { borderColor: colors.accent }
-    : null;
-
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none">
-      {/* Portrait Card Frame Guide (snaps to auto-detected card bounds on light backgrounds) */}
+      {/* Full-viewfinder-edge 180 ms Triage-Bucket Border Color Flash */}
+      <Animated.View
+        style={[
+          styles.viewfinderFlashBorder,
+          {
+            borderColor: flashColor,
+            opacity: flashOpacity,
+          },
+        ]}
+      />
+
+      {/* Soft, non-restrictive corner framing cue */}
       <View style={[styles.guideFrame, guideStyle]}>
-        {/* Subtle hairline outline */}
-        <View
-          style={[
-            styles.hairlineBorder,
-            hasAutoLock ? styles.hairlineBorderDetected : null,
-          ]}
-        />
-
-        {/* Corner alignment brackets */}
-        <View style={[styles.corner, styles.cornerTL, cornerHighlightStyle]} />
-        <View style={[styles.corner, styles.cornerTR, cornerHighlightStyle]} />
-        <View style={[styles.corner, styles.cornerBL, cornerHighlightStyle]} />
-        <View style={[styles.corner, styles.cornerBR, cornerHighlightStyle]} />
-
-        {/* Subtle Top Title OCR Zone ticks (2%-15%, left 3%-80%) */}
-        <View style={[styles.ocrZoneBand, titleBandStyle]}>
-          <View style={styles.ocrZoneTickLeft} />
-          <Text style={styles.ocrZoneLabel}>TITLE</Text>
-          <View style={styles.ocrZoneTickRight} />
-        </View>
-
-        {/* Subtle Bottom Collector-Strip OCR Zone ticks (85%-97%, left 2%-65%) */}
-        <View style={[styles.ocrZoneBand, bottomBandStyle]}>
-          <View style={styles.ocrZoneTickLeft} />
-          <Text style={styles.ocrZoneLabel}>SET / #</Text>
-          <View style={styles.ocrZoneTickRight} />
-        </View>
-
-        {/* 180 ms Triage-Bucket Border Color Flash */}
-        <Animated.View
-          style={[
-            styles.flashBorder,
-            {
-              borderColor: flashColor,
-              opacity: flashOpacity,
-            },
-          ]}
-        />
+        <View style={[styles.corner, styles.cornerTL]} />
+        <View style={[styles.corner, styles.cornerTR]} />
+        <View style={[styles.corner, styles.cornerBL]} />
+        <View style={[styles.corner, styles.cornerBR]} />
       </View>
 
-      {/* Subtle micro-hint below card guide */}
+      {/* Subtle micro-hint pill */}
       {hintLabel ? (
         <View
           style={[
@@ -151,7 +109,9 @@ export function CardGuideOverlay({
           ]}
         >
           <View style={styles.hintChip}>
-            <Text style={styles.hintText}>{hintLabel}</Text>
+            <Text style={styles.hintText} numberOfLines={1}>
+              {hintLabel}
+            </Text>
           </View>
         </View>
       ) : null}
@@ -160,95 +120,57 @@ export function CardGuideOverlay({
 }
 
 const styles = StyleSheet.create({
+  viewfinderFlashBorder: {
+    ...StyleSheet.absoluteFillObject,
+    borderWidth: 5,
+    backgroundColor: 'transparent',
+  },
   guideFrame: {
     position: 'absolute',
     borderRadius: radius.lg,
-  },
-  hairlineBorder: {
-    ...StyleSheet.absoluteFillObject,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: 'rgba(243, 246, 252, 0.22)',
-  },
-  hairlineBorderDetected: {
-    borderColor: 'rgba(56, 189, 248, 0.45)',
   },
   corner: {
     position: 'absolute',
     width: CORNER_SIZE,
     height: CORNER_SIZE,
-    borderColor: 'rgba(243, 246, 252, 0.85)',
+    borderColor: 'rgba(243, 246, 252, 0.35)',
   },
   cornerTL: {
-    top: -1,
-    left: -1,
+    top: 0,
+    left: 0,
     borderTopWidth: CORNER_THICKNESS,
     borderLeftWidth: CORNER_THICKNESS,
     borderTopLeftRadius: radius.lg,
   },
   cornerTR: {
-    top: -1,
-    right: -1,
+    top: 0,
+    right: 0,
     borderTopWidth: CORNER_THICKNESS,
     borderRightWidth: CORNER_THICKNESS,
     borderTopRightRadius: radius.lg,
   },
   cornerBL: {
-    bottom: -1,
-    left: -1,
+    bottom: 0,
+    left: 0,
     borderBottomWidth: CORNER_THICKNESS,
     borderLeftWidth: CORNER_THICKNESS,
     borderBottomLeftRadius: radius.lg,
   },
   cornerBR: {
-    bottom: -1,
-    right: -1,
+    bottom: 0,
+    right: 0,
     borderBottomWidth: CORNER_THICKNESS,
     borderRightWidth: CORNER_THICKNESS,
     borderBottomRightRadius: radius.lg,
   },
-  ocrZoneBand: {
-    position: 'absolute',
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: 'rgba(56, 189, 248, 0.28)',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.xs,
-  },
-  ocrZoneTickLeft: {
-    width: 6,
-    height: 2,
-    borderRadius: 1,
-    backgroundColor: 'rgba(56, 189, 248, 0.65)',
-  },
-  ocrZoneTickRight: {
-    width: 6,
-    height: 2,
-    borderRadius: 1,
-    backgroundColor: 'rgba(56, 189, 248, 0.65)',
-  },
-  ocrZoneLabel: {
-    fontSize: 9,
-    fontWeight: '700',
-    letterSpacing: 1,
-    color: 'rgba(243, 246, 252, 0.45)',
-  },
-  flashBorder: {
-    ...StyleSheet.absoluteFillObject,
-    borderRadius: radius.lg,
-    borderWidth: 4,
-    backgroundColor: 'transparent',
-  },
   hintContainer: {
     position: 'absolute',
-    left: 0,
-    right: 0,
+    left: spacing.md,
+    right: spacing.md,
     alignItems: 'center',
   },
   hintChip: {
+    maxWidth: '92%',
     backgroundColor: colors.overlay,
     borderWidth: 1,
     borderColor: colors.border,

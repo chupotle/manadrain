@@ -19,16 +19,48 @@ export interface NormalizedCardRect {
 
 /**
  * Default portrait card guide rectangle in normalized [0, 1] viewport coordinates
- * (~2.5:3.5 MTG card aspect ratio centered above the bottom HUD/quick-action pill).
+ * sized to match real phone framing cleanly above the bottom quick-action pill.
  */
 export const DEFAULT_CARD_GUIDE_RECT: NormalizedCardRect = {
-  x: 0.14,
-  y: 0.17,
-  width: 0.72,
-  height: 0.56,
+  x: 0.08,
+  y: 0.14,
+  width: 0.84,
+  height: 0.66,
 };
 
-/** Default native dual-crop strip bounds relative to the detected/guide card bounds. */
+/** Full-frame region used for Stage 0 sharpness (4x4 top-quartile tiles), luma, glare, and 8x8 signature. */
+export const FULL_FRAME_STATS_RECT: NormalizedCardRect = {
+  x: 0.05,
+  y: 0.05,
+  width: 0.9,
+  height: 0.9,
+};
+
+/** Full upright frame OCR crop (Task A, normal polarity) capturing cards anywhere in frame. */
+export const FULL_CARD_OCR_REGION: NormalizedCardRect = {
+  x: 0.0,
+  y: 0.0,
+  width: 1.0,
+  height: 1.0,
+};
+
+/** Generous lower-half dark-inverted collector OCR crop (Task B, always inverted). */
+export const COLLECTOR_OCR_REGION: NormalizedCardRect = {
+  x: 0.0,
+  y: 0.45,
+  width: 1.0,
+  height: 0.55,
+};
+
+/** Async dark-borderless title fallback crop (inverted) when Task A finds no candidate lines. */
+export const DARK_TITLE_FALLBACK_REGION: NormalizedCardRect = {
+  x: 0.0,
+  y: 0.0,
+  width: 1.0,
+  height: 0.6,
+};
+
+/** Legacy relative ROI strip parameters retained for native call compatibility. */
 export const DEFAULT_OCR_ROI_BANDS = {
   titleYStart: 0.02,
   titleYEnd: 0.15,
@@ -76,6 +108,8 @@ export interface NativeOcrFrameResult {
   ocrSkipped: boolean;
   nativeMs: number;
   timestampMs?: number;
+  /** Top-to-bottom plausible title candidate lines across the full upright frame (up to 8). */
+  candidateLines?: string[];
   /** Tight card rectangle detected on a light background (e.g. white chute), when available. */
   detectedCardRect?: NormalizedCardRect;
   /** True when delivered asynchronously from a completed background ML Kit / Vision pass. */
@@ -189,6 +223,23 @@ export function coerceNativeOcrResult(
     timestampMs,
   };
 
+  const rawCandidateLines = dict.candidateLines;
+  if (Array.isArray(rawCandidateLines) && rawCandidateLines.length > 0) {
+    const candidateLines: string[] = [];
+    for (let i = 0; i < rawCandidateLines.length; i++) {
+      const item = rawCandidateLines[i];
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed.length > 0) {
+          candidateLines.push(trimmed);
+        }
+      }
+    }
+    if (candidateLines.length > 0) {
+      result.candidateLines = candidateLines;
+    }
+  }
+
   const rawRect = dict.detectedCardRect;
   if (rawRect && typeof rawRect === 'object') {
     const r = rawRect as Record<string, unknown>;
@@ -246,8 +297,8 @@ export function callNativeScanCardRois(
     bottomYEnd: options.bottomYEnd ?? DEFAULT_OCR_ROI_BANDS.bottomYEnd,
     bottomXStart: options.bottomXStart ?? DEFAULT_OCR_ROI_BANDS.bottomXStart,
     bottomXEnd: options.bottomXEnd ?? DEFAULT_OCR_ROI_BANDS.bottomXEnd,
-    minSharpness: options.minSharpness ?? 18.0,
-    maxGlareRatio: options.maxGlareRatio ?? 0.18,
+    minSharpness: options.minSharpness ?? 10.0,
+    maxGlareRatio: options.maxGlareRatio ?? 0.45,
     minMeanLuma: options.minMeanLuma ?? 12.0,
     maxMotionDelta: options.maxMotionDelta ?? 0.11,
     runOcr: options.runOcr ?? true,
