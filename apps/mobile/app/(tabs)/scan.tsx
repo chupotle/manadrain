@@ -43,12 +43,12 @@ import {
   CardOcrPipeline,
   DEFAULT_CARD_GUIDE_RECT,
   DEFAULT_WAKE_OCR_DELTA,
+  buildRearLensOptions,
   callNativeScanCardRois,
-  formatCameraDeviceLabel,
   getNativeOcrPlugin,
-  getNextCameraDeviceId,
+  getNextRearLensKey,
   hasCardRectChangedSignificantly,
-  resolveSelectedCameraDevice,
+  resolveSelectedRearLens,
   sortCameraDevicesForSelection,
   type NativeOcrFrameResult,
   type NormalizedCardRect,
@@ -58,10 +58,7 @@ import { CardGuideOverlay } from '../../src/components/CardGuideOverlay';
 import { QuickActionPill } from '../../src/components/QuickActionPill';
 import { ScanBucketSheet } from '../../src/components/ScanBucketSheet';
 import { ScannerHUD } from '../../src/components/ScannerHUD';
-import {
-  ScannerUtilityPill,
-  type CameraOptionItem,
-} from '../../src/components/ScannerUtilityPill';
+import { ScannerUtilityPill } from '../../src/components/ScannerUtilityPill';
 import { useScanSessionStore } from '../../src/store/scanSessionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
@@ -102,6 +99,7 @@ export default function ScanScreen() {
   const lastSyncedLatchedRef = useRef<boolean>(false);
   const lastSyncedSigRef = useRef<number[] | null>(null);
   const lastSyncedPendingRefineRef = useRef<boolean>(false);
+  const lastSyncedVotingRef = useRef<boolean>(false);
   const detectedRectRef = useRef<NormalizedCardRect | null>(null);
   const detectedRectMissesRef = useRef<number>(0);
 
@@ -112,35 +110,46 @@ export default function ScanScreen() {
   const preferredCameraId = useSettingsStore((s) => s.preferredCameraId);
   const setPreferredCameraId = useSettingsStore((s) => s.setPreferredCameraId);
 
-  const sortedDevices = useMemo(
-    () => sortCameraDevicesForSelection(allDevices),
-    [allDevices],
+  const sortedDevices = useMemo(() => {
+    const source =
+      allDevices.length > 0
+        ? allDevices
+        : fallbackBackDevice
+          ? [fallbackBackDevice]
+          : [];
+    return sortCameraDevicesForSelection(source);
+  }, [allDevices, fallbackBackDevice]);
+
+  const rearLensOptions = useMemo(
+    () => buildRearLensOptions(sortedDevices),
+    [sortedDevices],
   );
-  const activeDevice = useMemo(
+  const activeRearLens = useMemo(
     () =>
-      resolveSelectedCameraDevice(
-        sortedDevices,
+      resolveSelectedRearLens(
+        rearLensOptions,
         preferredCameraId,
         fallbackBackDevice,
       ),
-    [sortedDevices, preferredCameraId, fallbackBackDevice],
+    [rearLensOptions, preferredCameraId, fallbackBackDevice],
   );
+  const activeDevice = useMemo(() => {
+    if (activeRearLens) {
+      const matched = sortedDevices.find((d) => d.id === activeRearLens.deviceId);
+      if (matched) {
+        return matched;
+      }
+    }
+    return fallbackBackDevice ?? sortedDevices[0];
+  }, [activeRearLens, sortedDevices, fallbackBackDevice]);
+  const activeZoom = activeRearLens?.zoom ?? activeDevice?.neutralZoom ?? 1;
+
   // Explicit 720p/30fps format keeps Camera2/AVFoundation buffers fast and prevents 12MP–48MP frame starvation
   const format = useCameraFormat(activeDevice, [
     { videoResolution: { width: 1280, height: 720 } },
     { fps: 30 },
   ]);
   const targetFps = format ? Math.min(30, format.maxFps) : undefined;
-
-  const availableCameras: CameraOptionItem[] = useMemo(
-    () =>
-      sortedDevices.map((d) => ({
-        id: d.id,
-        label: formatCameraDeviceLabel(d),
-        position: d.position,
-      })),
-    [sortedDevices],
-  );
 
   const [screenFocused, setScreenFocused] = useState(true);
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
@@ -165,6 +174,10 @@ export default function ScanScreen() {
     [],
   );
   const pendingRefineShared = useMemo(
+    () => Worklets.createSharedValue<boolean>(false),
+    [],
+  );
+  const isVotingShared = useMemo(
     () => Worklets.createSharedValue<boolean>(false),
     [],
   );
@@ -228,6 +241,7 @@ export default function ScanScreen() {
       const nextLatched = pipeline ? pipeline.isLatched() : false;
       const nextSig = pipeline ? pipeline.getLatchedSignature() : null;
       const nextPendingRefine = pipeline ? pipeline.isPendingCollectorRefinement() : false;
+      const nextVoting = pipeline ? pipeline.isVoting() : false;
 
       if (nextLatched !== lastSyncedLatchedRef.current) {
         lastSyncedLatchedRef.current = nextLatched;
@@ -241,9 +255,13 @@ export default function ScanScreen() {
         lastSyncedPendingRefineRef.current = nextPendingRefine;
         pendingRefineShared.value = nextPendingRefine;
       }
+      if (nextVoting !== lastSyncedVotingRef.current) {
+        lastSyncedVotingRef.current = nextVoting;
+        isVotingShared.value = nextVoting;
+      }
       setIsLatched((prev) => (prev === nextLatched ? prev : nextLatched));
     },
-    [isLatchedShared, latchedSigShared, pendingRefineShared],
+    [isLatchedShared, latchedSigShared, pendingRefineShared, isVotingShared],
   );
 
   const syncDetectedCardRect = useCallback((nextRect?: NormalizedCardRect | null) => {
@@ -287,6 +305,7 @@ export default function ScanScreen() {
           ),
         getSetLockCodes: () => useScanSessionStore.getState().setLockCodes,
         getQuickMode: () => useSettingsStore.getState().quickMode,
+        getPricingProvider: () => useSettingsStore.getState().pricingProvider,
         getClearDedupLatchFlag: () => useScanSessionStore.getState().machine.clearDedupLatch,
         acknowledgeDedupLatchReset: () => useScanSessionStore.getState().resetDedupLatch(),
       });
@@ -424,6 +443,7 @@ export default function ScanScreen() {
         const latched = isLatchedShared.value;
         const latchedSig = latched ? latchedSigShared.value : undefined;
         const pendingRefine = latched && pendingRefineShared.value;
+        const forceWakeOcr = isVotingShared.value || pendingRefine;
         const result = callNativeScanCardRois(nativeOcrPlugin, frame, {
           cardRect: DEFAULT_CARD_GUIDE_RECT,
           skipOcrIfGated: true,
@@ -433,48 +453,64 @@ export default function ScanScreen() {
           latchedSignature: latchedSig,
           wakeOcrDelta: DEFAULT_WAKE_OCR_DELTA,
           pendingRefine,
+          forceWakeOcr,
         });
         if (result) {
           dispatchFrameToJs(result);
         }
       });
     },
-    [nativeOcrPlugin, dispatchFrameToJs, isLatchedShared, latchedSigShared, pendingRefineShared],
+    [
+      nativeOcrPlugin,
+      dispatchFrameToJs,
+      isLatchedShared,
+      latchedSigShared,
+      pendingRefineShared,
+      isVotingShared,
+    ],
   );
 
   const handleCycleCamera = useCallback(() => {
-    const nextId = getNextCameraDeviceId(sortedDevices, activeDevice?.id);
-    if (!nextId) {
+    const nextKey = getNextRearLensKey(rearLensOptions, activeRearLens?.key);
+    if (!nextKey) {
       return;
     }
-    setPreferredCameraId(nextId);
+    setPreferredCameraId(nextKey);
     setFocusLocked(false);
-    const nextDev = sortedDevices.find((d) => d.id === nextId);
-    if (nextDev) {
-      if (!nextDev.hasTorch) {
+    const nextLens = rearLensOptions.find((opt) => opt.key === nextKey);
+    if (nextLens) {
+      const nextDev = sortedDevices.find((d) => d.id === nextLens.deviceId);
+      if (nextDev && !nextDev.hasTorch) {
         setTorchEnabled(false);
       }
-      showTemporaryHint(formatCameraDeviceLabel(nextDev).toUpperCase(), 1400);
+      showTemporaryHint(`LENS · ${nextLens.label.toUpperCase()}`, 1400);
     }
-  }, [sortedDevices, activeDevice?.id, setPreferredCameraId, showTemporaryHint]);
+  }, [
+    rearLensOptions,
+    activeRearLens?.key,
+    sortedDevices,
+    setPreferredCameraId,
+    showTemporaryHint,
+  ]);
 
   const handleSelectCamera = useCallback(
-    (cameraId: string | null) => {
-      setPreferredCameraId(cameraId);
+    (lensKey: string | null) => {
+      setPreferredCameraId(lensKey);
       setFocusLocked(false);
-      if (cameraId === null) {
-        showTemporaryHint('CAMERA · AUTO (BEST BACK)', 1400);
+      if (lensKey === null) {
+        showTemporaryHint('LENS · AUTO (WIDE 1×)', 1400);
         return;
       }
-      const nextDev = sortedDevices.find((d) => d.id === cameraId);
-      if (nextDev) {
-        if (!nextDev.hasTorch) {
+      const nextLens = rearLensOptions.find((opt) => opt.key === lensKey);
+      if (nextLens) {
+        const nextDev = sortedDevices.find((d) => d.id === nextLens.deviceId);
+        if (nextDev && !nextDev.hasTorch) {
           setTorchEnabled(false);
         }
-        showTemporaryHint(formatCameraDeviceLabel(nextDev).toUpperCase(), 1400);
+        showTemporaryHint(`LENS · ${nextLens.label.toUpperCase()}`, 1400);
       }
     },
-    [sortedDevices, setPreferredCameraId, showTemporaryHint],
+    [rearLensOptions, sortedDevices, setPreferredCameraId, showTemporaryHint],
   );
 
   // Single-tap -> clear dedup latch (rescan consecutive copy); Double-tap -> lock/unlock focus
@@ -592,6 +628,16 @@ export default function ScanScreen() {
     [triggerBorderFlash, syncLatchState],
   );
 
+  const handleAfterPrintingChange = useCallback(
+    (updatedItem: ScanStateItem | null) => {
+      if (updatedItem && pipelineRef.current) {
+        pipelineRef.current.markPrintingManuallyChosen(updatedItem.oracleId);
+      }
+      handleAfterItemMutation(updatedItem);
+    },
+    [handleAfterItemMutation],
+  );
+
   const handleStartNewSession = useCallback(() => {
     pipelineRef.current?.reset();
     syncLatchState(pipelineRef.current);
@@ -616,6 +662,8 @@ export default function ScanScreen() {
             device={activeDevice}
             format={format}
             fps={targetFps}
+            zoom={activeZoom}
+            enableZoomGesture={false}
             isActive={cameraIsActive}
             torch={torchEnabled && activeDevice.hasTorch ? 'on' : 'off'}
             pixelFormat="yuv"
@@ -690,13 +738,13 @@ export default function ScanScreen() {
         }
       />
 
-      {/* Top-Right Compact Floating Vertical Pill (Quick Scan, Camera Switch, Torch [OFF], Settings) */}
+      {/* Top-Right Compact Floating Vertical Pill (Quick Scan, Rear Lens Switch, Torch [OFF], Settings) */}
       <ScannerUtilityPill
         torchEnabled={torchEnabled}
         onToggleTorch={() => setTorchEnabled((prev) => !prev)}
         onQuickManualScan={handleSimulateScan}
-        availableCameras={availableCameras}
-        activeCameraId={activeDevice?.id ?? null}
+        rearLensOptions={rearLensOptions}
+        activeLensKey={activeRearLens?.key ?? null}
         preferredCameraId={preferredCameraId}
         onCycleCamera={handleCycleCamera}
         onSelectCamera={handleSelectCamera}
@@ -706,7 +754,7 @@ export default function ScanScreen() {
       {/* Bottom Floating Quick-Action Pill: [ Finish | - | Set/Lang | +1 ] */}
       <QuickActionPill
         onAfterFinishCycle={handleAfterItemMutation}
-        onAfterPrintingChange={handleAfterItemMutation}
+        onAfterPrintingChange={handleAfterPrintingChange}
         forceOpenPrintingPicker={strictPickerOpen}
         onClosePrintingPicker={() => setStrictPickerOpen(false)}
         bottomOffset={12}

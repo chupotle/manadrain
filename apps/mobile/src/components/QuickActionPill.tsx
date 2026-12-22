@@ -126,13 +126,23 @@ export function QuickActionPill({
   };
 
   const handleSelectPrinting = (scryfallId: string, language?: string) => {
-    const updated = changePrinting(scryfallId, focusedItem.key, language ?? focusedItem.language);
+    const updated = changePrinting(
+      scryfallId,
+      focusedItem.key,
+      language ?? focusedItem.language,
+      { preserveDedupLatch: true },
+    );
     onAfterPrintingChange?.(updated);
     closePicker();
   };
 
   const handleSelectLanguage = (lang: string) => {
-    const updated = changePrinting(focusedItem.scryfallId, focusedItem.key, lang);
+    const updated = changePrinting(
+      focusedItem.scryfallId,
+      focusedItem.key,
+      lang,
+      { preserveDedupLatch: true },
+    );
     onAfterPrintingChange?.(updated);
   };
 

@@ -58,6 +58,7 @@ export function shouldAutoSyncCatalog(state: {
 export interface SettingsState {
   hydrated: boolean;
   lookupMode: LookupMode;
+  /** Persisted rear lens selection key (`RearLensOption.key`, e.g. `"0@uw"`, `"0@1x"`, `"0@2x"`, or legacy raw `deviceId`). */
   preferredCameraId: string | null;
   pricingProvider: PricingProvider;
   priceMetric: PriceMetric;

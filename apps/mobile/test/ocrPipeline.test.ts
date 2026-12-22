@@ -20,6 +20,7 @@ import {
   DEFAULT_SAME_CARD_COOLDOWN_MS,
   DEFAULT_WAKE_OCR_DELTA,
   NativeMotionWakeTracker,
+  buildRearLensOptions,
   callNativeScanCardRois,
   coerceNativeOcrResult,
   computeSignatureDelta,
@@ -28,11 +29,13 @@ import {
   formatCameraDeviceLabel,
   getNativeOcrPlugin,
   getNextCameraDeviceId,
+  getNextRearLensKey,
   hasCardRectChangedSignificantly,
   insetCardRect,
   isScannerCameraDevice,
   resetNativeOcrPluginCache,
   resolveSelectedCameraDevice,
+  resolveSelectedRearLens,
   sortCameraDevicesForSelection,
   type CameraDeviceLike,
   type NativeOcrFrameResult,
@@ -1387,6 +1390,127 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(postCommit.motionWakeRetriesRemaining).toBe(0);
     expect(postCommit.latchedIdle).toBe(true);
   });
+
+  it('preserves dedup latch & cancels pending refinement when user manually selects a printing in the picker (no rescan!)', () => {
+    const pipeline = createBoundPipeline();
+    const cardSig = makeSignature(0.41);
+
+    // 1. Frame 1 commits Agent Phil Coulson on title-only canonical fallback -> arms pending refinement & latches
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Agent Phil Coulson',
+        bottomText: '',
+        titleConfidence: 0.97,
+        lumaSignature: cardSig,
+        timestampMs: 20000,
+      }),
+    );
+    expect(f1.status).toBe('matched');
+    expect(f1.scryfallId).toBe('sf-coulson-msh-112');
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(20050)).toBe(true);
+
+    // 2. User manually selects extended-art #402 in QuickActionPill printing picker (no explicit preserveDedupLatch needed!)
+    const updated = useScanSessionStore
+      .getState()
+      .changePrinting('sf-coulson-msh-402', f1.scannedItem!.key, 'en');
+    expect(updated).not.toBeNull();
+    expect(updated!.scryfallId).toBe('sf-coulson-msh-402');
+    // MUST preserve dedup latch so camera does NOT trigger a rescan!
+    expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(false);
+
+    // 3. scan.tsx calls markPrintingManuallyChosen -> cancels pending auto refinement while keeping latch active
+    pipeline.markPrintingManuallyChosen(updated!.oracleId);
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(20100)).toBe(false);
+
+    // 4. Subsequent steady frame of the same card sitting under the lens MUST stay deduped (qty remains 1, printing stays #402!)
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Agent Phil Coulson',
+        bottomText: 'R 0112\nMSH · EN',
+        titleConfidence: 0.97,
+        lumaSignature: cardSig,
+        timestampMs: 20200,
+      }),
+    );
+    expect(f2.status).toBe('deduped');
+    expect(pipeline.isLatched()).toBe(true);
+
+    const items = Object.values(useScanSessionStore.getState().machine.itemsByKey);
+    expect(items).toHaveLength(1);
+    expect(items[0]!.scryfallId).toBe('sf-coulson-msh-402');
+    expect(items[0]!.quantity).toBe(1);
+  });
+
+  it('reports pipeline.isVoting() true while MultiFrameVoter is pending and false once committed or rejected', () => {
+    const pipeline = createBoundPipeline();
+    expect(pipeline.isVoting()).toBe(false);
+
+    // Frame 1 noisy title -> enters pending voting state
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystlc 5tudy',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.9,
+        timestampMs: 30000,
+      }),
+    );
+    expect(f1.status).toBe('voting');
+    expect(pipeline.isVoting()).toBe(true);
+
+    // Frame 2 reaches consensus -> commits and clears voting flag
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystlc 5tudy',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.9,
+        timestampMs: 30080,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(pipeline.isVoting()).toBe(false);
+
+    // Rejected sequence also clears isVoting()
+    pipeline.clearLatch('manual_tap');
+    const r1 = pipeline.processFrame(
+      makeFrame({ titleText: 'Zzz Unknown 1', titleConfidence: 0.5, timestampMs: 31000 }),
+    );
+    expect(r1.status).toBe('voting');
+    expect(pipeline.isVoting()).toBe(true);
+
+    pipeline.processFrame(
+      makeFrame({ titleText: 'Zzz Unknown 2', titleConfidence: 0.5, timestampMs: 31080 }),
+    );
+    const r3 = pipeline.processFrame(
+      makeFrame({ titleText: 'Zzz Unknown 3', titleConfidence: 0.5, timestampMs: 31160 }),
+    );
+    expect(r3.status).toBe('no_match');
+    expect(pipeline.isVoting()).toBe(false);
+  });
+
+  it('uses live settingsStore.pricingProvider immediately on mid-session scanCard and changePrinting', () => {
+    // Session started with default 'tcgplayer'
+    expect(useSettingsStore.getState().pricingProvider).toBe('tcgplayer');
+
+    // Switch marketplace provider mid-session to Cardmarket (EUR)
+    useSettingsStore.getState().setPricingProvider('cardmarket');
+
+    const scanned = useScanSessionStore.getState().scanCard({
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+    });
+    expect(scanned).not.toBeNull();
+    expect(scanned!.signals.provider).toBe('cardmarket');
+
+    // Switch again to Card Kingdom and change printing -> picks up live 'cardkingdom' immediately!
+    useSettingsStore.getState().setPricingProvider('cardkingdom');
+    const changed = useScanSessionStore
+      .getState()
+      .changePrinting('sf-rhystic-mkm-183', scanned!.key, 'en');
+    expect(changed).not.toBeNull();
+    expect(changed!.signals.provider).toBe('cardkingdom');
+  });
 });
 
 describe('Multi-camera lens labeling, selection & cycling helpers', () => {
@@ -1536,6 +1660,146 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
       'back-multi',
     ]);
   });
+
+  it('builds 0.5× / 1× / 2× / 3× rear lens zoom presets for a single Android logical multi-cam and cycles cleanly (never including front)', () => {
+    const logicalTripleAndroid: CameraDeviceLike[] = [
+      {
+        id: '0',
+        name: 'Back Triple Camera',
+        position: 'back',
+        isMultiCam: true,
+        minZoom: 0.5,
+        neutralZoom: 1.0,
+        maxZoom: 10.0,
+        physicalDevices: [
+          'ultra-wide-angle-camera',
+          'wide-angle-camera',
+          'telephoto-camera',
+        ],
+        hasTorch: true,
+      },
+      {
+        id: '1',
+        name: 'Front Selfie Camera',
+        position: 'front',
+        isMultiCam: false,
+        minZoom: 1.0,
+        neutralZoom: 1.0,
+        maxZoom: 4.0,
+        physicalDevices: ['wide-angle-camera'],
+        hasTorch: false,
+      },
+    ];
+
+    const options = buildRearLensOptions(logicalTripleAndroid);
+    expect(options.map((o) => o.key)).toEqual(['0@uw', '0@1x', '0@2x', '0@3x']);
+    expect(options.map((o) => o.shortLabel)).toEqual(['0.5×', '1×', '2×', '3×']);
+    expect(options.map((o) => o.zoom)).toEqual([0.5, 1, 2, 3]);
+    expect(options.map((o) => o.label)).toEqual([
+      'Ultra-Wide (0.5×)',
+      'Wide (1×)',
+      'Telephoto (2×)',
+      'Telephoto (3×)',
+    ]);
+    // Front camera is NEVER included
+    expect(options.every((o) => o.deviceId === '0')).toBe(true);
+
+    // Auto (null) defaults to neutral Wide (1×), NOT Ultra-Wide (0.5×)!
+    expect(
+      resolveSelectedRearLens(options, null, logicalTripleAndroid[0])?.key,
+    ).toBe('0@1x');
+
+    // Backwards compatibility: legacy plain raw deviceId ("0") resolves to Wide (1×)
+    expect(
+      resolveSelectedRearLens(options, '0', logicalTripleAndroid[0])?.key,
+    ).toBe('0@1x');
+
+    // Stored front camera ID ("1") is ignored and falls back to Wide (1×)
+    expect(
+      resolveSelectedRearLens(options, '1', logicalTripleAndroid[0])?.key,
+    ).toBe('0@1x');
+
+    // Explicit zoom key selection
+    expect(
+      resolveSelectedRearLens(options, '0@uw', logicalTripleAndroid[0])?.zoom,
+    ).toBe(0.5);
+
+    // Cycling starting from Wide (1×): 2× -> 3× -> 0.5× -> 1×
+    const cycleOrder: string[] = [];
+    let currentKey: string | null = '0@1x';
+    for (let i = 0; i < 4; i++) {
+      currentKey = getNextRearLensKey(options, currentKey);
+      cycleOrder.push(currentKey!);
+    }
+    expect(cycleOrder).toEqual(['0@2x', '0@3x', '0@uw', '0@1x']);
+  });
+
+  it('builds discrete rear lens options for multi-device phones, excludes front, and adds synthetic UW zoom when missing a discrete UW device', () => {
+    // 1. Multi-device phone with discrete Wide + Ultra-Wide + Front -> 2 rear options, no front
+    const discreteTwoRear: CameraDeviceLike[] = [
+      {
+        id: 'front-0',
+        name: 'Front',
+        position: 'front',
+        physicalDevices: ['wide-angle-camera'],
+        minZoom: 1,
+        neutralZoom: 1,
+        maxZoom: 2,
+      },
+      {
+        id: 'back-wide',
+        name: 'Back Wide',
+        position: 'back',
+        physicalDevices: ['wide-angle-camera'],
+        minZoom: 1,
+        neutralZoom: 1,
+        maxZoom: 8,
+      },
+      {
+        id: 'back-uw',
+        name: 'Back Ultra-Wide',
+        position: 'back',
+        physicalDevices: ['ultra-wide-angle-camera'],
+        minZoom: 1,
+        neutralZoom: 1,
+        maxZoom: 2,
+      },
+    ];
+    const discreteOpts = buildRearLensOptions(discreteTwoRear);
+    expect(discreteOpts.map((o) => o.key)).toEqual(['back-wide', 'back-uw']);
+    expect(discreteOpts.map((o) => o.shortLabel)).toEqual(['1×', 'UW']);
+    expect(discreteOpts.some((o) => o.deviceId === 'front-0')).toBe(false);
+
+    // 2. Discrete Wide (with minZoom 0.6) + discrete Telephoto (no separate UW device) -> includes 0.6× UW preset!
+    const widePlusTele: CameraDeviceLike[] = [
+      {
+        id: 'back-wide',
+        name: 'Back Wide',
+        position: 'back',
+        physicalDevices: ['wide-angle-camera'],
+        minZoom: 0.6,
+        neutralZoom: 1.0,
+        maxZoom: 8.0,
+      },
+      {
+        id: 'back-tele',
+        name: 'Back Telephoto',
+        position: 'back',
+        physicalDevices: ['telephoto-camera'],
+        minZoom: 1.0,
+        neutralZoom: 1.0,
+        maxZoom: 10.0,
+      },
+    ];
+    const hybridOpts = buildRearLensOptions(widePlusTele);
+    expect(hybridOpts.map((o) => o.key)).toEqual([
+      'back-wide@uw',
+      'back-wide',
+      'back-tele',
+    ]);
+    expect(hybridOpts[0]!.shortLabel).toBe('0.6×');
+    expect(hybridOpts[0]!.zoom).toBe(0.6);
+  });
 });
 
 describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
@@ -1571,6 +1835,7 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
         latchedSignature: sig,
         wakeOcrDelta: 0.14,
         maxMotionDelta: 0.11,
+        forceWakeOcr: true,
       },
     );
     expect(nativeRes?.ocrSkipped).toBe(true);
@@ -1578,6 +1843,7 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(capturedCalls[0]?.isLatched).toBe(true);
     expect(capturedCalls[0]?.wakeOcrDelta).toBe(0.14);
     expect(capturedCalls[0]?.maxMotionDelta).toBe(0.11);
+    expect(capturedCalls[0]?.forceWakeOcr).toBe(true);
     expect(Array.isArray(capturedCalls[0]?.latchedSignature)).toBe(true);
     expect(capturedCalls[0]?.latchedSignature).toEqual(sig);
     expect(capturedCalls[0]?.latchedSignature).not.toBe(sig);
