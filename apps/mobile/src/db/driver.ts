@@ -53,14 +53,42 @@ export function escapeSqlStringLiteral(value: string): string {
 }
 
 /**
- * Strips `file://` prefix if present (e.g. from `expo-file-system` URIs) so we
- * can construct either a SQLite URI (`file:/abs/path?mode=ro`) or a plain filesystem path.
+ * Strips any leading `file://`, `file://localhost`, or `file:` prefix (including
+ * accidental double prefixes like `file:file:///...` from `expo-file-system` URIs)
+ * and decodes percent-encoded URI segments so we can construct either a valid
+ * SQLite URI (`file:/abs/path?mode=ro`) or a plain filesystem path.
  */
 export function normalizeFsPathForSqlite(rawPath: string): string {
-  if (rawPath.startsWith('file://')) {
-    return decodeURIComponent(rawPath.slice('file://'.length));
+  let normalized = rawPath.trim();
+  let strippedScheme = false;
+
+  while (/^file:/i.test(normalized)) {
+    strippedScheme = true;
+    if (/^file:\/\/localhost(?=\/)/i.test(normalized)) {
+      normalized = normalized.slice('file://localhost'.length);
+    } else if (/^file:\/\//i.test(normalized)) {
+      normalized = normalized.slice('file://'.length);
+    } else {
+      normalized = normalized.slice('file:'.length);
+    }
   }
-  return rawPath;
+
+  if (strippedScheme) {
+    // Strip any trailing SQLite URI query params if an already-built URI was passed in
+    const queryIdx = normalized.indexOf('?');
+    if (queryIdx !== -1) {
+      normalized = normalized.slice(0, queryIdx);
+    }
+    // Collapse multiple leading slashes (`///data/...` -> `/data/...`)
+    normalized = normalized.replace(/^\/+/, '/');
+    try {
+      normalized = decodeURIComponent(normalized);
+    } catch {
+      // Keep raw string when a literal `%` is not valid percent-encoding
+    }
+  }
+
+  return normalized;
 }
 
 /**
@@ -82,7 +110,8 @@ export function attachDatabaseReadOnly(
 ): void {
   const safeAlias = assertValidSqlAlias(alias);
   const fsPath = normalizeFsPathForSqlite(filePath);
-  const uriTarget = `file:${fsPath}?mode=ro`;
+  const encodedUriPath = fsPath.replace(/%/g, '%25').replace(/\?/g, '%3F').replace(/#/g, '%23');
+  const uriTarget = `file:${encodedUriPath}?mode=ro`;
 
   try {
     execFn(`ATTACH DATABASE '${escapeSqlStringLiteral(uriTarget)}' AS ${safeAlias};`);
@@ -182,6 +211,8 @@ export function openExpoSqliteDriver(
 ): ExpoSqliteDriver {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const expoSqlite = require('expo-sqlite') as typeof import('expo-sqlite');
-  const db = expoSqlite.openDatabaseSync(databaseName, undefined, directory);
+  const normalizedName = normalizeFsPathForSqlite(databaseName);
+  const normalizedDir = directory ? normalizeFsPathForSqlite(directory) : undefined;
+  const db = expoSqlite.openDatabaseSync(normalizedName, undefined, normalizedDir);
   return new ExpoSqliteDriver(db);
 }

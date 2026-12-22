@@ -17,6 +17,7 @@ import {
 import {
   attachDatabaseReadOnly,
   detachDatabase,
+  normalizeFsPathForSqlite,
   type SqlDriver,
   type SqlParam,
   type SqlRunResult,
@@ -75,8 +76,9 @@ export class BetterSqliteTestDriver implements SqlDriver {
 
   attachReadOnly(filePath: string, alias: string): void {
     this.assertOpen();
-    if (fs.existsSync(filePath)) {
-      fs.chmodSync(filePath, 0o444);
+    const fsPath = normalizeFsPathForSqlite(filePath);
+    if (fs.existsSync(fsPath)) {
+      fs.chmodSync(fsPath, 0o444);
     }
     attachDatabaseReadOnly((sql) => this.db.exec(sql), filePath, alias);
   }

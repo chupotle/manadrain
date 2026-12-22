@@ -9,7 +9,6 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import type { CommanderHit } from '@manadrain/core';
-import { useRouter } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import {
   FlatList,
@@ -21,6 +20,10 @@ import {
   View,
 } from 'react-native';
 import { CardDetailSheet } from '../../src/components/CardDetailSheet';
+import {
+  formatCatalogSyncStatusText,
+  resolveCatalogManifestUrl,
+} from '../../src/components/CatalogSyncBanner';
 import {
   ColorIdentityPips,
   CommanderHitPills,
@@ -67,11 +70,15 @@ function nowMs(): number {
 }
 
 export default function SearchScreen() {
-  const router = useRouter();
-
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const catalogVersion = useSettingsStore((s) => s.catalogVersion);
+  const catalogSyncStage = useSettingsStore((s) => s.catalogSyncStage);
+  const catalogDownloadProgress = useSettingsStore((s) => s.catalogDownloadProgress);
+  const catalogBytesWritten = useSettingsStore((s) => s.catalogBytesWritten);
+  const catalogTotalBytes = useSettingsStore((s) => s.catalogTotalBytes);
+  const syncCatalog = useSettingsStore((s) => s.syncCatalog);
+  const isCatalogSyncing = catalogSyncStage !== 'idle';
 
   const ramStats = useWatchlistStore((s) => s.ramStats);
   const entriesByContainer = useCollectionStore((s) => s.entriesByContainer);
@@ -195,20 +202,35 @@ export default function SearchScreen() {
           <View style={styles.readinessLeft}>
             <Ionicons name="cloud-offline-outline" size={20} color={colors.warning} />
             <View style={styles.readinessTextWrap}>
-              <Text style={styles.readinessTitle}>Offline Catalog Not Loaded</Text>
+              <Text style={styles.readinessTitle}>
+                {isCatalogSyncing ? 'Downloading Offline Catalog' : 'Offline Catalog Not Loaded'}
+              </Text>
               <Text style={styles.readinessDesc}>
-                Download the daily SQLite snapshot in Settings for instant &lt;16 ms offline search.
+                {isCatalogSyncing
+                  ? formatCatalogSyncStatusText(
+                      catalogSyncStage,
+                      catalogBytesWritten,
+                      catalogTotalBytes,
+                      catalogDownloadProgress,
+                    )
+                  : 'Download the daily SQLite snapshot for instant <16 ms offline search.'}
               </Text>
             </View>
           </View>
           <Pressable
             style={({ pressed }) => [
               styles.readinessBtn,
-              pressed && styles.btnPressed,
+              isCatalogSyncing && styles.btnDisabled,
+              pressed && !isCatalogSyncing && styles.btnPressed,
             ]}
-            onPress={() => router.push('/settings')}
+            disabled={isCatalogSyncing}
+            onPress={() => {
+              void syncCatalog(resolveCatalogManifestUrl(), { force: true, manual: true });
+            }}
           >
-            <Text style={styles.readinessBtnText}>Settings</Text>
+            <Text style={styles.readinessBtnText}>
+              {isCatalogSyncing ? 'Syncing…' : 'Download'}
+            </Text>
           </Pressable>
         </View>
       ) : null}
@@ -559,6 +581,9 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xxl,
     alignItems: 'center',
     gap: spacing.xs,
+  },
+  btnDisabled: {
+    opacity: 0.55,
   },
   btnPressed: {
     opacity: 0.78,

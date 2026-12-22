@@ -3,15 +3,25 @@
  * verifier, gzip decompressor, `PRAGMA quick_check` validator, and safe swap
  * orchestrator (Section 4.3).
  *
- * Fully injectable (`fetchJson`, `downloadBytes`, `sha256Hex`, `gunzip`,
- * `writeFile`, `removeFile`, `verifyQuickCheck`) for deterministic Vitest tests
- * on Linux while providing React Native / Expo runtime defaults out of the box.
+ * On React Native, streams the compressed `.sqlite.gz` snapshot directly to disk
+ * via `expo-file-system`'s `createDownloadResumable` and performs SHA-256 +
+ * streaming 64 KB GZIP decompression natively via `NativeModules.ManadrainCatalogIo`
+ * (zero JS-heap OOM on 127 MB SQLite snapshots).
+ *
+ * Fully injectable (`fetchJson`, `ensureDirectory`, `downloadToFile`,
+ * `verifyAndGunzipFile`, `downloadBytes`, `sha256Hex`, `gunzip`, `writeFile`,
+ * `removeFile`, `verifyQuickCheck`) for deterministic Vitest tests on Linux.
  */
 
 import { CATALOG_SCHEMA_VERSION, type CatalogManifest } from '@manadrain/core';
 import { gunzipSync } from 'fflate';
 import type { DatabaseManager } from '../db/databaseManager';
 import type { UserRepository } from '../db/userRepository';
+
+export const DEFAULT_CATALOG_MANIFEST_URL =
+  'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json';
+
+export const SKIPPED_CATALOG_VERSION_KEY = 'skipped_catalog_version';
 
 export type CatalogSyncStage =
   | 'checking'
@@ -20,6 +30,18 @@ export type CatalogSyncStage =
   | 'decompressing'
   | 'swapping'
   | 'complete';
+
+export interface CatalogDownloadProgress {
+  bytesWritten: number;
+  totalBytesExpected: number;
+  /** Fraction `0..1` when `totalBytesExpected > 0`, otherwise `null`. */
+  progress: number | null;
+}
+
+export interface VerifyAndGunzipResult {
+  ok: boolean;
+  bytesWritten: number;
+}
 
 export type CatalogSyncResult =
   | {
@@ -41,6 +63,14 @@ export type CatalogSyncResult =
       manifest: CatalogManifest;
     }
   | {
+      status: 'cancelled';
+    }
+  | {
+      status: 'skipped';
+      version: number;
+      manifest: CatalogManifest;
+    }
+  | {
       status: 'error';
       message: string;
     };
@@ -49,8 +79,24 @@ export interface CatalogSyncDependencies {
   dbManager: DatabaseManager;
   userRepo: UserRepository;
   catalogDirectory: string;
-  fetchJson?: (url: string) => Promise<unknown>;
-  downloadBytes?: (url: string) => Promise<Uint8Array>;
+  fetchJson?: (url: string, signal?: AbortSignal) => Promise<unknown>;
+  ensureDirectory?: (dirPath: string) => Promise<void>;
+  /** Streaming disk download (default: `expo-file-system` `createDownloadResumable`). */
+  downloadToFile?: (
+    url: string,
+    destGzPath: string,
+    onProgress?: (progress: CatalogDownloadProgress) => void,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  /** Native streaming SHA-256 verification + GZIP extraction (default: `ManadrainCatalogIo`). */
+  verifyAndGunzipFile?: (
+    sourceGzPath: string,
+    destDbPath: string,
+    expectedGzSha256: string,
+    expectedUncompressedSha256?: string | null,
+  ) => Promise<VerifyAndGunzipResult>;
+  /** Legacy / Node-test in-memory download pipeline overrides. */
+  downloadBytes?: (url: string, signal?: AbortSignal) => Promise<Uint8Array>;
   sha256Hex?: (bytes: Uint8Array) => Promise<string>;
   gunzip?: (compressed: Uint8Array) => Promise<Uint8Array> | Uint8Array;
   writeFile?: (filePath: string, bytes: Uint8Array) => Promise<void>;
@@ -61,7 +107,41 @@ export interface CatalogSyncDependencies {
 
 export interface CatalogSyncOptions {
   force?: boolean;
+  signal?: AbortSignal;
   onStageChange?: (stage: CatalogSyncStage) => void;
+  onProgress?: (progress: CatalogDownloadProgress) => void;
+  onManifestResolved?: (manifest: CatalogManifest) => void;
+}
+
+interface NativeManadrainCatalogIo {
+  verifyAndGunzip(
+    sourceGzPath: string,
+    destDbPath: string,
+    expectedGzSha256: string,
+    expectedUncompressedSha256: string | null,
+  ): Promise<VerifyAndGunzipResult>;
+}
+
+class CatalogSyncCancelledError extends Error {
+  constructor(message = 'Catalog sync cancelled') {
+    super(message);
+    this.name = 'CatalogSyncCancelledError';
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  if (err instanceof CatalogSyncCancelledError) {
+    return true;
+  }
+  if (err instanceof Error) {
+    if (err.name === 'AbortError' || err.name === 'CatalogSyncCancelledError') {
+      return true;
+    }
+    if (/abort|cancel/i.test(err.message)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isCatalogManifest(value: unknown): value is CatalogManifest {
@@ -110,10 +190,46 @@ function bytesToBase64(bytes: Uint8Array): string {
   return result;
 }
 
-async function defaultFetchJson(url: string): Promise<unknown> {
+export function toFileUri(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^file:/i.test(trimmed)) {
+    const stripped = trimmed.slice('file:'.length).replace(/^\/+/, '/');
+    return `file://${stripped}`;
+  }
+  return trimmed.startsWith('/') ? `file://${trimmed}` : `file:///${trimmed}`;
+}
+
+function getExpoFileSystem(): typeof import('expo-file-system') | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fsMod = require('expo-file-system') as typeof import('expo-file-system');
+    return fsMod && typeof fsMod.makeDirectoryAsync === 'function' ? fsMod : null;
+  } catch {
+    return null;
+  }
+}
+
+function getNativeCatalogIo(): NativeManadrainCatalogIo | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const rn = require('react-native') as {
+      NativeModules?: { ManadrainCatalogIo?: NativeManadrainCatalogIo };
+    };
+    const mod = rn.NativeModules?.ManadrainCatalogIo;
+    return mod && typeof mod.verifyAndGunzip === 'function' ? mod : null;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultFetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   const res = await fetch(url, {
     method: 'GET',
     headers: { Accept: 'application/json', 'User-Agent': 'ManaDrain/0.1' },
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Manifest fetch failed with HTTP ${res.status}`);
@@ -121,10 +237,114 @@ async function defaultFetchJson(url: string): Promise<unknown> {
   return res.json();
 }
 
-async function defaultDownloadBytes(url: string): Promise<Uint8Array> {
+async function defaultEnsureDirectory(dirPath: string): Promise<void> {
+  const FileSystem = getExpoFileSystem();
+  if (!FileSystem) {
+    return;
+  }
+  await FileSystem.makeDirectoryAsync(toFileUri(dirPath), { intermediates: true });
+}
+
+async function defaultDownloadToFile(
+  url: string,
+  destGzPath: string,
+  onProgress?: (progress: CatalogDownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new CatalogSyncCancelledError();
+  }
+
+  const FileSystem = getExpoFileSystem();
+  if (!FileSystem || typeof FileSystem.createDownloadResumable !== 'function') {
+    throw new Error('expo-file-system createDownloadResumable is unavailable on this runtime');
+  }
+
+  const partUri = toFileUri(`${destGzPath}.part`);
+  const destUri = toFileUri(destGzPath);
+
+  await FileSystem.deleteAsync(partUri, { idempotent: true });
+  await FileSystem.deleteAsync(destUri, { idempotent: true });
+
+  let cancelled = false;
+  const resumable = FileSystem.createDownloadResumable(
+    url,
+    partUri,
+    {
+      headers: { 'User-Agent': 'ManaDrain/0.1' },
+    },
+    (data) => {
+      if (cancelled || !onProgress) {
+        return;
+      }
+      const bytesWritten = Math.max(0, data.totalBytesWritten ?? 0);
+      const totalBytesExpected = Math.max(0, data.totalBytesExpectedToWrite ?? 0);
+      const progress =
+        totalBytesExpected > 0
+          ? Math.min(1, Math.max(0, bytesWritten / totalBytesExpected))
+          : null;
+      onProgress({ bytesWritten, totalBytesExpected, progress });
+    },
+  );
+
+  const onAbort = () => {
+    cancelled = true;
+    void resumable.cancelAsync().catch(() => undefined);
+  };
+
+  if (signal) {
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    const result = await resumable.downloadAsync();
+    if (cancelled || signal?.aborted) {
+      throw new CatalogSyncCancelledError();
+    }
+    if (
+      !result ||
+      (typeof result.status === 'number' && (result.status < 200 || result.status >= 300))
+    ) {
+      throw new Error(`Catalog download failed with HTTP ${result?.status ?? 'unknown'}`);
+    }
+    await FileSystem.moveAsync({ from: partUri, to: destUri });
+  } catch (err) {
+    await FileSystem.deleteAsync(partUri, { idempotent: true }).catch(() => undefined);
+    await FileSystem.deleteAsync(destUri, { idempotent: true }).catch(() => undefined);
+    if (cancelled || signal?.aborted || isAbortError(err)) {
+      throw new CatalogSyncCancelledError();
+    }
+    throw err;
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+async function defaultVerifyAndGunzipFile(
+  sourceGzPath: string,
+  destDbPath: string,
+  expectedGzSha256: string,
+  expectedUncompressedSha256?: string | null,
+): Promise<VerifyAndGunzipResult> {
+  const nativeIo = getNativeCatalogIo();
+  if (!nativeIo) {
+    throw new Error('Native ManadrainCatalogIo module is unavailable on this runtime');
+  }
+  return nativeIo.verifyAndGunzip(
+    sourceGzPath,
+    destDbPath,
+    expectedGzSha256,
+    expectedUncompressedSha256 ?? null,
+  );
+}
+
+async function defaultDownloadBytes(url: string, signal?: AbortSignal): Promise<Uint8Array> {
   const res = await fetch(url, {
     method: 'GET',
     headers: { 'User-Agent': 'ManaDrain/0.1' },
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Catalog download failed with HTTP ${res.status}`);
@@ -166,17 +386,17 @@ function defaultGunzip(compressed: Uint8Array): Uint8Array {
 async function defaultWriteFile(filePath: string, bytes: Uint8Array): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const FileSystem = require('expo-file-system') as typeof import('expo-file-system');
-  const uri = filePath.startsWith('file://') ? filePath : `file://${filePath}`;
-  await FileSystem.writeAsStringAsync(uri, bytesToBase64(bytes), {
+  await FileSystem.writeAsStringAsync(toFileUri(filePath), bytesToBase64(bytes), {
     encoding: FileSystem.EncodingType.Base64,
   });
 }
 
 async function defaultRemoveFile(filePath: string): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const FileSystem = require('expo-file-system') as typeof import('expo-file-system');
-  const uri = filePath.startsWith('file://') ? filePath : `file://${filePath}`;
-  await FileSystem.deleteAsync(uri, { idempotent: true });
+  const FileSystem = getExpoFileSystem();
+  if (!FileSystem) {
+    return;
+  }
+  await FileSystem.deleteAsync(toFileUri(filePath), { idempotent: true });
 }
 
 function joinCatalogFilePath(directory: string, version: number): string {
@@ -205,19 +425,29 @@ export class CatalogSyncService {
   private readonly dbManager: DatabaseManager;
   private readonly userRepo: UserRepository;
   private readonly catalogDirectory: string;
-  private readonly fetchJson: (url: string) => Promise<unknown>;
-  private readonly downloadBytes: (url: string) => Promise<Uint8Array>;
+  private readonly fetchJson: (url: string, signal?: AbortSignal) => Promise<unknown>;
+  private readonly ensureDirectory: (dirPath: string) => Promise<void>;
+  private readonly downloadToFileOverride?: CatalogSyncDependencies['downloadToFile'];
+  private readonly verifyAndGunzipFileOverride?: CatalogSyncDependencies['verifyAndGunzipFile'];
+  private readonly downloadBytesOverride?: CatalogSyncDependencies['downloadBytes'];
+  private readonly downloadBytes: (url: string, signal?: AbortSignal) => Promise<Uint8Array>;
   private readonly sha256Hex: (bytes: Uint8Array) => Promise<string>;
   private readonly gunzip: (compressed: Uint8Array) => Promise<Uint8Array> | Uint8Array;
   private readonly writeFile: (filePath: string, bytes: Uint8Array) => Promise<void>;
   private readonly removeFile: (filePath: string) => Promise<void>;
   private readonly verifyQuickCheck?: (filePath: string) => Promise<boolean> | boolean;
 
+  private activeAbortController: AbortController | null = null;
+
   constructor(deps: CatalogSyncDependencies) {
     this.dbManager = deps.dbManager;
     this.userRepo = deps.userRepo;
     this.catalogDirectory = deps.catalogDirectory;
     this.fetchJson = deps.fetchJson ?? defaultFetchJson;
+    this.ensureDirectory = deps.ensureDirectory ?? defaultEnsureDirectory;
+    this.downloadToFileOverride = deps.downloadToFile;
+    this.verifyAndGunzipFileOverride = deps.verifyAndGunzipFile;
+    this.downloadBytesOverride = deps.downloadBytes;
     this.downloadBytes = deps.downloadBytes ?? defaultDownloadBytes;
     this.sha256Hex = deps.sha256Hex ?? defaultSha256Hex;
     this.gunzip = deps.gunzip ?? defaultGunzip;
@@ -236,6 +466,42 @@ export class CatalogSyncService {
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
+  getSkippedCatalogVersion(): number | null {
+    const stored = this.userRepo.getSetting(SKIPPED_CATALOG_VERSION_KEY);
+    if (!stored) {
+      return null;
+    }
+    const parsed = Number.parseInt(stored, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  /**
+   * Aborts any in-flight catalog download/sync cleanly without affecting the
+   * currently attached local catalog.
+   */
+  cancelActiveSync(): boolean {
+    if (!this.activeAbortController) {
+      return false;
+    }
+    this.activeAbortController.abort();
+    return true;
+  }
+
+  private shouldUseStreamingPipeline(): boolean {
+    if (this.downloadToFileOverride || this.verifyAndGunzipFileOverride) {
+      return true;
+    }
+    if (this.downloadBytesOverride) {
+      return false;
+    }
+    const fsMod = getExpoFileSystem();
+    return (
+      fsMod !== null &&
+      typeof fsMod.createDownloadResumable === 'function' &&
+      getNativeCatalogIo() !== null
+    );
+  }
+
   /**
    * Checks `manifestUrl`, downloads `catalog-v{N}.sqlite.gz` if a newer version
    * exists, verifies SHA-256, decompresses, validates `PRAGMA quick_check`, and
@@ -246,10 +512,36 @@ export class CatalogSyncService {
     options: CatalogSyncOptions = {},
   ): Promise<CatalogSyncResult> {
     const notify = options.onStageChange ?? (() => undefined);
+    const notifyProgress = options.onProgress;
+
+    const controller = new AbortController();
+    const signal = controller.signal;
+
+    const externalSignal = options.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        return { status: 'cancelled' };
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const previousController = this.activeAbortController;
+    this.activeAbortController = controller;
+
+    const assertNotAborted = () => {
+      if (signal.aborted) {
+        throw new CatalogSyncCancelledError();
+      }
+    };
 
     try {
+      assertNotAborted();
       notify('checking');
-      const rawManifest = await this.fetchJson(manifestUrl);
+
+      const rawManifest = await this.fetchJson(manifestUrl, signal);
+      assertNotAborted();
+
       if (!isCatalogManifest(rawManifest)) {
         return {
           status: 'error',
@@ -258,6 +550,8 @@ export class CatalogSyncService {
       }
 
       const manifest = rawManifest;
+      options.onManifestResolved?.(manifest);
+
       if (manifest.schemaVersion !== CATALOG_SCHEMA_VERSION) {
         return {
           status: 'incompatible_schema',
@@ -265,6 +559,10 @@ export class CatalogSyncService {
           remoteSchemaVersion: manifest.schemaVersion,
           manifest,
         };
+      }
+
+      if (options.force) {
+        this.userRepo.deleteSetting(SKIPPED_CATALOG_VERSION_KEY);
       }
 
       const localVersion = this.getLocalCatalogVersion();
@@ -277,41 +575,132 @@ export class CatalogSyncService {
         };
       }
 
-      notify('downloading');
-      const resolvedDownloadUrl = resolveCatalogDownloadUrl(manifest.downloadUrl, manifestUrl);
-      const compressedBytes = await this.downloadBytes(resolvedDownloadUrl);
-
-      notify('verifying');
-      const actualSha256 = (await this.sha256Hex(compressedBytes)).toLowerCase();
-      const expectedSha256 = manifest.sha256.trim().toLowerCase();
-      if (actualSha256 !== expectedSha256) {
-        return {
-          status: 'error',
-          message: `Catalog SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`,
-        };
-      }
-
-      notify('decompressing');
-      const sqliteBytes = await this.gunzip(compressedBytes);
-
-      if (manifest.uncompressedSha256) {
-        const uncompressedActual = (await this.sha256Hex(sqliteBytes)).toLowerCase();
-        const uncompressedExpected = manifest.uncompressedSha256.trim().toLowerCase();
-        if (uncompressedActual !== uncompressedExpected) {
+      // Respect persisted update skip when user already has a working local catalog
+      if (!options.force && this.dbManager.hasCatalog()) {
+        const skippedVersion = this.getSkippedCatalogVersion();
+        if (skippedVersion !== null && manifest.catalogVersion <= skippedVersion) {
           return {
-            status: 'error',
-            message: `Decompressed catalog SHA-256 mismatch: expected ${uncompressedExpected}, got ${uncompressedActual}`,
+            status: 'skipped',
+            version: manifest.catalogVersion,
+            manifest,
           };
         }
       }
 
-      const targetPath = joinCatalogFilePath(
-        this.catalogDirectory,
-        manifest.catalogVersion,
-      );
-      await this.writeFile(targetPath, sqliteBytes);
+      assertNotAborted();
+      await this.ensureDirectory(this.catalogDirectory);
+      assertNotAborted();
+
+      const resolvedDownloadUrl = resolveCatalogDownloadUrl(manifest.downloadUrl, manifestUrl);
+      const targetPath = joinCatalogFilePath(this.catalogDirectory, manifest.catalogVersion);
+      const expectedSha256 = manifest.sha256.trim().toLowerCase();
+      const expectedUncompressedSha256 = manifest.uncompressedSha256
+        ? manifest.uncompressedSha256.trim().toLowerCase()
+        : null;
+
+      if (this.shouldUseStreamingPipeline()) {
+        const downloadToFile = this.downloadToFileOverride ?? defaultDownloadToFile;
+        const verifyAndGunzipFile = this.verifyAndGunzipFileOverride ?? defaultVerifyAndGunzipFile;
+        const tempGzPath = `${targetPath}.gz`;
+
+        notify('downloading');
+        if (manifest.compressedBytes > 0) {
+          notifyProgress?.({
+            bytesWritten: 0,
+            totalBytesExpected: manifest.compressedBytes,
+            progress: 0,
+          });
+        }
+
+        try {
+          await downloadToFile(
+            resolvedDownloadUrl,
+            tempGzPath,
+            (p) => {
+              if (signal.aborted || !notifyProgress) {
+                return;
+              }
+              const total =
+                p.totalBytesExpected > 0
+                  ? p.totalBytesExpected
+                  : Math.max(0, manifest.compressedBytes);
+              const progress =
+                total > 0 ? Math.min(1, Math.max(0, p.bytesWritten / total)) : p.progress;
+              notifyProgress({
+                bytesWritten: p.bytesWritten,
+                totalBytesExpected: total,
+                progress,
+              });
+            },
+            signal,
+          );
+
+          assertNotAborted();
+
+          notify('verifying');
+          notify('decompressing');
+          const nativeResult = await verifyAndGunzipFile(
+            tempGzPath,
+            targetPath,
+            expectedSha256,
+            expectedUncompressedSha256,
+          );
+          if (!nativeResult.ok) {
+            throw new Error('Catalog verification and decompression failed');
+          }
+
+          assertNotAborted();
+        } catch (err) {
+          await this.safeRemoveFile(targetPath);
+          await this.safeRemoveFile(`${targetPath}.tmp`);
+          throw err;
+        } finally {
+          await this.safeRemoveFile(tempGzPath);
+          await this.safeRemoveFile(`${tempGzPath}.part`);
+        }
+      } else {
+        notify('downloading');
+        const compressedBytes = await this.downloadBytes(resolvedDownloadUrl, signal);
+        assertNotAborted();
+
+        const expectedTotal =
+          manifest.compressedBytes > 0 ? manifest.compressedBytes : compressedBytes.byteLength;
+        notifyProgress?.({
+          bytesWritten: compressedBytes.byteLength,
+          totalBytesExpected: expectedTotal,
+          progress: expectedTotal > 0 ? Math.min(1, compressedBytes.byteLength / expectedTotal) : 1,
+        });
+
+        notify('verifying');
+        const actualSha256 = (await this.sha256Hex(compressedBytes)).toLowerCase();
+        if (actualSha256 !== expectedSha256) {
+          return {
+            status: 'error',
+            message: `Catalog SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`,
+          };
+        }
+
+        assertNotAborted();
+        notify('decompressing');
+        const sqliteBytes = await this.gunzip(compressedBytes);
+        assertNotAborted();
+
+        if (expectedUncompressedSha256) {
+          const uncompressedActual = (await this.sha256Hex(sqliteBytes)).toLowerCase();
+          if (uncompressedActual !== expectedUncompressedSha256) {
+            return {
+              status: 'error',
+              message: `Decompressed catalog SHA-256 mismatch: expected ${expectedUncompressedSha256}, got ${uncompressedActual}`,
+            };
+          }
+        }
+
+        assertNotAborted();
+        await this.writeFile(targetPath, sqliteBytes);
+      }
 
       try {
+        assertNotAborted();
         if (this.verifyQuickCheck) {
           const ok = await this.verifyQuickCheck(targetPath);
           if (!ok) {
@@ -319,17 +708,17 @@ export class CatalogSyncService {
           }
         }
 
+        assertNotAborted();
         notify('swapping');
         await this.dbManager.swapCatalog(targetPath, manifest.catalogVersion);
       } catch (swapErr) {
-        // Clean up failed new catalog file without touching previous version
-        try {
-          await this.removeFile(targetPath);
-        } catch {
-          // Best-effort cleanup
-        }
+        // Clean up failed/cancelled new catalog file without touching previous version
+        await this.safeRemoveFile(targetPath);
         throw swapErr;
       }
+
+      // Clear any skipped version marker once an update has been applied
+      this.userRepo.deleteSetting(SKIPPED_CATALOG_VERSION_KEY);
 
       notify('complete');
       return {
@@ -340,10 +729,28 @@ export class CatalogSyncService {
         manifest,
       };
     } catch (err) {
+      if (signal.aborted || isAbortError(err)) {
+        return { status: 'cancelled' };
+      }
       return {
         status: 'error',
         message: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = previousController;
+      }
+    }
+  }
+
+  private async safeRemoveFile(filePath: string): Promise<void> {
+    try {
+      await this.removeFile(filePath);
+    } catch {
+      // Best-effort cleanup
     }
   }
 }

@@ -18,6 +18,7 @@ import {
 } from '../services/audioHaptics';
 import {
   CatalogSyncService,
+  toFileUri,
   type CatalogSyncDependencies,
 } from '../services/catalogSync';
 import { WatchlistRamCache } from '../services/ramCache';
@@ -68,13 +69,26 @@ function resolveDefaultCatalogDirectory(): string {
   }
 }
 
+function ensureCatalogDirectoryAsync(dirPath: string): void {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const FileSystem = require('expo-file-system') as typeof import('expo-file-system');
+    if (typeof FileSystem.makeDirectoryAsync === 'function') {
+      void FileSystem.makeDirectoryAsync(toFileUri(dirPath), { intermediates: true }).catch(
+        () => undefined,
+      );
+    }
+  } catch {
+    // Ignore on non-Expo platforms
+  }
+}
+
 function resolveDefaultRemoveFile(): FileRemover {
   return async (filePath: string) => {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const FileSystem = require('expo-file-system') as typeof import('expo-file-system');
-      const uri = filePath.startsWith('file://') ? filePath : `file://${filePath}`;
-      await FileSystem.deleteAsync(uri, { idempotent: true });
+      await FileSystem.deleteAsync(toFileUri(filePath), { idempotent: true });
     } catch {
       // Ignore on non-Expo platforms
     }
@@ -90,6 +104,9 @@ export function initializeAppContext(
   const driver = options.driver ?? openExpoSqliteDriver('user.db');
   const removeFile = options.removeFile ?? resolveDefaultRemoveFile();
   const catalogDirectory = options.catalogDirectory ?? resolveDefaultCatalogDirectory();
+  if (!options.catalogDirectory) {
+    ensureCatalogDirectoryAsync(catalogDirectory);
+  }
 
   const dbManager = new DatabaseManager({
     driver,
