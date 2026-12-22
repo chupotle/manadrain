@@ -63,7 +63,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.release_tag || '' }}
+          ref: ${{ inputs.release_tag || '' }}
           fetch-depth: 0
 
       - name: Compute build & path-filter plan
@@ -85,7 +85,7 @@ jobs:
           ARTIFACT_VERSION="preview"
           CHECKOUT_REF=""
 
-          if [ "${{ github.event_name }}" = "workflow_call" ]; then
+          if [ -n "${{ inputs.release_tag }}" ]; then
             SHOULD_BUILD_ANDROID="true"
             SHOULD_CHECK_IOS="${{ inputs.run_ios_check }}"
             BUILD_TYPE="release"
@@ -434,7 +434,16 @@ jobs:
 
       - name: Install CocoaPods dependencies
         working-directory: apps/mobile/ios
-        run: pod install
+        run: |
+          set -euo pipefail
+          pod install
+          # Work around fmt 11.0.2 consteval compilation error on Xcode 26+ Apple Clang
+          for f in Pods/fmt/include/fmt/base.h Pods/fmt/include/fmt/core.h; do
+            if [ -f "${f}" ]; then
+              chmod u+w "${f}"
+              perl -0pi -e 's/#\s*define\s+FMT_USE_CONSTEVAL\s+1/#  define FMT_USE_CONSTEVAL 0/g' "${f}"
+            fi
+          done
 
       - name: Build unsigned iOS Simulator app
         working-directory: apps/mobile/ios
