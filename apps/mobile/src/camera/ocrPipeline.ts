@@ -11,6 +11,7 @@ import {
   ScryfallRateLimitError,
   normalizeOcrTitle,
   parseCollectorStrip,
+  rankTitleCandidates,
   selectPrinting,
   type CollectorStripResult,
   type MultiFrameVoteDecision,
@@ -289,7 +290,8 @@ export function processOcrFrame(
   // 4. Empty OCR check
   const rawTitle = frameResult.titleText.trim();
   const rawBottom = frameResult.bottomText.trim();
-  if (frameResult.ocrSkipped || (!rawTitle && !rawBottom)) {
+  const rawCandidateLines = frameResult.candidateLines ?? [];
+  if (frameResult.ocrSkipped || (!rawTitle && !rawBottom && rawCandidateLines.length === 0)) {
     return {
       status: 'empty_ocr',
       gate,
@@ -310,18 +312,59 @@ export function processOcrFrame(
   }
 
   // 5. Normalize title + parse collector strip + local SQLite candidate lookup (<5 ms)
-  const normalizedTitle = normalizeOcrTitle(rawTitle);
+  //    Try `titleText` (line 0) first; if no candidate matches above 0.78, iterate through
+  //    `candidateLines` (lines 1..N) to handle off-center, bottom-half, or peeking-card frames!
   const parsedCollector = rawBottom ? parseCollectorStrip(rawBottom) : null;
-  const candidates = lookupOracleCandidatesForOcr(
+  const orderedLines: string[] = [];
+  const seenLineNorms = new Set<string>();
+  const pushLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const norm = normalizeOcrTitle(trimmed);
+    const key = norm || trimmed.toLowerCase();
+    if (seenLineNorms.has(key)) return;
+    seenLineNorms.add(key);
+    orderedLines.push(trimmed);
+  };
+  pushLine(rawTitle);
+  for (const candLine of rawCandidateLines) {
+    pushLine(candLine);
+  }
+
+  let effectiveRawTitle = orderedLines[0] ?? rawTitle;
+  let normalizedTitle = normalizeOcrTitle(effectiveRawTitle);
+  let candidates = lookupOracleCandidatesForOcr(
     normalizedTitle,
     parsedCollector,
     deps.catalogQueries,
   );
 
+  if (
+    orderedLines.length > 1 &&
+    rankTitleCandidates(effectiveRawTitle, candidates, 0.78).length === 0
+  ) {
+    for (let i = 1; i < orderedLines.length; i++) {
+      const altRaw = orderedLines[i]!;
+      const altNorm = normalizeOcrTitle(altRaw);
+      if (altNorm.length < 2) continue;
+      const altCandidates = lookupOracleCandidatesForOcr(
+        altNorm,
+        parsedCollector,
+        deps.catalogQueries,
+      );
+      if (rankTitleCandidates(altRaw, altCandidates, 0.78).length > 0) {
+        effectiveRawTitle = altRaw;
+        normalizedTitle = altNorm;
+        candidates = altCandidates;
+        break;
+      }
+    }
+  }
+
   // 6. Multi-frame temporal voting (fast frame-1 commit in Quick Mode, 2-3 frame consensus for foil glare)
   const voteDecision = state.voter.addFrame(
     {
-      titleText: rawTitle,
+      titleText: effectiveRawTitle,
       bottomStripText: rawBottom || undefined,
       titleConfidence:
         frameResult.titleConfidence > 0 ? frameResult.titleConfidence : undefined,
@@ -550,7 +593,8 @@ export async function processOcrFrameLive(
   // 4. Empty OCR check
   const rawTitle = frameResult.titleText.trim();
   const rawBottom = frameResult.bottomText.trim();
-  if (frameResult.ocrSkipped || (!rawTitle && !rawBottom)) {
+  const rawCandidateLines = frameResult.candidateLines ?? [];
+  if (frameResult.ocrSkipped || (!rawTitle && !rawBottom && rawCandidateLines.length === 0)) {
     return {
       status: 'empty_ocr',
       gate,
@@ -570,7 +614,24 @@ export async function processOcrFrameLive(
     };
   }
 
-  const normalizedTitle = normalizeOcrTitle(rawTitle);
+  const orderedLiveLines: string[] = [];
+  const seenLiveNorms = new Set<string>();
+  const pushLiveLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const norm = normalizeOcrTitle(trimmed);
+    const key = norm || trimmed.toLowerCase();
+    if (seenLiveNorms.has(key)) return;
+    seenLiveNorms.add(key);
+    orderedLiveLines.push(trimmed);
+  };
+  pushLiveLine(rawTitle);
+  for (const candLine of rawCandidateLines) {
+    pushLiveLine(candLine);
+  }
+
+  const primaryRawTitle = orderedLiveLines[0] ?? rawTitle;
+  let normalizedTitle = normalizeOcrTitle(primaryRawTitle);
   const parsedCollector = rawBottom ? parseCollectorStrip(rawBottom) : null;
 
   if (!deps.scryfallClient) {
@@ -599,15 +660,16 @@ export async function processOcrFrameLive(
   );
   const dedupKey = hasSetCollector
     ? `set:${parsedCollector!.setCode}:${parsedCollector!.collectorNorm}`
-    : `title:${normalizedTitle || rawTitle.toLowerCase()}`;
+    : `title:${normalizedTitle || primaryRawTitle.toLowerCase()}`;
 
   // Fast-path dedup before hitting network when holding the same card steady
   // (also matches normalized title if bottom collector strip flickered out on the same card)
+  const matchesAnyLatchedTitle =
+    Boolean(state.lastLiveNormalizedTitle) &&
+    orderedLiveLines.some((line) => normalizeOcrTitle(line) === state.lastLiveNormalizedTitle);
   const matchesFastLiveDedup =
     state.dedupLatch.isLatched() &&
-    (state.lastLiveDedupKey === dedupKey ||
-      (Boolean(normalizedTitle) &&
-        state.lastLiveNormalizedTitle === normalizedTitle));
+    (state.lastLiveDedupKey === dedupKey || matchesAnyLatchedTitle);
 
   if (matchesFastLiveDedup) {
     state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
@@ -673,16 +735,33 @@ export async function processOcrFrameLive(
       }
     }
 
-    // Fall back to `/cards/named?fuzzy=...` if collector strip was absent or didn't match
-    if (!liveCard && (normalizedTitle || rawTitle)) {
+    // Fall back to `/cards/named?fuzzy=...` if collector strip was absent or didn't match.
+    // Try primary title first, then up to 2 short candidateLines for peeking/off-center cards.
+    if (!liveCard && orderedLiveLines.length > 0) {
       const setLockCodes = deps.getSetLockCodes?.() ?? [];
       const setHint =
         parsedCollector?.setCode ??
         (setLockCodes.length === 1 ? setLockCodes[0] : undefined);
-      liveCard = await deps.scryfallClient.lookupNamed(
-        normalizedTitle || rawTitle,
-        setHint,
-      );
+      let attempts = 0;
+      for (const candidateLine of orderedLiveLines) {
+        const candidateNorm = normalizeOcrTitle(candidateLine);
+        if (!candidateNorm && !candidateLine) continue;
+        if (attempts > 0 && (candidateNorm.length < 3 || candidateLine.length > 42)) {
+          continue;
+        }
+        attempts += 1;
+        liveCard = await deps.scryfallClient.lookupNamed(
+          candidateNorm || candidateLine,
+          setHint,
+        );
+        if (liveCard) {
+          normalizedTitle = candidateNorm || normalizedTitle;
+          break;
+        }
+        if (attempts >= 3) {
+          break;
+        }
+      }
     }
   } catch (err) {
     liveError =

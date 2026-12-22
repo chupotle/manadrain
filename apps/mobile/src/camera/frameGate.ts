@@ -13,9 +13,9 @@ export type FrameGateRejectReason = 'ok' | 'motion' | 'blur' | 'glare' | 'too_da
 export interface FrameGateConfig {
   /** Max mean-abs luma signature diff between consecutive frames (0..1). Default: 0.11. */
   maxMotionDelta?: number;
-  /** Min Laplacian variance sharpness proxy. Default: 18.0. */
+  /** Min top-quartile 4x4 tile Laplacian variance sharpness proxy. Default: 10.0. */
   minSharpness?: number;
-  /** Max fraction of saturated (>= 248 luma) pixels in card ROI. Default: 0.18. */
+  /** Max fraction of saturated (>= 250 luma) pixels in full-frame stats ROI. Default: 0.45. */
   maxGlareRatio?: number;
   /** Optional minimum mean luma (0..255) to reject pitch-black lens cover. Default: 12. */
   minMeanLuma?: number;
@@ -31,8 +31,8 @@ export interface FrameGateResult {
 
 export const DEFAULT_FRAME_GATE_CONFIG: Required<FrameGateConfig> = {
   maxMotionDelta: 0.11,
-  minSharpness: 18.0,
-  maxGlareRatio: 0.18,
+  minSharpness: 10.0,
+  maxGlareRatio: 0.45,
   minMeanLuma: 12.0,
 };
 
