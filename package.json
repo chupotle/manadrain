@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test",
+    "test": "pnpm --filter @manadrain/core build && pnpm -r test",
     "build": "pnpm -r build",
     "build:catalog": "pnpm --filter @manadrain/catalog-builder build:catalog",
     "bench:sqlite": "pnpm --filter @manadrain/catalog-builder exec tsx ../../scripts/bench-sqlite.ts"

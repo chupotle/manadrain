@@ -33,11 +33,11 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Run unit & contract tests
-        run: pnpm test
-
       - name: Build packages
         run: pnpm build
+
+      - name: Run unit & contract tests
+        run: pnpm test
 
       - name: Verify Android Metro production bundle (Hermes)
         run: CI=1 pnpm --filter @manadrain/mobile exec expo export --platform android --output-dir dist-ci
