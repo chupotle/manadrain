@@ -185,8 +185,8 @@ export function ScannerHUD({
 
   return (
     <>
-      {/* Top-Left Compact Session Running Total + Bucket Summary Chip */}
-      <View style={[styles.topLeftWrap, { top: topOffset }]}>
+      {/* Top-Left Compact Session Running Total + Lock Pills + Top Status/Latch Pill */}
+      <View style={[styles.topLeftWrap, { top: topOffset }]} pointerEvents="box-none">
         <Pressable
           onPress={onOpenBuckets}
           style={({ pressed }) => [styles.sessionChip, pressed && styles.sessionChipPressed]}
@@ -259,28 +259,25 @@ export function ScannerHUD({
             ) : null}
           </View>
         ) : null}
+
+        {/* Top Status/Latch Pill — clear of top-right utility pill, card guide, and bottom toast */}
+        {hintLabel ? (
+          <View style={styles.statusHintChip} pointerEvents="none">
+            <Text
+              style={styles.statusHintText}
+              numberOfLines={2}
+              ellipsizeMode="tail"
+            >
+              {hintLabel}
+            </Text>
+          </View>
+        ) : null}
       </View>
 
-      {/* Bottom vertical stack: Status/Latch Micro-Pill cleanly above Fixed-Slot 3-Pill Toast */}
-      {(hintLabel || focusedItem) ? (
+      {/* Bottom Fixed-Slot 3-Pill Glanceable Toast */}
+      {focusedItem ? (
         <View style={[styles.toastWrap, { bottom: toastBottomOffset }]} pointerEvents="box-none">
-          {hintLabel ? (
-            <View style={styles.statusHintWrap} pointerEvents="none">
-              <View style={styles.statusHintChip}>
-                <Text
-                  style={styles.statusHintText}
-                  numberOfLines={1}
-                  adjustsFontSizeToFit
-                  minimumFontScale={0.78}
-                >
-                  {hintLabel}
-                </Text>
-              </View>
-            </View>
-          ) : null}
-
-          {focusedItem ? (
-            <View style={styles.toastCard}>
+          <View style={styles.toastCard}>
               <View style={styles.toastHeaderRow}>
                 <Text style={styles.cardNameText} numberOfLines={1}>
                   {focusedItem.cardName}
@@ -347,7 +344,6 @@ export function ScannerHUD({
                 )}
               </View>
             </View>
-          ) : null}
         </View>
       ) : null}
     </>
@@ -358,6 +354,7 @@ const styles = StyleSheet.create({
   topLeftWrap: {
     position: 'absolute',
     left: spacing.md,
+    alignItems: 'flex-start',
     gap: 6,
     zIndex: 20,
     maxWidth: '72%',
@@ -460,16 +457,14 @@ const styles = StyleSheet.create({
     gap: 8,
     zIndex: 19,
   },
-  statusHintWrap: {
-    alignItems: 'center',
-    width: '100%',
-  },
   statusHintChip: {
-    maxWidth: '96%',
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    marginTop: 2,
     backgroundColor: colors.overlay,
     borderWidth: 1,
     borderColor: colors.border,
-    borderRadius: radius.pill,
+    borderRadius: radius.md,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs,
   },
@@ -477,6 +472,7 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '700',
     letterSpacing: 0.8,
+    lineHeight: 14,
     color: colors.textSecondary,
   },
   toastCard: {

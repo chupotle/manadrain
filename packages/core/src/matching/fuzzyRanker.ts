@@ -618,6 +618,12 @@ export interface SelectPrintingOptions {
   canonicalScryfallId?: string | null;
   /** When true (default), falls back to canonical or most-recent printing instead of flagging disambiguation. */
   quickMode?: boolean;
+  /**
+   * Optional map of `scryfallId -> marketCents` for the active pricing provider.
+   * Used only on Step 5 ambiguous fallback (`canonical_fallback`) so ambiguous scans
+   * default to the cheapest regular retail printing instead of an expensive older or collector variant.
+   */
+  priceCentsByScryfallId?: Readonly<Record<string, number | null | undefined>>;
 }
 
 export interface SelectPrintingResult {
@@ -640,6 +646,36 @@ const SPECIAL_FRAME_EFFECTS = new Set([
   'fullart',
   'textless',
 ]);
+
+/**
+ * Special collector / Secret Lair / Masterpiece / Alpha-Beta / World-Championship
+ * sets that should never beat normal retail printings on ambiguous fallback.
+ */
+const SPECIAL_COLLECTOR_SET_CODES = new Set([
+  'sld',
+  'slc',
+  'slu',
+  'spg',
+  'mps',
+  'mp2',
+  'exp',
+  '30a',
+  'ced',
+  'cei',
+  'ptc',
+  'lea',
+  'leb',
+  'plst',
+]);
+
+function isSpecialCollectorSetCode(setCode: string | null | undefined): boolean {
+  const code = (setCode ?? '').trim().toLowerCase();
+  if (!code) return false;
+  if (SPECIAL_COLLECTOR_SET_CODES.has(code)) return true;
+  if (/^p[a-z0-9]{3}$/.test(code)) return true;
+  if (/^wc\d{2}$/.test(code)) return true;
+  return false;
+}
 
 /**
  * Minimal printing fields required to deterministically rank standard regular
@@ -671,6 +707,8 @@ function extractNumericCollectorNumber(
 
 /**
  * Scores how "standard / regular" a printing is (higher is strictly preferred as a default):
+ * 0. Normal retail sets strongly beat Secret Lair / Masterpiece / Special Guests / Alpha-Beta /
+ *    prerelease promo sets (`sld`, `spg`, `mps`, `exp`, `lea`, `leb`, `pXXX`, `wcXX`, etc.).
  * 1. Non-promo (`promoTypes.length === 0`) strongly beats promo (`prerelease`, `serialized`,
  *    `textured`, `boosterfun`, `promopack`, `judgegift`, `buyabox`, etc.); `serialized` ranks lowest.
  * 2. Regular black border (`borderColor === 'black'`) beats `borderless` / `gold` / `silver` / `white`.
@@ -688,6 +726,11 @@ export function scoreRegularPrintingPreference(printing: PrintingPreferenceInput
   const borderColor = (printing.borderColor ?? 'black').trim().toLowerCase();
 
   let score = 0;
+
+  // 0. Penalize Secret Lair, Masterpiece, Special Guests, Alpha/Beta, and prerelease promo sets
+  if (isSpecialCollectorSetCode(printing.setCode)) {
+    score -= 1500;
+  }
 
   // 1. Non-promo strongly beats promo (weights are strictly lexicographic: 1000 > 400 + 200 + 100)
   if (promoTypes.length === 0) {
@@ -762,9 +805,34 @@ export function sortPrintingsByRegularPreference<T extends PrintingPreferenceInp
 function pickPreferred(
   sortedPrintings: readonly Printing[],
   canonicalScryfallId?: string | null,
+  priceCentsByScryfallId?: Readonly<Record<string, number | null | undefined>>,
 ): Printing | null {
   if (sortedPrintings.length === 0) return null;
   const bestRegular = sortedPrintings[0]!;
+  const bestScore = scoreRegularPrintingPreference(bestRegular);
+
+  // On ambiguous fallback with price data, prefer the lowest positive marketCents
+  // among printings tied in the highest regular tier so expensive old / chase printings
+  // never win by default.
+  if (priceCentsByScryfallId) {
+    let cheapest: Printing | null = null;
+    let cheapestCents = Number.POSITIVE_INFINITY;
+    for (const candidate of sortedPrintings) {
+      if (scoreRegularPrintingPreference(candidate) < bestScore) {
+        break;
+      }
+      const cents = priceCentsByScryfallId[candidate.scryfallId];
+      if (typeof cents === 'number' && Number.isFinite(cents) && cents > 0) {
+        if (cents < cheapestCents) {
+          cheapestCents = cents;
+          cheapest = candidate;
+        }
+      }
+    }
+    if (cheapest) {
+      return cheapest;
+    }
+  }
 
   if (canonicalScryfallId) {
     const canonical = sortedPrintings.find((p) => p.scryfallId === canonicalScryfallId);
@@ -772,7 +840,6 @@ function pickPreferred(
       // Never honor a canonical printing that is a special/promo/borderless/foil-only variant
       // when a regular standard printing exists, nor a higher collector-number variant in the same set
       // (so existing catalog snapshots immediately benefit before tomorrow's rebuild).
-      const bestScore = scoreRegularPrintingPreference(bestRegular);
       const canonicalScore = scoreRegularPrintingPreference(canonical);
       const isHigherCollectorInSameSet =
         canonical.setCode.toLowerCase() === bestRegular.setCode.toLowerCase() &&
@@ -795,8 +862,9 @@ function pickPreferred(
  * 2. Partial `(setCode)` or `(collectorNorm)` match (combined with Set Lock if active)
  * 3. Active **Set Lock** (`setLockCodes`) filter
  * 4. Single-printing shortcut
- * 5. Fallback: regular standard printing preference (honoring `canonicalScryfallId` only when
- *    it is itself a regular standard printing) in **Quick Mode**, or `needsDisambiguation: true`
+ * 5. Fallback: regular standard printing preference (cheapest regular printing when price
+ *    data is available, honoring `canonicalScryfallId` only when it is itself a regular
+ *    standard printing) in **Quick Mode**, or `needsDisambiguation: true`
  *    (`matchSource: 'ambiguous'`) in **Strict Mode**.
  */
 export function selectPrinting(
@@ -949,9 +1017,13 @@ export function selectPrinting(
     };
   }
 
-  // 5. Fallback: regular standard printing preference (honoring regular canonicalScryfallId)
+  // 5. Fallback: regular standard printing preference (cheapest regular printing when prices provided)
   const sortedAll = sortPrintingsByRegularPreference(printings);
-  const picked = pickPreferred(sortedAll, opts.canonicalScryfallId);
+  const picked = pickPreferred(
+    sortedAll,
+    opts.canonicalScryfallId,
+    opts.priceCentsByScryfallId,
+  );
 
   if (quickMode) {
     return {

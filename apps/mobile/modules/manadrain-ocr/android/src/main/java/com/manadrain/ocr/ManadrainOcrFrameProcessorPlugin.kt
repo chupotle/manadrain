@@ -255,6 +255,7 @@ class ManadrainOcrFrameProcessorPlugin(
     val isLatched = readBoolean(params, "isLatched", false)
     val wakeOcrDelta = readDouble(params, "wakeOcrDelta", 0.07)
     val pendingRefine = readBoolean(params, "pendingRefine", false)
+    val forceWakeOcr = readBoolean(params, "forceWakeOcr", false)
     val latchedSignature = readDoubleList(params, "latchedSignature")
 
     // 2. Stage 0: Full-frame (`0.05..0.95`) Y-plane stats with 4x4 top-quartile tile sharpness
@@ -267,7 +268,7 @@ class ManadrainOcrFrameProcessorPlugin(
       rotationDegrees = rotationDegrees,
       uprightWidth = uprightWidth,
       uprightHeight = uprightHeight,
-      statsRect = FULL_FRAME_STATS_RECT
+      statsRect = FULL_FRAME_STATS_RECT,
     )
 
     val motionDelta = computeSignatureDelta(prevLumaSignature, stats.lumaSignature)
@@ -298,7 +299,8 @@ class ManadrainOcrFrameProcessorPlugin(
         stats.lumaSignature.isNotEmpty() &&
         computeSignatureDelta(latchedSignature, stats.lumaSignature) >= wakeOcrDelta
 
-    val latchedIdle = isLatched && !pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+    val latchedIdle =
+      isLatched && !pendingRefine && !forceWakeOcr && !wakeFromMotionSettled && !wakeFromSigDelta
 
     val gatesPass =
       !skipOcrIfGated ||

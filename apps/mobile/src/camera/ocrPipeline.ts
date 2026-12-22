@@ -81,7 +81,8 @@ export interface OcrPipelineDeps {
     | 'findPrintingsForOracle'
     | 'findPrintingBySetAndCollector'
     | 'findOracleById'
-  >;
+  > &
+    Partial<Pick<CatalogQueries, 'getPrintingPricesForOracle'>>;
   /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
   scanCard: (input: ScanCardDispatchInput) => ScanStateItem | null;
   /**
@@ -98,6 +99,8 @@ export interface OcrPipelineDeps {
   getSetLockCodes?: () => readonly string[];
   /** Quick Mode (`true`, default) vs Strict Mode (`false`). */
   getQuickMode?: () => boolean;
+  /** Active pricing marketplace provider (defaults to `'tcgplayer'`). */
+  getPricingProvider?: () => 'tcgplayer' | 'cardkingdom' | 'cardmarket' | 'manapool';
   /** Reads `scanSessionStore.machine.clearDedupLatch`. */
   getClearDedupLatchFlag?: () => boolean;
   /** Calls `scanSessionStore.resetDedupLatch()` after honoring `clearDedupLatch`. */
@@ -601,10 +604,15 @@ export function processOcrFrame(
     };
   }
 
-  // 8. Select printing (honoring Set Lock & Quick vs Strict Mode)
+  // 8. Select printing (honoring Set Lock, cheapest regular printing fallback, & Quick vs Strict Mode)
   const quickMode = deps.getQuickMode?.() ?? true;
   const setLockCodes = deps.getSetLockCodes?.() ?? [];
   const printings = deps.catalogQueries.findPrintingsForOracle(winner.oracleId);
+  const pricingProvider = deps.getPricingProvider?.() ?? 'tcgplayer';
+  const priceCentsByScryfallId = deps.catalogQueries.getPrintingPricesForOracle?.(
+    winner.oracleId,
+    pricingProvider,
+  );
 
   const selected = selectPrinting(printings, {
     setCode: bestCollector?.setCode ?? null,
@@ -612,6 +620,7 @@ export function processOcrFrame(
     setLockCodes,
     canonicalScryfallId: winner.canonicalScryfallId,
     quickMode,
+    priceCentsByScryfallId,
   });
 
   const resolvedPrinting = selected.printing;
@@ -1151,6 +1160,11 @@ export class CardOcrPipeline {
     return this.state.dedupLatch.isLatched();
   }
 
+  /** True while MultiFrameVoter is buffering Frame 1..N awaiting consensus on a card. */
+  isVoting(): boolean {
+    return this.state.voter.frameCount > 0;
+  }
+
   getLatchedSignature(): number[] | null {
     return this.state.dedupLatch.getLatchedSignature();
   }
@@ -1163,6 +1177,21 @@ export class CardOcrPipeline {
     if (pending.attemptsRemaining <= 0) return false;
     if (nowMs !== undefined && nowMs > pending.expiresAtMs) return false;
     return true;
+  }
+
+  /**
+   * Cancels any pending automatic collector-strip refinement for `oracleId`
+   * after the user manually selects a specific printing/language in the picker,
+   * while preserving the active dedup latch so the card under the lens is not rescanned.
+   */
+  markPrintingManuallyChosen(oracleId?: string | null): void {
+    if (
+      !oracleId ||
+      this.state.pendingCollectorRefine?.oracleId === oracleId
+    ) {
+      this.state.pendingCollectorRefine = null;
+    }
+    this.state.voter.reset();
   }
 
   getPendingCollectorRefineOracleId(): string | null {

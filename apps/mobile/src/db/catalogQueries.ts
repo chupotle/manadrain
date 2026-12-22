@@ -551,6 +551,64 @@ export class CatalogQueries {
   }
 
   /**
+   * Returns a `scryfallId -> marketCents` map for all printings of an `oracleId`
+   * under the active `provider` (with `tcgplayer` fallback when a non-TCG provider
+   * lacks a row), preferring `nonfoil` > `foil` > `etched`.
+   * Single indexed SQLite join used by `selectPrinting` on ambiguous fallback so
+   * scans default to the cheapest regular retail printing.
+   */
+  getPrintingPricesForOracle(
+    oracleId: string,
+    provider: PricingProvider,
+  ): Record<string, number | null> {
+    if (!this.dbManager.hasCatalog()) {
+      return {};
+    }
+
+    interface OraclePrintingPriceRow {
+      scryfall_id: string;
+      provider: string;
+      finish: string;
+      market_cents: number | null;
+    }
+
+    return this.dbManager.withCatalogRead((driver) => {
+      const rows = driver.queryAll<OraclePrintingPriceRow>(
+        `SELECT pr.scryfall_id, pr.provider, pr.finish, pr.market_cents
+         FROM ${CATALOG_ALIAS}.printings p
+         JOIN ${CATALOG_ALIAS}.prices pr ON pr.scryfall_id = p.scryfall_id
+         WHERE p.oracle_id = ?
+           AND pr.provider IN (?, 'tcgplayer')
+           AND pr.market_cents IS NOT NULL
+           AND pr.market_cents > 0`,
+        [oracleId, provider],
+      );
+
+      const finishRank = (finish: string): number =>
+        finish === 'nonfoil' ? 0 : finish === 'foil' ? 1 : 2;
+      const providerRank = (rowProvider: string): number =>
+        rowProvider === provider ? 0 : 1;
+
+      const bestRank = new Map<string, number>();
+      const out: Record<string, number | null> = {};
+
+      for (const row of rows) {
+        if (row.market_cents === null || row.market_cents <= 0) {
+          continue;
+        }
+        const rank = finishRank(row.finish) * 2 + providerRank(row.provider);
+        const prev = bestRank.get(row.scryfall_id);
+        if (prev === undefined || rank < prev) {
+          bestRank.set(row.scryfall_id, rank);
+          out[row.scryfall_id] = row.market_cents;
+        }
+      }
+
+      return out;
+    });
+  }
+
+  /**
    * Autocomplete over `edhrec_commanders_catalog` (top ~1,600 commanders/pairs)
    * merged with `oracle_cards WHERE is_legal_commander = 1` fallback so users can
    * find both popular commanders AND every legal Partner / Background / Doctor /

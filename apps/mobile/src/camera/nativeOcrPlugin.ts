@@ -96,6 +96,8 @@ export interface NativeOcrCallOptions {
   wakeOcrDelta?: number;
   /** Keep native OCR awake briefly while latched to refine a canonical_fallback commit via collector strip. */
   pendingRefine?: boolean;
+  /** Keep native OCR awake while MultiFrameVoter is mid-vote or refining so Frame 2 always arrives. */
+  forceWakeOcr?: boolean;
 }
 
 export interface NativeOcrFrameResult {
@@ -311,6 +313,7 @@ export function callNativeScanCardRois(
     isLatched: Boolean(options.isLatched),
     wakeOcrDelta: options.wakeOcrDelta ?? 0.07,
     pendingRefine: Boolean(options.pendingRefine),
+    forceWakeOcr: Boolean(options.forceWakeOcr),
   };
 
   // Copy into a plain JS array so react-native-worklets-core SharedValue C++ Proxy

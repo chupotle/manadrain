@@ -221,6 +221,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let isLatched = readBool(arguments, "isLatched", false)
     let wakeOcrDelta = readDouble(arguments, "wakeOcrDelta", 0.07)
     let pendingRefine = readBool(arguments, "pendingRefine", false)
+    let forceWakeOcr = readBool(arguments, "forceWakeOcr", false)
     let latchedSignature = readDoubleArray(arguments, "latchedSignature")
 
     let levelParam = (arguments?["recognitionLevel"] as? String)?.lowercased()
@@ -332,7 +333,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       return computeSignatureDelta(latched, stats.lumaSignature) >= wakeOcrDelta
     }()
 
-    let latchedIdle = isLatched && !pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+    let latchedIdle =
+      isLatched && !pendingRefine && !forceWakeOcr && !wakeFromMotionSettled && !wakeFromSigDelta
 
     let gatesPass =
       !skipOcrIfGated || (

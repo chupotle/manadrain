@@ -786,4 +786,99 @@ describe('selectPrinting', () => {
     expect(exactExtended.printing?.scryfallId).toBe(extendedArt.scryfallId);
     expect(exactExtended.matchSource).toBe('exact_printing');
   });
+
+  it('penalizes Secret Lair / Masterpiece / prerelease sets and prefers cheapest regular printing on ambiguous fallback while preserving exact collector match', () => {
+    const cheapCommander = makePrinting({
+      scryfallId: 'p-cmm-regular',
+      oracleId: 'oracle-sol-ring',
+      setCode: 'cmm',
+      collectorNumber: '410',
+      releasedAt: '2023-08-04',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+    const expensiveOld = makePrinting({
+      scryfallId: 'p-rev-old',
+      oracleId: 'oracle-sol-ring',
+      setCode: '3ed',
+      collectorNumber: '274',
+      releasedAt: '1994-04-11',
+      finishesMask: 1,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+    const expensiveRecentRegular = makePrinting({
+      scryfallId: 'p-fdn-regular',
+      oracleId: 'oracle-sol-ring',
+      setCode: 'fdn',
+      collectorNumber: '120',
+      releasedAt: '2024-11-15',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+    const secretLair = makePrinting({
+      scryfallId: 'p-sld-1420',
+      oracleId: 'oracle-sol-ring',
+      setCode: 'sld',
+      collectorNumber: '1420',
+      releasedAt: '2026-01-10', // newest!
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+    const prereleasePromo = makePrinting({
+      scryfallId: 'p-pmkm-10',
+      oracleId: 'oracle-sol-ring',
+      setCode: 'pmkm',
+      collectorNumber: '10',
+      releasedAt: '2026-02-01',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+
+    // Special collector sets score strictly lower than standard retail sets
+    expect(scoreRegularPrintingPreference(cheapCommander)).toBeGreaterThan(
+      scoreRegularPrintingPreference(secretLair),
+    );
+    expect(scoreRegularPrintingPreference(cheapCommander)).toBeGreaterThan(
+      scoreRegularPrintingPreference(prereleasePromo),
+    );
+
+    const all = [secretLair, prereleasePromo, expensiveRecentRegular, expensiveOld, cheapCommander];
+    const priceCentsByScryfallId = {
+      [cheapCommander.scryfallId]: 40, // $0.40
+      [expensiveRecentRegular.scryfallId]: 350, // $3.50
+      [expensiveOld.scryfallId]: 2500, // $25.00
+      [secretLair.scryfallId]: 4500, // $45.00
+      [prereleasePromo.scryfallId]: 1200, // $12.00
+    };
+
+    // Ambiguous fallback (no collector strip): $0.40 regular printing beats newer $45 Secret Lair,
+    // newer $3.50 regular, prerelease $12 promo, AND older $25 printing!
+    const fallbackRes = selectPrinting(all, {
+      canonicalScryfallId: secretLair.scryfallId,
+      quickMode: true,
+      priceCentsByScryfallId,
+    });
+    expect(fallbackRes.printing?.scryfallId).toBe(cheapCommander.scryfallId);
+    expect(fallbackRes.matchSource).toBe('canonical_fallback');
+
+    // Exact (setCode: 'sld', collectorNorm: '1420') collector read STILL picks the Secret Lair!
+    const exactSld = selectPrinting(all, {
+      setCode: 'sld',
+      collectorNorm: '1420',
+      quickMode: true,
+      priceCentsByScryfallId,
+    });
+    expect(exactSld.printing?.scryfallId).toBe(secretLair.scryfallId);
+    expect(exactSld.matchSource).toBe('exact_printing');
+  });
 });

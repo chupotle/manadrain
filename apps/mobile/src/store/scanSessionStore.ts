@@ -343,13 +343,18 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
           : null;
 
       if (!printing && oracle) {
-        // Honor Set Lock & regular-printing preference (never default to promo/borderless/extended-art)
+        // Honor Set Lock, cheapest regular printing preference, and active provider prices
         const allPrintings = catalogQueries.findPrintingsForOracle(oracle.oracleId);
+        const priceCentsByScryfallId = catalogQueries.getPrintingPricesForOracle(
+          oracle.oracleId,
+          settings.pricingProvider,
+        );
         printing =
           selectPrinting(allPrintings, {
             setLockCodes: get().setLockCodes,
             canonicalScryfallId: oracle.canonicalScryfallId,
             quickMode: true,
+            priceCentsByScryfallId,
           }).printing ?? null;
       }
     }
@@ -359,7 +364,7 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     }
 
     const currentMachine = get().machine;
-    const provider = session.provider;
+    const provider = settings.pricingProvider;
     const effectiveFinish = resolveInitialScanFinish(
       input.finish,
       currentMachine,
@@ -395,10 +400,15 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       { preset, priceMetric: settings.priceMetric },
     );
 
-    userRepo.syncScanSessionItems(session.id, toPersistedItems(session.id, nextMachine));
     const sessionTotal = computeTotalForMachine(nextMachine);
-
+    // Optimistically update HUD state BEFORE SQLite sync so transient DB busy/lock errors
+    // can never block live card toast & price updates.
     set({ machine: nextMachine, sessionTotal });
+    try {
+      userRepo.syncScanSessionItems(session.id, toPersistedItems(session.id, nextMachine));
+    } catch {
+      // Best-effort persistence: HUD already reflects nextMachine
+    }
     dispatchAudioHaptics(nextMachine, true);
 
     return nextMachine.focusedKey
@@ -418,11 +428,15 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     );
     if (nextMachine === machine) return;
 
-    getAppServices().userRepo.syncScanSessionItems(
-      session.id,
-      toPersistedItems(session.id, nextMachine),
-    );
     set({ machine: nextMachine, sessionTotal: computeTotalForMachine(nextMachine) });
+    try {
+      getAppServices().userRepo.syncScanSessionItems(
+        session.id,
+        toPersistedItems(session.id, nextMachine),
+      );
+    } catch {
+      // Best-effort persistence
+    }
   },
 
   decrementQuantity: (itemKey, delta = 1) => {
@@ -437,11 +451,15 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     );
     if (nextMachine === machine) return;
 
-    getAppServices().userRepo.syncScanSessionItems(
-      session.id,
-      toPersistedItems(session.id, nextMachine),
-    );
     set({ machine: nextMachine, sessionTotal: computeTotalForMachine(nextMachine) });
+    try {
+      getAppServices().userRepo.syncScanSessionItems(
+        session.id,
+        toPersistedItems(session.id, nextMachine),
+      );
+    } catch {
+      // Best-effort persistence
+    }
   },
 
   cycleFinish: (itemKey, explicitNextFinish) => {
@@ -463,14 +481,14 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       return existing;
     }
 
+    const settings = useSettingsStore.getState();
     const updatedSignals = buildSignalsForPrinting(
       existing.scryfallId,
       existing.oracleId,
       nextFinish,
-      session.provider,
+      settings.pricingProvider,
     );
 
-    const settings = useSettingsStore.getState();
     const nextMachine = scanStateReducer(
       machine,
       {
@@ -483,11 +501,15 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       { preset: settings.getActivePreset(), priceMetric: settings.priceMetric },
     );
 
-    getAppServices().userRepo.syncScanSessionItems(
-      session.id,
-      toPersistedItems(session.id, nextMachine),
-    );
     set({ machine: nextMachine, sessionTotal: computeTotalForMachine(nextMachine) });
+    try {
+      getAppServices().userRepo.syncScanSessionItems(
+        session.id,
+        toPersistedItems(session.id, nextMachine),
+      );
+    } catch {
+      // Best-effort persistence
+    }
     dispatchAudioHaptics(nextMachine, false);
 
     return nextMachine.focusedKey
@@ -516,14 +538,14 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       ? existing.finish
       : validFinishes[0]!;
 
+    const settings = useSettingsStore.getState();
     const updatedSignals = buildSignalsForPrinting(
       printing.scryfallId,
       printing.oracleId,
       effectiveFinish,
-      session.provider,
+      settings.pricingProvider,
     );
 
-    const settings = useSettingsStore.getState();
     const nextMachine = scanStateReducer(
       machine,
       {
@@ -535,14 +557,18 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
         finishesMask: printing.finishesMask,
         language,
         updatedSignals,
-        preserveDedupLatch: options?.preserveDedupLatch,
+        preserveDedupLatch: options?.preserveDedupLatch ?? true,
         splitSingleCopy: options?.splitSingleCopy,
       },
       { preset: settings.getActivePreset(), priceMetric: settings.priceMetric },
     );
 
-    userRepo.syncScanSessionItems(session.id, toPersistedItems(session.id, nextMachine));
     set({ machine: nextMachine, sessionTotal: computeTotalForMachine(nextMachine) });
+    try {
+      userRepo.syncScanSessionItems(session.id, toPersistedItems(session.id, nextMachine));
+    } catch {
+      // Best-effort persistence
+    }
     dispatchAudioHaptics(nextMachine, false);
 
     return nextMachine.focusedKey

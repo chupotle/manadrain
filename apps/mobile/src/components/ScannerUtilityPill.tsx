@@ -18,15 +18,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import type { RearLensOption } from '../camera/cameraDevices';
 import { useScanSessionStore } from '../store/scanSessionStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { colors, radius, spacing, typography } from '../theme';
-
-export interface CameraOptionItem {
-  id: string;
-  label: string;
-  position: 'front' | 'back' | 'external';
-}
 
 export interface ScannerUtilityPillProps {
   /** Torch state (defaults OFF for foils/sleeves). */
@@ -34,16 +29,16 @@ export interface ScannerUtilityPillProps {
   onToggleTorch: () => void;
   /** Triggers a quick manual / simulated scan or photo scan action. */
   onQuickManualScan: () => void;
-  /** Detected camera devices (camera switcher only shown when length > 1). */
-  availableCameras?: readonly CameraOptionItem[];
-  /** Currently active camera device ID. */
-  activeCameraId?: string | null;
-  /** Persisted preferred camera ID (`null` = Auto best back camera). */
+  /** Unified rear/external lens options (physical devices + logical multi-cam zoom presets). */
+  rearLensOptions?: readonly RearLensOption[];
+  /** Currently active rear lens option key (e.g. `"0@1x"`, `"0@uw"`, `"back-uw"`). */
+  activeLensKey?: string | null;
+  /** Persisted preferred camera/lens key (`null` = Auto Wide 1×). */
   preferredCameraId?: string | null;
-  /** 1-tap cycle through available lenses. */
+  /** 1-tap cycle through available rear lenses. */
   onCycleCamera?: () => void;
-  /** Select a specific camera lens (`null` = Auto best back camera). */
-  onSelectCamera?: (cameraId: string | null) => void;
+  /** Select a specific rear lens (`null` = Auto Wide 1×). */
+  onSelectCamera?: (lensKey: string | null) => void;
   /** Top offset below safe area inset. */
   topOffset?: number;
 }
@@ -54,8 +49,8 @@ export function ScannerUtilityPill({
   torchEnabled,
   onToggleTorch,
   onQuickManualScan,
-  availableCameras = [],
-  activeCameraId = null,
+  rearLensOptions = [],
+  activeLensKey = null,
   preferredCameraId = null,
   onCycleCamera,
   onSelectCamera,
@@ -84,10 +79,14 @@ export function ScannerUtilityPill({
   const recomputeTotal = useScanSessionStore((s) => s.recomputeTotal);
 
   const hasActiveLocks = foilLock || setLockCodes.length > 0 || !quickMode;
-  const rearCameras = availableCameras.filter(
-    (cam) => cam.position === 'back' || cam.position === 'external',
-  );
-  const hasMultipleCameras = rearCameras.length > 1;
+  const hasMultipleLenses = rearLensOptions.length > 1;
+  const activeLens =
+    (activeLensKey
+      ? rearLensOptions.find((opt) => opt.key === activeLensKey)
+      : undefined) ??
+    rearLensOptions[0] ??
+    null;
+  const isNonDefaultLens = Boolean(activeLens && activeLens.shortLabel !== '1×');
 
   const toggleSetLockChip = (code: string) => {
     const lower = code.toLowerCase();
@@ -125,19 +124,33 @@ export function ScannerUtilityPill({
           <Ionicons name="camera-outline" size={20} color={colors.textPrimary} />
         </Pressable>
 
-        {hasMultipleCameras && onCycleCamera ? (
+        {hasMultipleLenses && onCycleCamera ? (
           <>
             <View style={styles.divider} />
             <Pressable
-              style={({ pressed }) => [styles.pillBtn, pressed && styles.pillBtnPressed]}
+              style={({ pressed }) => [
+                styles.pillBtn,
+                isNonDefaultLens && styles.lensPillBtnActive,
+                pressed && styles.pillBtnPressed,
+              ]}
               onPress={onCycleCamera}
-              accessibilityLabel="Switch rear camera lens"
+              accessibilityLabel={
+                activeLens
+                  ? `Switch rear camera lens, currently ${activeLens.label}`
+                  : 'Switch rear camera lens'
+              }
             >
-              <Ionicons
-                name="aperture-outline"
-                size={20}
-                color={colors.textPrimary}
-              />
+              <Text
+                style={[
+                  styles.lensPillText,
+                  isNonDefaultLens && styles.lensPillTextActive,
+                ]}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.7}
+              >
+                {activeLens?.shortLabel ?? '1×'}
+              </Text>
             </Pressable>
           </>
         ) : null}
@@ -192,10 +205,10 @@ export function ScannerUtilityPill({
               contentContainerStyle={styles.sheetBody}
               showsVerticalScrollIndicator={false}
             >
-              {/* Camera Lens Picker (shown only on multi-camera devices) */}
-              {hasMultipleCameras && onSelectCamera ? (
+              {/* Rear Camera Lens Picker (shown on multi-lens / logical multi-cam devices) */}
+              {hasMultipleLenses && onSelectCamera ? (
                 <>
-                  <Text style={styles.sectionTitle}>CAMERA LENS</Text>
+                  <Text style={styles.sectionTitle}>REAR CAMERA LENS</Text>
                   <View style={styles.presetList}>
                     <Pressable
                       onPress={() => onSelectCamera(null)}
@@ -211,7 +224,7 @@ export function ScannerUtilityPill({
                             preferredCameraId === null && styles.presetNameActive,
                           ]}
                         >
-                          Auto (Best Back)
+                          Auto (Wide 1×)
                         </Text>
                         {preferredCameraId === null ? (
                           <Ionicons
@@ -222,18 +235,22 @@ export function ScannerUtilityPill({
                         ) : null}
                       </View>
                       <Text style={styles.presetDesc}>
-                        Automatically selects the primary rear camera
+                        Automatically uses the main rear 1× wide lens
                       </Text>
                     </Pressable>
 
-                    {rearCameras.map((cam) => {
-                      const isSelected = preferredCameraId === cam.id;
+                    {rearLensOptions.map((lens) => {
+                      const isSelected =
+                        preferredCameraId !== null &&
+                        (preferredCameraId === lens.key ||
+                          (preferredCameraId === lens.deviceId &&
+                            activeLensKey === lens.key));
                       const isRunningAuto =
-                        preferredCameraId === null && activeCameraId === cam.id;
+                        preferredCameraId === null && activeLensKey === lens.key;
                       return (
                         <Pressable
-                          key={cam.id}
-                          onPress={() => onSelectCamera(cam.id)}
+                          key={lens.key}
+                          onPress={() => onSelectCamera(lens.key)}
                           style={[
                             styles.presetCard,
                             isSelected && styles.presetCardActive,
@@ -246,7 +263,7 @@ export function ScannerUtilityPill({
                                 isSelected && styles.presetNameActive,
                               ]}
                             >
-                              {cam.label}
+                              {lens.label}
                             </Text>
                             {isSelected ? (
                               <Ionicons
@@ -258,6 +275,9 @@ export function ScannerUtilityPill({
                               <Text style={styles.presetDesc}>Active</Text>
                             ) : null}
                           </View>
+                          {lens.description ? (
+                            <Text style={styles.presetDesc}>{lens.description}</Text>
+                          ) : null}
                         </Pressable>
                       );
                     })}
@@ -451,6 +471,19 @@ const styles = StyleSheet.create({
   },
   pillBtnActive: {
     backgroundColor: colors.pillGoldBg,
+  },
+  lensPillBtnActive: {
+    backgroundColor: colors.accentMuted,
+  },
+  lensPillText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    paddingHorizontal: 3,
+    fontVariant: ['tabular-nums'],
+  },
+  lensPillTextActive: {
+    color: colors.accent,
   },
   pillBtnPressed: {
     backgroundColor: colors.surfacePressed,
