@@ -110,6 +110,39 @@ describe('Stage 0 Frame Gate & CardDedupLatch', () => {
     expect(cleanRes.reason).toBe('ok');
   });
 
+  it('uses exposure-immune 1 - Pearson correlation for structured/z-scored signatures while detecting card swaps and empty-chute transitions', () => {
+    const zScore = (vals: number[]): number[] => {
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      const std = Math.sqrt(
+        vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length,
+      );
+      return vals.map((v) => (v - mean) / std);
+    };
+
+    const cardARaw = Array.from({ length: 64 }, (_, i) => 60 + ((i * 19 + (i % 7) * 13) % 120));
+    // Auto-exposure shift: linear gain 1.25x + +35 brightness offset -> identical structure!
+    const cardAOverexposed = cardARaw.map((v) => v * 1.25 + 35);
+    // Different card with completely different art layout
+    const cardBRaw = Array.from({ length: 64 }, (_, i) => 70 + (((63 - i) * 23 + (i % 5) * 17) % 110));
+    // Uniform empty white chute -> z-scored zero vector
+    const emptyChute = makeSignature(0);
+
+    const sigA = zScore(cardARaw);
+    const sigAExposed = zScore(cardAOverexposed);
+    const sigB = zScore(cardBRaw);
+
+    // 100% immune to camera auto-exposure brightness/contrast shifts!
+    expect(computeSignatureDelta(sigA, sigAExposed)).toBeCloseTo(0, 4);
+    expect(computeSignatureDelta(cardARaw, cardAOverexposed)).toBeCloseTo(0, 4);
+
+    // Different MTG card on stack exceeds wakeOcrDelta (0.07) cleanly
+    expect(computeSignatureDelta(sigA, sigB)).toBeGreaterThan(0.3);
+
+    // Card removed -> empty uniform white chute triggers removal delta (>= 0.26)
+    expect(computeSignatureDelta(sigA, emptyChute)).toBeGreaterThan(0.5);
+    expect(computeSignatureDelta(emptyChute, emptyChute)).toBe(0);
+  });
+
   it('auto-clears CardDedupLatch on sustained >=200ms removal, ignores brief flicker, and honors manual tap & finish toggle', () => {
     const latch = new CardDedupLatch({
       removalDeltaThreshold: 0.16,

@@ -37,8 +37,14 @@ export const DEFAULT_FRAME_GATE_CONFIG: Required<FrameGateConfig> = {
 };
 
 /**
- * Computes the mean absolute difference in `[0, 1]` between two downsampled
- * luma signature vectors (typically 8x8 = 64 floats).
+ * Computes the perceptual distance in `[0, 1]` between two downsampled luma
+ * signature vectors (typically 8x8 = 64 floats from the 8%-inset card interior).
+ *
+ * - For structured/z-scored real camera signatures (`varA > 1e-4 && varB > 1e-4`),
+ *   uses exposure-immune `clamp(1 - Pearson(a, b), 0, 1)` so camera auto-exposure
+ *   and linear lighting shifts never cause false motion/wake triggers.
+ * - Falls back to clamped mean-abs L1 diff when either vector is near-constant
+ *   (e.g., empty uniform white chute or flat synthetic test fixtures).
  */
 export function computeSignatureDelta(
   prevSignature: readonly number[] | null | undefined,
@@ -51,11 +57,43 @@ export function computeSignatureDelta(
   if (len === 0) {
     return 0;
   }
-  let sum = 0;
+
+  let meanA = 0;
+  let meanB = 0;
+  let l1Sum = 0;
   for (let i = 0; i < len; i++) {
-    sum += Math.abs((currSignature[i] ?? 0) - (prevSignature[i] ?? 0));
+    const a = prevSignature[i] ?? 0;
+    const b = currSignature[i] ?? 0;
+    meanA += a;
+    meanB += b;
+    l1Sum += Math.abs(b - a);
   }
-  return Math.round((sum / len) * 10000) / 10000;
+  meanA /= len;
+  meanB /= len;
+
+  let varA = 0;
+  let varB = 0;
+  let cov = 0;
+  for (let i = 0; i < len; i++) {
+    const da = (prevSignature[i] ?? 0) - meanA;
+    const db = (currSignature[i] ?? 0) - meanB;
+    varA += da * da;
+    varB += db * db;
+    cov += da * db;
+  }
+  varA /= len;
+  varB /= len;
+  cov /= len;
+
+  let rawDelta: number;
+  if (varA > 1e-4 && varB > 1e-4) {
+    const corr = Math.max(-1, Math.min(1, cov / Math.sqrt(varA * varB)));
+    rawDelta = Math.max(0, Math.min(1, 1 - corr));
+  } else {
+    rawDelta = Math.min(1, l1Sum / len);
+  }
+
+  return Math.round(rawDelta * 10000) / 10000;
 }
 
 /**
