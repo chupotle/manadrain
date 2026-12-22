@@ -1,0 +1,160 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CatalogQueries } from '../src/db/catalogQueries';
+import { DatabaseManager } from '../src/db/databaseManager';
+import { UserRepository } from '../src/db/userRepository';
+import {
+  BetterSqliteTestDriver,
+  buildTestCatalogFile,
+} from './betterSqliteTestDriver';
+
+describe('CatalogQueries', () => {
+  let tmpDir: string;
+  let dbManager: DatabaseManager;
+  let userRepo: UserRepository;
+  let queries: CatalogQueries;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manadrain-catq-'));
+    const userDbPath = path.join(tmpDir, 'user.db');
+    const catalogPath = path.join(tmpDir, 'catalog-v1.db');
+    buildTestCatalogFile(catalogPath, { catalogVersion: 1 });
+
+    dbManager = new DatabaseManager({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: catalogPath,
+      initialCatalogVersion: 1,
+    });
+    dbManager.initialize();
+    userRepo = new UserRepository(dbManager);
+    queries = new CatalogQueries(dbManager, userRepo);
+  });
+
+  afterEach(() => {
+    dbManager.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('handles diacritics and hyphens in FTS5 typeahead (`Lim-Dûl`) without syntax errors', () => {
+    const results = queries.searchCardsTypeahead('Lim-Dûl', 'tcgplayer', 25);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.card.name).toBe("Lim-Dûl's Vault");
+    expect(results[0]!.canonicalCents).toBe(850);
+    expect(results[0]!.priceCurrency).toBe('USD');
+
+    // ASCII without diacritics also matches seamlessly
+    const asciiResults = queries.searchCardsTypeahead('lim-dul', 'tcgplayer', 25);
+    expect(asciiResults).toHaveLength(1);
+    expect(asciiResults[0]!.card.oracleId).toBe('orc-lim-dul');
+  });
+
+  it('joins oracle_price_summary directly so Sol Ring (5 printings) returns 1 row with zero fanout', () => {
+    const printings = queries.findPrintingsForOracle('orc-sol-ring');
+    expect(printings).toHaveLength(5);
+
+    const tcgResults = queries.searchCardsTypeahead('Sol Ring', 'tcgplayer', 25);
+    expect(tcgResults).toHaveLength(1);
+    expect(tcgResults[0]!.card.oracleId).toBe('orc-sol-ring');
+    expect(tcgResults[0]!.minCents).toBe(125);
+    expect(tcgResults[0]!.priceCurrency).toBe('USD');
+
+    const mkmResults = queries.searchCardsTypeahead('Sol Ring', 'cardmarket', 25);
+    expect(mkmResults).toHaveLength(1);
+    expect(mkmResults[0]!.minCents).toBe(95);
+    expect(mkmResults[0]!.priceCurrency).toBe('EUR');
+  });
+
+  it('returns complete card detail with printings DESC, all 4 marketplace prices, and local ownership summary', () => {
+    const containers = userRepo.listContainers();
+    const binder = containers.find((c) => c.type === 'binder')!;
+    const wishlist = containers.find((c) => c.type === 'list')!;
+    const deck = userRepo.createContainer('Yuriko EDH', 'deck');
+
+    userRepo.addCollectionEntry({
+      containerId: binder.id,
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+      quantity: 3,
+    });
+    userRepo.addCollectionEntry({
+      containerId: wishlist.id,
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+      quantity: 1,
+    });
+    userRepo.addCollectionEntry({
+      containerId: deck.id,
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+      quantity: 1,
+    });
+
+    const detail = queries.getCardDetail('orc-rhystic', 'cardkingdom');
+    expect(detail).not.toBeNull();
+    expect(detail!.card.name).toBe('Rhystic Study');
+    expect(detail!.printings).toHaveLength(1);
+
+    const allPrices = detail!.pricesByScryfallId['sf-rhystic-wot'] ?? [];
+    const providers = new Set(allPrices.map((p) => p.provider));
+    expect(providers).toEqual(new Set(['tcgplayer', 'cardkingdom', 'cardmarket', 'manapool']));
+
+    const ckPrices = detail!.providerPricesByScryfallId['sf-rhystic-wot'] ?? [];
+    expect(ckPrices).toHaveLength(1);
+    expect(ckPrices[0]!.buylistCents).toBe(2400);
+    expect(ckPrices[0]!.buylistQty).toBe(12);
+
+    expect(detail!.ownership).toEqual({
+      ownedQty: 3,
+      wishlistQty: 1,
+      deckCount: 1,
+    });
+
+    // Verify Sol Ring printings are ordered released_at DESC
+    const solDetail = queries.getCardDetail('orc-sol-ring', 'tcgplayer');
+    expect(solDetail!.printings.map((p) => p.setCode)).toEqual([
+      'cmm',
+      'cmr',
+      'c19',
+      'cmd',
+      'lea',
+    ]);
+  });
+
+  it('resolves etched-only printings and Scryfall-backed provider fallback cleanly', () => {
+    const etchedPrice = queries.getPriceForPrinting('sf-2x2-413', 'tcgplayer', 'etched');
+    expect(etchedPrice?.marketCents).toBe(1200);
+
+    // Asking for manapool on a printing that only has a tcgplayer (Scryfall fallback) row
+    const fallbackMeta = queries.getPriceForPrintingWithMeta(
+      'sf-2x2-413',
+      'manapool',
+      'etched',
+    );
+    expect(fallbackMeta.price?.marketCents).toBe(1200);
+    expect(fallbackMeta.isFallback).toBe(true);
+
+    const strictMeta = queries.getPriceForPrintingWithMeta('sf-2x2-413', 'manapool', 'etched', {
+      allowScryfallFallback: false,
+    });
+    expect(strictMeta.price).toBeNull();
+  });
+
+  it('searches edhrec_commanders_catalog + oracle_cards fallback with pair_role filtering', () => {
+    const yurikoHits = queries.searchCommandersCatalog('yuriko', 10);
+    expect(yurikoHits[0]!.slug).toBe('yuriko-the-tigers-shadow');
+    expect(yurikoHits[0]!.source).toBe('edhrec_catalog');
+
+    // Oracle fallback finds Doctor + Doctor's Companion even though not in edhrec_commanders_catalog
+    const doctors = queries.searchCommandersCatalog('', 20, { pairRoles: ['doctor'] });
+    expect(doctors.map((c) => c.slug)).toEqual(['the-tenth-doctor']);
+    expect(doctors[0]!.pairRole).toBe('doctor');
+
+    const backgrounds = queries.searchCommandersCatalog('hardy', 10, {
+      pairRoles: ['background'],
+    });
+    expect(backgrounds.map((c) => c.slug)).toEqual(['hardy-outlander']);
+    expect(backgrounds[0]!.pairRole).toBe('background');
+  });
+});

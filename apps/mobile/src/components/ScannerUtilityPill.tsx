@@ -1,0 +1,517 @@
+/**
+ * ScannerUtilityPill — Compact top-right floating vertical pill (ManaBox-style):
+ * - Quick manual / test-scan trigger
+ * - Flash / Torch toggle (defaults OFF to prevent foil/sleeve mirror glare)
+ * - Scanner Settings modal (Preset switcher, Set Lock picker, Foil Lock toggle,
+ *   Quick vs Strict mode toggle, Sound/Haptics toggles, Bulk total exclusion)
+ */
+
+import { Ionicons } from '@expo/vector-icons';
+import { useState } from 'react';
+import {
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { useScanSessionStore } from '../store/scanSessionStore';
+import { useSettingsStore } from '../store/settingsStore';
+import { colors, radius, spacing, typography } from '../theme';
+
+export interface ScannerUtilityPillProps {
+  /** Torch state (defaults OFF for foils/sleeves). */
+  torchEnabled: boolean;
+  onToggleTorch: () => void;
+  /** Triggers a quick manual / simulated scan or photo scan action. */
+  onQuickManualScan: () => void;
+  /** Top offset below safe area inset. */
+  topOffset?: number;
+}
+
+const COMMON_SET_LOCK_CHIPS = ['mkm', 'wot', 'mh1', 'cmm', '2x2', 'dsk', 'blb', 'fdn'] as const;
+
+export function ScannerUtilityPill({
+  torchEnabled,
+  onToggleTorch,
+  onQuickManualScan,
+  topOffset = 12,
+}: ScannerUtilityPillProps) {
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [setCodeDraft, setSetCodeDraft] = useState('');
+
+  const presets = useSettingsStore((s) => s.presets);
+  const activePresetId = useSettingsStore((s) => s.activePresetId);
+  const setActivePreset = useSettingsStore((s) => s.setActivePreset);
+  const quickMode = useSettingsStore((s) => s.quickMode);
+  const setQuickMode = useSettingsStore((s) => s.setQuickMode);
+  const soundEnabled = useSettingsStore((s) => s.soundEnabled);
+  const setSoundEnabled = useSettingsStore((s) => s.setSoundEnabled);
+  const hapticsEnabled = useSettingsStore((s) => s.hapticsEnabled);
+  const setHapticsEnabled = useSettingsStore((s) => s.setHapticsEnabled);
+  const excludeBulkFromTotal = useSettingsStore((s) => s.excludeBulkFromTotal);
+  const setExcludeBulkFromTotal = useSettingsStore((s) => s.setExcludeBulkFromTotal);
+  const bulkCutoffCents = useSettingsStore((s) => s.bulkCutoffCents);
+
+  const foilLock = useScanSessionStore((s) => s.machine.foilLock);
+  const setFoilLock = useScanSessionStore((s) => s.setFoilLock);
+  const setLockCodes = useScanSessionStore((s) => s.setLockCodes);
+  const setSetLockCodes = useScanSessionStore((s) => s.setSetLockCodes);
+  const recomputeTotal = useScanSessionStore((s) => s.recomputeTotal);
+
+  const hasActiveLocks = foilLock || setLockCodes.length > 0 || !quickMode;
+
+  const toggleSetLockChip = (code: string) => {
+    const lower = code.toLowerCase();
+    if (setLockCodes.includes(lower)) {
+      setSetLockCodes(setLockCodes.filter((c) => c !== lower));
+    } else {
+      setSetLockCodes([...setLockCodes, lower]);
+    }
+  };
+
+  const handleAddCustomSetCode = () => {
+    const parsed = setCodeDraft
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length >= 2 && s.length <= 6);
+    if (parsed.length === 0) return;
+    const merged = Array.from(new Set([...setLockCodes, ...parsed]));
+    setSetLockCodes(merged);
+    setSetCodeDraft('');
+  };
+
+  const handleToggleExcludeBulk = (val: boolean) => {
+    setExcludeBulkFromTotal(val);
+    recomputeTotal();
+  };
+
+  return (
+    <>
+      <View style={[styles.pillContainer, { top: topOffset }]}>
+        <Pressable
+          style={({ pressed }) => [styles.pillBtn, pressed && styles.pillBtnPressed]}
+          onPress={onQuickManualScan}
+          accessibilityLabel="Quick test or manual scan"
+        >
+          <Ionicons name="camera-outline" size={20} color={colors.textPrimary} />
+        </Pressable>
+
+        <View style={styles.divider} />
+
+        <Pressable
+          style={({ pressed }) => [
+            styles.pillBtn,
+            torchEnabled && styles.pillBtnActive,
+            pressed && styles.pillBtnPressed,
+          ]}
+          onPress={onToggleTorch}
+          accessibilityLabel={torchEnabled ? 'Turn torch off' : 'Turn torch on'}
+        >
+          <Ionicons
+            name={torchEnabled ? 'flash' : 'flash-off-outline'}
+            size={20}
+            color={torchEnabled ? colors.pillGold : colors.textPrimary}
+          />
+        </Pressable>
+
+        <View style={styles.divider} />
+
+        <Pressable
+          style={({ pressed }) => [styles.pillBtn, pressed && styles.pillBtnPressed]}
+          onPress={() => setSettingsOpen(true)}
+          accessibilityLabel="Scanner settings"
+        >
+          <Ionicons name="options-outline" size={20} color={colors.textPrimary} />
+          {hasActiveLocks ? <View style={styles.activeDot} /> : null}
+        </Pressable>
+      </View>
+
+      <Modal
+        visible={settingsOpen}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setSettingsOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable style={styles.backdropDismiss} onPress={() => setSettingsOpen(false)} />
+          <View style={styles.modalSheet}>
+            <View style={styles.sheetHeader}>
+              <Text style={typography.heading}>Scanner Settings</Text>
+              <Pressable onPress={() => setSettingsOpen(false)} style={styles.closeBtn}>
+                <Ionicons name="close" size={22} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            <ScrollView
+              contentContainerStyle={styles.sheetBody}
+              showsVerticalScrollIndicator={false}
+            >
+              {/* Preset Switcher */}
+              <Text style={styles.sectionTitle}>TRIAGE PRESET</Text>
+              <View style={styles.presetList}>
+                {presets.map((preset) => {
+                  const active = preset.id === activePresetId;
+                  return (
+                    <Pressable
+                      key={preset.id}
+                      onPress={() => setActivePreset(preset.id)}
+                      style={[styles.presetCard, active && styles.presetCardActive]}
+                    >
+                      <View style={styles.presetRow}>
+                        <Text style={[styles.presetName, active && styles.presetNameActive]}>
+                          {preset.name}
+                        </Text>
+                        {active ? (
+                          <Ionicons name="checkmark-circle" size={18} color={colors.accent} />
+                        ) : null}
+                      </View>
+                      {preset.description ? (
+                        <Text style={styles.presetDesc} numberOfLines={2}>
+                          {preset.description}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {/* Set Lock Picker */}
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionTitle}>SET LOCK (PRINTING DISAMBIGUATION)</Text>
+                {setLockCodes.length > 0 ? (
+                  <Pressable onPress={() => setSetLockCodes([])}>
+                    <Text style={styles.clearLink}>Clear ({setLockCodes.length})</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <View style={styles.setInputRow}>
+                <TextInput
+                  style={styles.setInput}
+                  value={setCodeDraft}
+                  onChangeText={setSetCodeDraft}
+                  placeholder="Add set code (e.g. mkm, mh3)..."
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  onSubmitEditing={handleAddCustomSetCode}
+                />
+                <Pressable style={styles.addSetBtn} onPress={handleAddCustomSetCode}>
+                  <Text style={styles.addSetBtnText}>Lock</Text>
+                </Pressable>
+              </View>
+              <View style={styles.chipWrap}>
+                {Array.from(new Set([...setLockCodes, ...COMMON_SET_LOCK_CHIPS])).map((code) => {
+                  const locked = setLockCodes.includes(code);
+                  return (
+                    <Pressable
+                      key={code}
+                      onPress={() => toggleSetLockChip(code)}
+                      style={[styles.setChip, locked && styles.setChipActive]}
+                    >
+                      <Text style={[styles.setChipText, locked && styles.setChipTextActive]}>
+                        {code.toUpperCase()}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {/* Session & Camera Toggles */}
+              <Text style={[styles.sectionTitle, { marginTop: spacing.md }]}>
+                SCANNING & FEEDBACK
+              </Text>
+
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleCopy}>
+                  <Text style={styles.toggleLabel}>Foil Lock</Text>
+                  <Text style={styles.toggleSub}>
+                    Default incoming scans to Foil finish (off = Normal)
+                  </Text>
+                </View>
+                <Switch
+                  value={foilLock}
+                  onValueChange={setFoilLock}
+                  trackColor={{ false: colors.border, true: colors.pillGold }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleCopy}>
+                  <Text style={styles.toggleLabel}>
+                    {quickMode ? 'Quick Mode (Fast Bulk)' : 'Strict Mode (Disambiguate)'}
+                  </Text>
+                  <Text style={styles.toggleSub}>
+                    {quickMode
+                      ? 'Frame-1 commit & canonical printing fallback for rapid piles'
+                      : 'Prompts printing picker when collector strip is missing'}
+                  </Text>
+                </View>
+                <Switch
+                  value={quickMode}
+                  onValueChange={setQuickMode}
+                  trackColor={{ false: colors.border, true: colors.accent }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleCopy}>
+                  <Text style={styles.toggleLabel}>Eyes-Free Sound Cues</Text>
+                  <Text style={styles.toggleSub}>
+                    Distinct audio chimes for Value tiers, Staples & Commanders
+                  </Text>
+                </View>
+                <Switch
+                  value={soundEnabled}
+                  onValueChange={setSoundEnabled}
+                  trackColor={{ false: colors.border, true: colors.accent }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleCopy}>
+                  <Text style={styles.toggleLabel}>Haptic Signatures</Text>
+                  <Text style={styles.toggleSub}>
+                    Tactile pulses for high-value, commander, and combo hits
+                  </Text>
+                </View>
+                <Switch
+                  value={hapticsEnabled}
+                  onValueChange={setHapticsEnabled}
+                  trackColor={{ false: colors.border, true: colors.accent }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleCopy}>
+                  <Text style={styles.toggleLabel}>Exclude Bulk from Session Total</Text>
+                  <Text style={styles.toggleSub}>
+                    Omit cards under ${(bulkCutoffCents / 100).toFixed(2)} from HUD total
+                  </Text>
+                </View>
+                <Switch
+                  value={excludeBulkFromTotal}
+                  onValueChange={handleToggleExcludeBulk}
+                  trackColor={{ false: colors.border, true: colors.accent }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+
+              <Text style={styles.torchTip}>
+                Tip: Torch defaults OFF to prevent specular glare hotspots on glossy sleeves and foils.
+              </Text>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+    </>
+  );
+}
+
+const styles = StyleSheet.create({
+  pillContainer: {
+    position: 'absolute',
+    right: spacing.md,
+    backgroundColor: colors.overlay,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: spacing.xs,
+    alignItems: 'center',
+    zIndex: 20,
+  },
+  pillBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pillBtnActive: {
+    backgroundColor: colors.pillGoldBg,
+  },
+  pillBtnPressed: {
+    backgroundColor: colors.surfacePressed,
+  },
+  divider: {
+    width: 22,
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.borderStrong,
+    marginVertical: 2,
+  },
+  activeDot: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: colors.accent,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    justifyContent: 'flex-end',
+  },
+  backdropDismiss: {
+    flex: 1,
+  },
+  modalSheet: {
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    borderTopWidth: 1,
+    borderColor: colors.border,
+    maxHeight: '82%',
+  },
+  sheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderBottomWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  closeBtn: {
+    padding: spacing.xs,
+  },
+  sheetBody: {
+    padding: spacing.lg,
+    gap: spacing.md,
+    paddingBottom: spacing.xxl,
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: spacing.xs,
+  },
+  sectionTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.9,
+    color: colors.textMuted,
+  },
+  clearLink: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.accent,
+  },
+  presetList: {
+    gap: spacing.sm,
+  },
+  presetCard: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: 4,
+  },
+  presetCardActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentMuted,
+  },
+  presetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  presetName: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
+  presetNameActive: {
+    color: colors.accent,
+  },
+  presetDesc: {
+    fontSize: 12,
+    color: colors.textSecondary,
+  },
+  setInputRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  setInput: {
+    flex: 1,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    color: colors.textPrimary,
+    fontSize: 14,
+  },
+  addSetBtn: {
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.lg,
+    justifyContent: 'center',
+  },
+  addSetBtnText: {
+    color: colors.textInverse,
+    fontWeight: '700',
+    fontSize: 13,
+  },
+  chipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  setChip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  setChipActive: {
+    backgroundColor: colors.accentMuted,
+    borderColor: colors.accent,
+  },
+  setChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  setChipTextActive: {
+    color: colors.accent,
+  },
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  toggleCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  toggleLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
+  toggleSub: {
+    fontSize: 12,
+    color: colors.textSecondary,
+  },
+  torchTip: {
+    fontSize: 11,
+    color: colors.textMuted,
+    marginTop: spacing.xs,
+    lineHeight: 16,
+  },
+});

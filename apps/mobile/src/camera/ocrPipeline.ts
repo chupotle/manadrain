@@ -1,0 +1,493 @@
+/**
+ * Pure-TS Stage 1 OCR Recognition & Local SQLite Resolution Pipeline (Section 6.1).
+ *
+ * Bridges Stage 0 (`evaluateFrameGate` + `CardDedupLatch`) -> `@manadrain/core`
+ * (`normalizeOcrTitle`, `parseCollectorStrip`, `rankTitleCandidates`,
+ * `MultiFrameVoter`, `selectPrinting`) -> `CatalogQueries` -> `useScanSessionStore`.
+ */
+
+import {
+  MultiFrameVoter,
+  normalizeOcrTitle,
+  parseCollectorStrip,
+  selectPrinting,
+  type CollectorStripResult,
+  type MultiFrameVoteDecision,
+  type MultiFrameVoterOptions,
+  type OracleCard,
+  type Printing,
+  type ResolvedScanMatch,
+  type ScanStateItem,
+} from '@manadrain/core';
+import type { CatalogQueries } from '../db/catalogQueries';
+import {
+  CardDedupLatch,
+  evaluateFrameGate,
+  type DedupLatchClearReason,
+  type FrameGateConfig,
+  type FrameGateResult,
+} from './frameGate';
+import type { NativeOcrFrameResult } from './nativeOcrPlugin';
+
+/**
+ * Post-v0 Stage 2/3 extension point (Section 6.1.3) for scoped visual art
+ * embedding / pHash disambiguation across only a matched oracle card's printings.
+ */
+export interface PrintingDisambiguator {
+  disambiguate(input: {
+    oracleCard: OracleCard;
+    candidatePrintings: readonly Printing[];
+    frameTimestampMs: number;
+  }): Promise<Printing | null> | Printing | null;
+}
+
+export interface ScanCardDispatchInput {
+  scryfallId: string;
+  oracleId: string;
+  language?: string;
+  scannedAt?: string;
+}
+
+export interface OcrPipelineDeps {
+  catalogQueries: Pick<
+    CatalogQueries,
+    | 'findByNameNorm'
+    | 'findOracleCandidatesByFts'
+    | 'findPrintingsForOracle'
+    | 'findPrintingBySetAndCollector'
+    | 'findOracleById'
+  >;
+  /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
+  scanCard: (input: ScanCardDispatchInput) => ScanStateItem | null;
+  /** Active Set Lock codes (lowercase set codes), or empty array if unlocked. */
+  getSetLockCodes?: () => readonly string[];
+  /** Quick Mode (`true`, default) vs Strict Mode (`false`). */
+  getQuickMode?: () => boolean;
+  /** Reads `scanSessionStore.machine.clearDedupLatch`. */
+  getClearDedupLatchFlag?: () => boolean;
+  /** Calls `scanSessionStore.resetDedupLatch()` after honoring `clearDedupLatch`. */
+  acknowledgeDedupLatchReset?: () => void;
+  /** Optional Post-v0 Stage 2 printing disambiguator. */
+  printingDisambiguator?: PrintingDisambiguator;
+}
+
+export interface OcrPipelineState {
+  prevSignature: number[] | null;
+  voter: MultiFrameVoter;
+  dedupLatch: CardDedupLatch;
+  gateConfig: FrameGateConfig;
+}
+
+export type OcrFrameOutcomeStatus =
+  | 'gated'
+  | 'empty_ocr'
+  | 'voting'
+  | 'no_match'
+  | 'deduped'
+  | 'matched';
+
+export interface OcrFrameOutcome {
+  status: OcrFrameOutcomeStatus;
+  gate: FrameGateResult;
+  latchCleared: boolean;
+  normalizedTitle: string;
+  parsedCollector: CollectorStripResult | null;
+  voteDecision: MultiFrameVoteDecision | null;
+  oracleId: string | null;
+  scryfallId: string | null;
+  printing: Printing | null;
+  matchSource: ResolvedScanMatch['matchSource'] | null;
+  needsDisambiguation: boolean;
+  candidatePrintings: Printing[];
+  scannedItem: ScanStateItem | null;
+  elapsedMs: number;
+}
+
+/**
+ * Queries local SQLite (`CatalogQueries`) for candidate `OracleCard` rows that
+ * could match a noisy OCR title (and optional collector strip).
+ *
+ * Strategy (`<5 ms` total):
+ * 1. Exact `oracle_cards.name_norm` lookup.
+ * 2. Full normalized FTS5 prefix query (`oracle_cards_fts`).
+ * 3. If OCR corrupted one word (e.g. `Rhystlc 5tudy` -> `rhystlc study`),
+ *    individual clean tokens (`study`) and 4-char prefixes (`rhys`) still hit FTS5
+ *    so `rankTitleCandidates` can recover the card with OCR-weighted Levenshtein.
+ * 4. If bottom collector strip gave `(setCode, collectorNorm)`, include that
+ *    printing's oracle card in the candidate pool as an extra recall boost.
+ */
+export function lookupOracleCandidatesForOcr(
+  normTitle: string,
+  parsedCollector: CollectorStripResult | null,
+  catalogQueries: OcrPipelineDeps['catalogQueries'],
+): OracleCard[] {
+  const byOracleId = new Map<string, OracleCard>();
+  const addCard = (card: OracleCard | null | undefined) => {
+    if (card && !byOracleId.has(card.oracleId)) {
+      byOracleId.set(card.oracleId, card);
+    }
+  };
+
+  if (normTitle) {
+    // 1. Exact normalized match
+    const exact = catalogQueries.findByNameNorm(normTitle);
+    addCard(exact);
+
+    // 2. Full FTS5 query
+    const ftsFull = catalogQueries.findOracleCandidatesByFts(normTitle, 15);
+    for (const card of ftsFull) {
+      addCard(card);
+    }
+
+    // 3. Token-level FTS5 recall fallback when OCR corrupted one word (e.g. `Rhystlc 5tudy`)
+    if (byOracleId.size < 3) {
+      const tokens = normTitle
+        .split(' ')
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 3);
+
+      // Query longest tokens first (highest selectivity in FTS5)
+      const sortedTokens = [...tokens].sort((a, b) => b.length - a.length);
+      for (const tok of sortedTokens) {
+        const hits = catalogQueries.findOracleCandidatesByFts(tok, 15);
+        for (const card of hits) {
+          addCard(card);
+        }
+        if (byOracleId.size >= 12) {
+          break;
+        }
+      }
+
+      // 4-character prefix fallback if every token had an OCR typo near the end
+      if (byOracleId.size === 0) {
+        for (const tok of sortedTokens) {
+          if (tok.length >= 4) {
+            const hits = catalogQueries.findOracleCandidatesByFts(tok.slice(0, 4), 15);
+            for (const card of hits) {
+              addCard(card);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Collector-strip anchor boost (when bottom strip parsed setCode + collectorNorm)
+  if (parsedCollector?.setCode && parsedCollector?.collectorNorm) {
+    const exactPrinting = catalogQueries.findPrintingBySetAndCollector(
+      parsedCollector.setCode,
+      parsedCollector.collectorNorm,
+    );
+    if (exactPrinting) {
+      const oracle = catalogQueries.findOracleById(exactPrinting.oracleId);
+      addCard(oracle);
+    }
+  }
+
+  return Array.from(byOracleId.values());
+}
+
+/**
+ * Pure-TS Stage 0 + Stage 1 frame processor function.
+ *
+ * Accepts a single `NativeOcrFrameResult` (from the native plugin or a test fixture),
+ * runs Stage 0 gating + dedup latch presence tracking, performs local SQLite lookup
+ * and `MultiFrameVoter` consensus voting, selects the printing (honoring Set Lock
+ * and Quick vs Strict mode), and dispatches matched scans to `deps.scanCard`.
+ */
+export function processOcrFrame(
+  frameResult: NativeOcrFrameResult,
+  deps: OcrPipelineDeps,
+  state: OcrPipelineState,
+): OcrFrameOutcome {
+  const startMs = Date.now();
+  const timestampMs = frameResult.timestampMs ?? startMs;
+
+  // 1. Honor Finish-toggle dedup latch clear signal from scanSessionStore
+  let latchCleared = false;
+  if (deps.getClearDedupLatchFlag?.()) {
+    latchCleared = state.dedupLatch.syncWithSessionFlag(
+      true,
+      deps.acknowledgeDedupLatchReset,
+    );
+    if (latchCleared) {
+      state.voter.reset();
+    }
+  }
+
+  // 2. Track card removal/swap (~200 ms ROI delta debounce) when latched
+  if (state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
+    const autoCleared = state.dedupLatch.updatePresence(
+      frameResult.lumaSignature,
+      timestampMs,
+    );
+    if (autoCleared) {
+      latchCleared = true;
+      state.voter.reset();
+    }
+  }
+
+  // 3. Stage 0 Frame Gate (motion / blur / glare / dark)
+  const gate = evaluateFrameGate(
+    state.prevSignature,
+    frameResult.lumaSignature,
+    frameResult.sharpness,
+    frameResult.glareRatio,
+    state.gateConfig,
+    frameResult.meanLuma,
+  );
+  if (frameResult.lumaSignature.length > 0) {
+    state.prevSignature = [...frameResult.lumaSignature];
+  }
+
+  if (!gate.pass) {
+    if (gate.reason === 'motion') {
+      state.voter.reset();
+    }
+    return {
+      status: 'gated',
+      gate,
+      latchCleared,
+      normalizedTitle: '',
+      parsedCollector: null,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // 4. Empty OCR check
+  const rawTitle = frameResult.titleText.trim();
+  const rawBottom = frameResult.bottomText.trim();
+  if (frameResult.ocrSkipped || (!rawTitle && !rawBottom)) {
+    return {
+      status: 'empty_ocr',
+      gate,
+      latchCleared,
+      normalizedTitle: '',
+      parsedCollector: null,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // 5. Normalize title + parse collector strip + local SQLite candidate lookup (<5 ms)
+  const normalizedTitle = normalizeOcrTitle(rawTitle);
+  const parsedCollector = rawBottom ? parseCollectorStrip(rawBottom) : null;
+  const candidates = lookupOracleCandidatesForOcr(
+    normalizedTitle,
+    parsedCollector,
+    deps.catalogQueries,
+  );
+
+  // 6. Multi-frame temporal voting (fast frame-1 commit in Quick Mode, 2-3 frame consensus for foil glare)
+  const voteDecision = state.voter.addFrame(
+    {
+      titleText: rawTitle,
+      bottomStripText: rawBottom || undefined,
+      titleConfidence:
+        frameResult.titleConfidence > 0 ? frameResult.titleConfidence : undefined,
+      bottomConfidence:
+        frameResult.bottomConfidence > 0 ? frameResult.bottomConfidence : undefined,
+      timestampMs,
+    },
+    candidates,
+  );
+
+  if (voteDecision.status === 'pending') {
+    return {
+      status: 'voting',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector: voteDecision.parsedCollector ?? parsedCollector,
+      voteDecision,
+      oracleId: voteDecision.winner?.oracleId ?? null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  if (voteDecision.status === 'rejected' || !voteDecision.winner) {
+    state.voter.reset();
+    return {
+      status: 'no_match',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector: voteDecision.parsedCollector ?? parsedCollector,
+      voteDecision,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // 7. Committed candidate -> check Stage 0 Dedup Latch
+  const winner = voteDecision.winner;
+  const bestCollector = voteDecision.parsedCollector ?? parsedCollector;
+
+  if (state.dedupLatch.isDuplicate(winner.oracleId, bestCollector?.collectorNorm)) {
+    state.voter.reset();
+    return {
+      status: 'deduped',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector: bestCollector,
+      voteDecision,
+      oracleId: winner.oracleId,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // 8. Select printing (honoring Set Lock & Quick vs Strict Mode)
+  const quickMode = deps.getQuickMode?.() ?? true;
+  const setLockCodes = deps.getSetLockCodes?.() ?? [];
+  const printings = deps.catalogQueries.findPrintingsForOracle(winner.oracleId);
+
+  const selected = selectPrinting(printings, {
+    setCode: bestCollector?.setCode ?? null,
+    collectorNorm: bestCollector?.collectorNorm ?? null,
+    setLockCodes,
+    canonicalScryfallId: winner.canonicalScryfallId,
+    quickMode,
+  });
+
+  const resolvedPrinting = selected.printing;
+  const resolvedScryfallId =
+    resolvedPrinting?.scryfallId ?? winner.canonicalScryfallId;
+
+  // Latch the card & reset the multi-frame voter window
+  state.dedupLatch.latch(
+    winner.oracleId,
+    resolvedPrinting?.collectorNorm ?? bestCollector?.collectorNorm ?? null,
+    frameResult.lumaSignature,
+    timestampMs,
+  );
+  state.voter.reset();
+
+  // 9. Dispatch into scanSessionStore -> evaluateCardFlags + WatchlistRamCache + audioHaptics
+  const scannedItem = deps.scanCard({
+    scryfallId: resolvedScryfallId,
+    oracleId: winner.oracleId,
+    language: bestCollector?.language ?? 'en',
+    scannedAt: new Date(timestampMs).toISOString(),
+  });
+
+  return {
+    status: 'matched',
+    gate,
+    latchCleared,
+    normalizedTitle,
+    parsedCollector: bestCollector,
+    voteDecision,
+    oracleId: winner.oracleId,
+    scryfallId: resolvedScryfallId,
+    printing: resolvedPrinting,
+    matchSource: selected.matchSource,
+    needsDisambiguation: selected.needsDisambiguation,
+    candidatePrintings: selected.candidatePrintings,
+    scannedItem,
+    elapsedMs: Date.now() - startMs,
+  };
+}
+
+export interface CardOcrPipelineOptions {
+  voterOptions?: MultiFrameVoterOptions;
+  gateConfig?: FrameGateConfig;
+  removalDeltaThreshold?: number;
+  removalDebounceMs?: number;
+}
+
+/**
+ * Stateful convenience wrapper managing `OcrPipelineState` across frames for
+ * `scan.tsx` and integration tests.
+ */
+export class CardOcrPipeline {
+  private readonly deps: OcrPipelineDeps;
+  private readonly state: OcrPipelineState;
+  private readonly voterOptions: MultiFrameVoterOptions;
+  private currentQuickMode: boolean;
+
+  constructor(deps: OcrPipelineDeps, options: CardOcrPipelineOptions = {}) {
+    this.deps = deps;
+    this.voterOptions = options.voterOptions ?? {};
+    this.currentQuickMode = options.voterOptions?.quickMode ?? deps.getQuickMode?.() ?? true;
+    this.state = {
+      prevSignature: null,
+      voter: new MultiFrameVoter({
+        ...this.voterOptions,
+        quickMode: this.currentQuickMode,
+      }),
+      dedupLatch: new CardDedupLatch({
+        removalDeltaThreshold: options.removalDeltaThreshold,
+        removalDebounceMs: options.removalDebounceMs,
+      }),
+      gateConfig: options.gateConfig ?? {},
+    };
+  }
+
+  processFrame(frameResult: NativeOcrFrameResult): OcrFrameOutcome {
+    const desiredQuickMode =
+      this.voterOptions.quickMode ?? this.deps.getQuickMode?.() ?? this.currentQuickMode;
+    if (desiredQuickMode !== this.currentQuickMode) {
+      this.currentQuickMode = desiredQuickMode;
+      this.state.voter = new MultiFrameVoter({
+        ...this.voterOptions,
+        quickMode: desiredQuickMode,
+      });
+    }
+    return processOcrFrame(frameResult, this.deps, this.state);
+  }
+
+  /** Clears the dedup latch & voter (e.g. single-tap rescan or Finish toggle). */
+  clearLatch(reason: DedupLatchClearReason = 'manual_tap'): void {
+    this.state.dedupLatch.clear(reason);
+    this.state.voter.reset();
+  }
+
+  /** Resets all pipeline state (called when starting a fresh session). */
+  reset(): void {
+    this.state.prevSignature = null;
+    this.state.dedupLatch.clear('session_reset');
+    this.state.voter.reset();
+  }
+
+  isLatched(): boolean {
+    return this.state.dedupLatch.isLatched();
+  }
+
+  getState(): Readonly<OcrPipelineState> {
+    return this.state;
+  }
+}

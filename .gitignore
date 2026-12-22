@@ -22,6 +22,8 @@ manifest.json
 # Expo / React Native / Mobile native builds
 .expo/
 .expo-shared/
+apps/mobile/android/
+apps/mobile/ios/
 android/build/
 android/.gradle/
 android/app/build/

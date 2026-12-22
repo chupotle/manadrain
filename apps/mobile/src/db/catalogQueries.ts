@@ -1,0 +1,772 @@
+/**
+ * CatalogQueries — Hot-path synchronous read queries over the attached read-only
+ * `catalog-v{N}.db` (`CATALOG_ALIAS = 'catalog'`).
+ *
+ * Performance contracts (Section 6.2 & 8):
+ * - `searchCardsTypeahead`: Single table-level FTS5 query joined directly to
+ *   `oracle_price_summary` (never fanning out to `printings`), ordered exact
+ *   prefix -> `edhrec_rank ASC NULLS LAST` (`<16 ms`).
+ * - `getCardDetail`: Oracle card + all printings (`released_at DESC`) + all 4
+ *   marketplace prices per printing/finish + local `user.db` ownership summary.
+ * - `searchCommandersCatalog`: Autocomplete over `edhrec_commanders_catalog` with
+ *   `oracle_cards WHERE is_legal_commander = 1` fallback & `pair_role` metadata
+ *   for Partner / Background / Doctor's Companion pair building.
+ */
+
+import {
+  buildFtsPrefixQuery,
+  normalizeCardName,
+  type CardLookupAdapter,
+  type CardPrice,
+  type CardRarity,
+  type Currency,
+  type Finish,
+  type OracleCard,
+  type PairRole,
+  type PricingProvider,
+  type Printing,
+  type ResolvedCardRecord,
+} from '@manadrain/core';
+import { CATALOG_ALIAS, type DatabaseManager } from './databaseManager';
+import { UserRepository, type OwnershipSummary } from './userRepository';
+
+export interface CardSearchResult {
+  card: OracleCard;
+  canonicalSetCode: string | null;
+  canonicalCollectorNumber: string | null;
+  canonicalImageSmall: string | null;
+  canonicalFinishesMask: number;
+  priceCurrency: Currency;
+  minCents: number | null;
+  canonicalCents: number | null;
+}
+
+export interface CardDetailResult {
+  card: OracleCard;
+  printings: Printing[];
+  /** All 4 marketplace prices grouped by `scryfallId`. */
+  pricesByScryfallId: Record<string, CardPrice[]>;
+  /** Prices filtered to the currently requested provider, grouped by `scryfallId`. */
+  providerPricesByScryfallId: Record<string, CardPrice[]>;
+  ownership: OwnershipSummary;
+}
+
+export interface PriceLookupResult {
+  price: CardPrice | null;
+  isFallback: boolean;
+}
+
+export interface CommanderCatalogCandidate {
+  slug: string;
+  displayName: string;
+  oracleId: string | null;
+  partnerOracleId: string | null;
+  colorIdentity: string;
+  rank: number | null;
+  numDecks: number | null;
+  pairRole: PairRole;
+  source: 'edhrec_catalog' | 'oracle_fallback';
+}
+
+// Raw SQLite row interfaces
+interface OracleCardRow {
+  id: number;
+  oracle_id: string;
+  canonical_scryfall_id: string;
+  name: string;
+  front_name: string;
+  name_norm: string;
+  layout: string;
+  edhrec_slug: string;
+  edhrec_rank: number | null;
+  global_num_decks: number | null;
+  global_potential_decks: number | null;
+  global_playrate_pct: number | null;
+  salt: number | null;
+  color_identity: string;
+  type_line: string;
+  mana_cost: string | null;
+  is_legal_commander: number;
+  pair_role: string;
+}
+
+interface TypeaheadRow extends OracleCardRow {
+  canonical_set_code: string | null;
+  canonical_collector_number: string | null;
+  canonical_image_small: string | null;
+  canonical_finishes_mask: number | null;
+  price_currency: string | null;
+  price_min_cents: number | null;
+  price_canonical_cents: number | null;
+}
+
+interface PrintingRow {
+  scryfall_id: string;
+  oracle_id: string;
+  set_code: string;
+  set_name: string;
+  collector_number: string;
+  collector_norm: string;
+  released_at: string;
+  rarity: string;
+  finishes_mask: number;
+  border_color: string;
+  frame_effects: string | null;
+  promo_types: string | null;
+  tcgplayer_id: number | null;
+  tcgplayer_etched_id: number | null;
+  cardmarket_id: number | null;
+  image_small: string | null;
+  image_normal: string | null;
+}
+
+interface PriceRow {
+  scryfall_id: string;
+  provider: string;
+  finish: string;
+  currency: string;
+  market_cents: number | null;
+  low_cents: number | null;
+  buylist_cents: number | null;
+  buylist_qty: number | null;
+  updated_at: string;
+}
+
+interface CommanderCatalogRow {
+  slug: string;
+  display_name: string;
+  oracle_id: string | null;
+  partner_oracle_id: string | null;
+  color_identity: string;
+  rank: number | null;
+  num_decks: number | null;
+  pair_role: string | null;
+}
+
+interface ResolvedLookupRow {
+  scryfall_id: string;
+  oracle_id: string;
+  name: string;
+  set_code: string;
+  collector_number: string;
+  finishes_mask: number;
+}
+
+function splitCsvField(value: string | null): string[] {
+  if (!value || value.trim().length === 0) {
+    return [];
+  }
+  return value
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function mapOracleCard(row: OracleCardRow): OracleCard {
+  return {
+    id: row.id,
+    oracleId: row.oracle_id,
+    canonicalScryfallId: row.canonical_scryfall_id,
+    name: row.name,
+    frontName: row.front_name,
+    nameNorm: row.name_norm,
+    layout: row.layout,
+    edhrecSlug: row.edhrec_slug,
+    edhrecRank: row.edhrec_rank,
+    globalNumDecks: row.global_num_decks,
+    globalPotentialDecks: row.global_potential_decks,
+    globalPlayratePct: row.global_playrate_pct,
+    salt: row.salt,
+    colorIdentity: row.color_identity,
+    typeLine: row.type_line,
+    manaCost: row.mana_cost,
+    isLegalCommander: row.is_legal_commander === 1,
+    pairRole: (row.pair_role as PairRole) || 'none',
+  };
+}
+
+function mapPrinting(row: PrintingRow): Printing {
+  return {
+    scryfallId: row.scryfall_id,
+    oracleId: row.oracle_id,
+    setCode: row.set_code,
+    setName: row.set_name,
+    collectorNumber: row.collector_number,
+    collectorNorm: row.collector_norm,
+    releasedAt: row.released_at,
+    rarity: row.rarity as CardRarity,
+    finishesMask: row.finishes_mask,
+    borderColor: row.border_color,
+    frameEffects: splitCsvField(row.frame_effects),
+    promoTypes: splitCsvField(row.promo_types),
+    tcgplayerId: row.tcgplayer_id,
+    tcgplayerEtchedId: row.tcgplayer_etched_id,
+    cardmarketId: row.cardmarket_id,
+    imageSmall: row.image_small,
+    imageNormal: row.image_normal,
+  };
+}
+
+function mapCardPrice(row: PriceRow): CardPrice {
+  return {
+    scryfallId: row.scryfall_id,
+    provider: row.provider as PricingProvider,
+    finish: row.finish as Finish,
+    currency: row.currency as Currency,
+    marketCents: row.market_cents,
+    lowCents: row.low_cents,
+    buylistCents: row.buylist_cents,
+    buylistQty: row.buylist_qty,
+    updatedAt: row.updated_at,
+  };
+}
+
+function defaultCurrencyForProvider(provider: PricingProvider): Currency {
+  return provider === 'cardmarket' ? 'EUR' : 'USD';
+}
+
+export class CatalogQueries {
+  private readonly dbManager: DatabaseManager;
+  private readonly userRepo: UserRepository;
+
+  constructor(dbManager: DatabaseManager, userRepo?: UserRepository) {
+    this.dbManager = dbManager;
+    this.userRepo = userRepo ?? new UserRepository(dbManager);
+  }
+
+  /**
+   * Instant `<16 ms` typeahead search across `oracle_cards_fts` joined directly
+   * to `oracle_price_summary` (1 row per oracle card — zero printing fanout).
+   * Ordered exact prefix (`name_norm LIKE ?`) -> `edhrec_rank ASC NULLS LAST`.
+   */
+  searchCardsTypeahead(
+    query: string,
+    provider: PricingProvider = 'tcgplayer',
+    limit = 25,
+  ): CardSearchResult[] {
+    if (!this.dbManager.hasCatalog()) {
+      return [];
+    }
+
+    const ftsQuery = buildFtsPrefixQuery(query);
+    if (!ftsQuery) {
+      return [];
+    }
+
+    const normPrefix = `${normalizeCardName(query)}%`;
+    const fallbackCurrency = defaultCurrencyForProvider(provider);
+
+    return this.dbManager.withCatalogRead((driver) => {
+      const rows = driver.queryAll<TypeaheadRow>(
+        `SELECT
+           o.id, o.oracle_id, o.canonical_scryfall_id, o.name, o.front_name,
+           o.name_norm, o.layout, o.edhrec_slug, o.edhrec_rank,
+           o.global_num_decks, o.global_potential_decks, o.global_playrate_pct,
+           o.salt, o.color_identity, o.type_line, o.mana_cost,
+           o.is_legal_commander, o.pair_role,
+           p.set_code AS canonical_set_code,
+           p.collector_number AS canonical_collector_number,
+           p.image_small AS canonical_image_small,
+           p.finishes_mask AS canonical_finishes_mask,
+           ops.currency AS price_currency,
+           ops.min_cents AS price_min_cents,
+           ops.canonical_cents AS price_canonical_cents
+         FROM ${CATALOG_ALIAS}.oracle_cards_fts(?) f
+         JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.id = f.rowid
+         LEFT JOIN ${CATALOG_ALIAS}.printings p ON p.scryfall_id = o.canonical_scryfall_id
+         LEFT JOIN ${CATALOG_ALIAS}.oracle_price_summary ops
+           ON ops.oracle_id = o.oracle_id AND ops.provider = ?
+         ORDER BY
+           CASE WHEN o.name_norm LIKE ? THEN 0 ELSE 1 END ASC,
+           CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+           o.edhrec_rank ASC,
+           o.name ASC
+         LIMIT ?`,
+        [ftsQuery, provider, normPrefix, limit],
+      );
+
+      return rows.map((row) => ({
+        card: mapOracleCard(row),
+        canonicalSetCode: row.canonical_set_code,
+        canonicalCollectorNumber: row.canonical_collector_number,
+        canonicalImageSmall: row.canonical_image_small,
+        canonicalFinishesMask: row.canonical_finishes_mask ?? 1,
+        priceCurrency: (row.price_currency as Currency | null) ?? fallbackCurrency,
+        minCents: row.price_min_cents,
+        canonicalCents: row.price_canonical_cents,
+      }));
+    });
+  }
+
+  /**
+   * Returns complete offline detail for a single oracle card:
+   * - Oracle metadata & global EDHREC stats
+   * - All printings ordered `released_at DESC`
+   * - All 4 marketplace prices per printing/finish (plus provider-filtered map)
+   * - Local `user.db` ownership summary (`ownedQty`, `wishlistQty`, `deckCount`)
+   */
+  getCardDetail(
+    oracleId: string,
+    provider: PricingProvider = 'tcgplayer',
+  ): CardDetailResult | null {
+    if (!this.dbManager.hasCatalog()) {
+      return null;
+    }
+
+    const catalogData = this.dbManager.withCatalogRead((driver) => {
+      const cardRow = driver.queryFirst<OracleCardRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.oracle_cards WHERE oracle_id = ?`,
+        [oracleId],
+      );
+      if (!cardRow) {
+        return null;
+      }
+
+      const printingRows = driver.queryAll<PrintingRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.printings
+         WHERE oracle_id = ?
+         ORDER BY released_at DESC, set_code ASC, collector_norm ASC`,
+        [oracleId],
+      );
+
+      const printings = printingRows.map(mapPrinting);
+      const pricesByScryfallId: Record<string, CardPrice[]> = {};
+      const providerPricesByScryfallId: Record<string, CardPrice[]> = {};
+
+      if (printings.length > 0) {
+        const ids = printings.map((p) => p.scryfallId);
+        const placeholders = ids.map(() => '?').join(', ');
+        const priceRows = driver.queryAll<PriceRow>(
+          `SELECT * FROM ${CATALOG_ALIAS}.prices
+           WHERE scryfall_id IN (${placeholders})`,
+          ids,
+        );
+
+        for (const row of priceRows) {
+          const price = mapCardPrice(row);
+          if (!pricesByScryfallId[price.scryfallId]) {
+            pricesByScryfallId[price.scryfallId] = [];
+          }
+          pricesByScryfallId[price.scryfallId]!.push(price);
+
+          if (price.provider === provider) {
+            if (!providerPricesByScryfallId[price.scryfallId]) {
+              providerPricesByScryfallId[price.scryfallId] = [];
+            }
+            providerPricesByScryfallId[price.scryfallId]!.push(price);
+          }
+        }
+      }
+
+      return {
+        card: mapOracleCard(cardRow),
+        printings,
+        pricesByScryfallId,
+        providerPricesByScryfallId,
+      };
+    });
+
+    if (!catalogData) {
+      return null;
+    }
+
+    const ownership = this.userRepo.getOwnershipSummary(oracleId);
+    return {
+      ...catalogData,
+      ownership,
+    };
+  }
+
+  findOracleById(oracleId: string): OracleCard | null {
+    if (!this.dbManager.hasCatalog()) {
+      return null;
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const row = driver.queryFirst<OracleCardRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.oracle_cards WHERE oracle_id = ?`,
+        [oracleId],
+      );
+      return row ? mapOracleCard(row) : null;
+    });
+  }
+
+  findOracleByEdhrecSlug(slug: string): OracleCard | null {
+    if (!this.dbManager.hasCatalog()) {
+      return null;
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const row = driver.queryFirst<OracleCardRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.oracle_cards WHERE edhrec_slug = ? LIMIT 1`,
+        [slug],
+      );
+      return row ? mapOracleCard(row) : null;
+    });
+  }
+
+  findByNameNorm(nameNorm: string): OracleCard | null {
+    if (!this.dbManager.hasCatalog() || !nameNorm.trim()) {
+      return null;
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const row = driver.queryFirst<OracleCardRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.oracle_cards WHERE name_norm = ? LIMIT 1`,
+        [nameNorm],
+      );
+      return row ? mapOracleCard(row) : null;
+    });
+  }
+
+  /**
+   * Returns top FTS5 oracle card candidates for OCR fuzzy ranking (used by M2 scanner).
+   */
+  findOracleCandidatesByFts(rawTitle: string, limit = 15): OracleCard[] {
+    if (!this.dbManager.hasCatalog()) {
+      return [];
+    }
+    const ftsQuery = buildFtsPrefixQuery(rawTitle);
+    if (!ftsQuery) {
+      return [];
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const rows = driver.queryAll<OracleCardRow>(
+        `SELECT o.*
+         FROM ${CATALOG_ALIAS}.oracle_cards_fts(?) f
+         JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.id = f.rowid
+         ORDER BY
+           CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+           o.edhrec_rank ASC
+         LIMIT ?`,
+        [ftsQuery, limit],
+      );
+      return rows.map(mapOracleCard);
+    });
+  }
+
+  findPrintingsForOracle(oracleId: string): Printing[] {
+    if (!this.dbManager.hasCatalog()) {
+      return [];
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const rows = driver.queryAll<PrintingRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.printings
+         WHERE oracle_id = ?
+         ORDER BY released_at DESC, set_code ASC, collector_norm ASC`,
+        [oracleId],
+      );
+      return rows.map(mapPrinting);
+    });
+  }
+
+  findPrintingByScryfallId(scryfallId: string): Printing | null {
+    if (!this.dbManager.hasCatalog()) {
+      return null;
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const row = driver.queryFirst<PrintingRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.printings WHERE scryfall_id = ?`,
+        [scryfallId.trim().toLowerCase()],
+      );
+      return row ? mapPrinting(row) : null;
+    });
+  }
+
+  findPrintingBySetAndCollector(setCode: string, collectorNorm: string): Printing | null {
+    if (!this.dbManager.hasCatalog()) {
+      return null;
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      const row = driver.queryFirst<PrintingRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.printings
+         WHERE set_code = ? AND collector_norm = ?
+         ORDER BY released_at DESC
+         LIMIT 1`,
+        [setCode.trim().toLowerCase(), collectorNorm.trim().toLowerCase()],
+      );
+      return row ? mapPrinting(row) : null;
+    });
+  }
+
+  /**
+   * Resolves a printing's price for `(scryfallId, provider, finish)`.
+   *
+   * Note: `catalog-builder` already bakes Scryfall `usd`/`usd_foil`/`usd_etched`
+   * fallback into `tcgplayer` and `eur`/`eur_foil` into `cardmarket`. When
+   * `allowScryfallFallback` is true (default) and the chosen marketplace lacks a
+   * row for `(scryfallId, provider, finish)`, we fall back to `tcgplayer` (USD)
+   * or `cardmarket` (EUR) so the UI/flagging engine never drops a price unnecessarily.
+   */
+  getPriceForPrinting(
+    scryfallId: string,
+    provider: PricingProvider,
+    finish: Finish,
+    options?: { allowScryfallFallback?: boolean },
+  ): CardPrice | null {
+    return this.getPriceForPrintingWithMeta(scryfallId, provider, finish, options).price;
+  }
+
+  getPriceForPrintingWithMeta(
+    scryfallId: string,
+    provider: PricingProvider,
+    finish: Finish,
+    options?: { allowScryfallFallback?: boolean },
+  ): PriceLookupResult {
+    if (!this.dbManager.hasCatalog()) {
+      return { price: null, isFallback: false };
+    }
+
+    const allowFallback = options?.allowScryfallFallback ?? true;
+
+    return this.dbManager.withCatalogRead((driver) => {
+      const exactRow = driver.queryFirst<PriceRow>(
+        `SELECT * FROM ${CATALOG_ALIAS}.prices
+         WHERE scryfall_id = ? AND provider = ? AND finish = ?`,
+        [scryfallId, provider, finish],
+      );
+      if (exactRow) {
+        return { price: mapCardPrice(exactRow), isFallback: false };
+      }
+
+      if (!allowFallback) {
+        return { price: null, isFallback: false };
+      }
+
+      // Fallback order: tcgplayer (Scryfall USD-backed) for USD providers,
+      // or cardmarket (Scryfall EUR-backed) -> tcgplayer for Cardmarket
+      const fallbackProviders: PricingProvider[] =
+        provider === 'cardmarket' ? ['tcgplayer'] : provider === 'tcgplayer' ? [] : ['tcgplayer'];
+
+      for (const fallbackProvider of fallbackProviders) {
+        const fbRow = driver.queryFirst<PriceRow>(
+          `SELECT * FROM ${CATALOG_ALIAS}.prices
+           WHERE scryfall_id = ? AND provider = ? AND finish = ?`,
+          [scryfallId, fallbackProvider, finish],
+        );
+        if (fbRow) {
+          return { price: mapCardPrice(fbRow), isFallback: true };
+        }
+      }
+
+      return { price: null, isFallback: false };
+    });
+  }
+
+  /**
+   * Autocomplete over `edhrec_commanders_catalog` (top ~1,600 commanders/pairs)
+   * merged with `oracle_cards WHERE is_legal_commander = 1` fallback so users can
+   * find both popular commanders AND every legal Partner / Background / Doctor /
+   * Doctor's Companion for pair building.
+   */
+  searchCommandersCatalog(
+    query: string,
+    limit = 30,
+    options?: { pairRoles?: readonly PairRole[] },
+  ): CommanderCatalogCandidate[] {
+    if (!this.dbManager.hasCatalog()) {
+      return [];
+    }
+
+    const trimmed = query.trim();
+    const pairRoles = options?.pairRoles;
+    const hasPairRoleFilter = pairRoles !== undefined && pairRoles.length > 0;
+
+    return this.dbManager.withCatalogRead((driver) => {
+      const results: CommanderCatalogCandidate[] = [];
+      const seenSlugs = new Set<string>();
+
+      // 1. Primary source: edhrec_commanders_catalog (unless restricted strictly to pairRoles not in catalog)
+      if (!hasPairRoleFilter) {
+        const catalogRows = trimmed
+          ? driver.queryAll<CommanderCatalogRow>(
+              `SELECT
+                 e.slug, e.display_name, e.oracle_id, e.partner_oracle_id,
+                 e.color_identity, e.rank, e.num_decks,
+                 o.pair_role
+               FROM ${CATALOG_ALIAS}.edhrec_commanders_catalog e
+               LEFT JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = e.oracle_id
+               WHERE LOWER(e.display_name) LIKE ? OR e.slug LIKE ?
+               ORDER BY
+                 CASE WHEN LOWER(e.display_name) LIKE ? THEN 0 ELSE 1 END ASC,
+                 e.rank ASC
+               LIMIT ?`,
+              [
+                `%${trimmed.toLowerCase()}%`,
+                `%${trimmed.toLowerCase()}%`,
+                `${trimmed.toLowerCase()}%`,
+                limit,
+              ],
+            )
+          : driver.queryAll<CommanderCatalogRow>(
+              `SELECT
+                 e.slug, e.display_name, e.oracle_id, e.partner_oracle_id,
+                 e.color_identity, e.rank, e.num_decks,
+                 o.pair_role
+               FROM ${CATALOG_ALIAS}.edhrec_commanders_catalog e
+               LEFT JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = e.oracle_id
+               ORDER BY e.rank ASC
+               LIMIT ?`,
+              [limit],
+            );
+
+        for (const row of catalogRows) {
+          seenSlugs.add(row.slug);
+          results.push({
+            slug: row.slug,
+            displayName: row.display_name,
+            oracleId: row.oracle_id,
+            partnerOracleId: row.partner_oracle_id,
+            colorIdentity: row.color_identity,
+            rank: row.rank,
+            numDecks: row.num_decks,
+            pairRole: (row.pair_role as PairRole | null) ?? 'none',
+            source: 'edhrec_catalog',
+          });
+        }
+      }
+
+      // 2. Fallback / pair-role builder: oracle_cards WHERE is_legal_commander = 1
+      //    (also includes Backgrounds with pair_role = 'background' even if is_legal_commander=0/1)
+      const remaining = limit - results.length;
+      if (remaining > 0) {
+        const roleFilterSql = hasPairRoleFilter
+          ? `o.pair_role IN (${pairRoles.map(() => '?').join(', ')})`
+          : `(o.is_legal_commander = 1 OR o.pair_role != 'none')`;
+        const roleParams: string[] = hasPairRoleFilter ? [...pairRoles] : [];
+
+        let fallbackRows: OracleCardRow[];
+        const ftsQuery = trimmed ? buildFtsPrefixQuery(trimmed) : '';
+
+        if (ftsQuery) {
+          const normPrefix = `${normalizeCardName(trimmed)}%`;
+          fallbackRows = driver.queryAll<OracleCardRow>(
+            `SELECT o.*
+             FROM ${CATALOG_ALIAS}.oracle_cards_fts(?) f
+             JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.id = f.rowid
+             WHERE ${roleFilterSql}
+             ORDER BY
+               CASE WHEN o.name_norm LIKE ? THEN 0 ELSE 1 END ASC,
+               CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+               o.edhrec_rank ASC,
+               o.name ASC
+             LIMIT ?`,
+            [ftsQuery, ...roleParams, normPrefix, limit],
+          );
+        } else {
+          fallbackRows = driver.queryAll<OracleCardRow>(
+            `SELECT o.*
+             FROM ${CATALOG_ALIAS}.oracle_cards o
+             WHERE ${roleFilterSql}
+             ORDER BY
+               CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+               o.edhrec_rank ASC,
+               o.name ASC
+             LIMIT ?`,
+            [...roleParams, limit],
+          );
+        }
+
+        for (const row of fallbackRows) {
+          if (results.length >= limit) {
+            break;
+          }
+          if (seenSlugs.has(row.edhrec_slug)) {
+            continue;
+          }
+          seenSlugs.add(row.edhrec_slug);
+          results.push({
+            slug: row.edhrec_slug,
+            displayName: row.name,
+            oracleId: row.oracle_id,
+            partnerOracleId: null,
+            colorIdentity: row.color_identity,
+            rank: row.edhrec_rank,
+            numDecks: row.global_num_decks,
+            pairRole: (row.pair_role as PairRole) || 'none',
+            source: 'oracle_fallback',
+          });
+        }
+      }
+
+      return results;
+    });
+  }
+
+  /**
+   * Builds a synchronous `@manadrain/core` `CardLookupAdapter` over the attached
+   * read-only catalog for offline ManaBox / Moxfield / MTGA CSV batch resolution.
+   */
+  createCardLookupAdapter(): CardLookupAdapter {
+    return {
+      findByScryfallId: (scryfallId: string): ResolvedCardRecord | null => {
+        if (!this.dbManager.hasCatalog()) return null;
+        return this.dbManager.withCatalogRead((driver) => {
+          const row = driver.queryFirst<ResolvedLookupRow>(
+            `SELECT p.scryfall_id, p.oracle_id, o.name, p.set_code, p.collector_number, p.finishes_mask
+             FROM ${CATALOG_ALIAS}.printings p
+             JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = p.oracle_id
+             WHERE p.scryfall_id = ?`,
+            [scryfallId.trim().toLowerCase()],
+          );
+          if (!row) return null;
+          return {
+            scryfallId: row.scryfall_id,
+            oracleId: row.oracle_id,
+            name: row.name,
+            setCode: row.set_code,
+            collectorNumber: row.collector_number,
+            finishesMask: row.finishes_mask,
+          };
+        });
+      },
+
+      findBySetAndCollector: (
+        setCode: string,
+        collectorNorm: string,
+      ): ResolvedCardRecord | null => {
+        if (!this.dbManager.hasCatalog()) return null;
+        return this.dbManager.withCatalogRead((driver) => {
+          const row = driver.queryFirst<ResolvedLookupRow>(
+            `SELECT p.scryfall_id, p.oracle_id, o.name, p.set_code, p.collector_number, p.finishes_mask
+             FROM ${CATALOG_ALIAS}.printings p
+             JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = p.oracle_id
+             WHERE p.set_code = ? AND p.collector_norm = ?
+             ORDER BY p.released_at DESC
+             LIMIT 1`,
+            [setCode.trim().toLowerCase(), collectorNorm.trim().toLowerCase()],
+          );
+          if (!row) return null;
+          return {
+            scryfallId: row.scryfall_id,
+            oracleId: row.oracle_id,
+            name: row.name,
+            setCode: row.set_code,
+            collectorNumber: row.collector_number,
+            finishesMask: row.finishes_mask,
+          };
+        });
+      },
+
+      findByName: (nameNorm: string): ResolvedCardRecord | null => {
+        if (!this.dbManager.hasCatalog()) return null;
+        return this.dbManager.withCatalogRead((driver) => {
+          const row = driver.queryFirst<ResolvedLookupRow>(
+            `SELECT p.scryfall_id, p.oracle_id, o.name, p.set_code, p.collector_number, p.finishes_mask
+             FROM ${CATALOG_ALIAS}.oracle_cards o
+             JOIN ${CATALOG_ALIAS}.printings p ON p.scryfall_id = o.canonical_scryfall_id
+             WHERE o.name_norm = ?
+             LIMIT 1`,
+            [nameNorm],
+          );
+          if (!row) return null;
+          return {
+            scryfallId: row.scryfall_id,
+            oracleId: row.oracle_id,
+            name: row.name,
+            setCode: row.set_code,
+            collectorNumber: row.collector_number,
+            finishesMask: row.finishes_mask,
+          };
+        });
+      },
+    };
+  }
+}
