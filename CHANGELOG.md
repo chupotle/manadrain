@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/chupotle/manadrain/compare/v0.2.2...v0.2.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **mobile:** switch to full-card async OCR with bounding-box line extraction ([#10](https://github.com/chupotle/manadrain/issues/10)) ([13c4936](https://github.com/chupotle/manadrain/commit/13c49365016c1b1a8d7af596e40c59d9bb5b0b7d))
+
 ## [0.2.2](https://github.com/chupotle/manadrain/compare/v0.2.1...v0.2.2) (2026-12-22)
 
 
