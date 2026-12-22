@@ -627,12 +627,136 @@ export interface SelectPrintingResult {
   candidatePrintings: Printing[];
 }
 
-function sortByReleasedAtDesc(printings: readonly Printing[]): Printing[] {
-  return [...printings].sort((a, b) => {
-    const dateDiff = b.releasedAt.localeCompare(a.releasedAt);
-    if (dateDiff !== 0) return dateDiff;
-    return a.scryfallId.localeCompare(b.scryfallId);
-  });
+/**
+ * Special frame effects that indicate collector-booster / alt-art / promo treatments
+ * rather than standard regular base-set printings.
+ */
+const SPECIAL_FRAME_EFFECTS = new Set([
+  'extendedart',
+  'showcase',
+  'etched',
+  'inverted',
+  'shatteredglass',
+  'fullart',
+  'textless',
+]);
+
+/**
+ * Minimal printing fields required to deterministically rank standard regular
+ * printings ahead of expensive promo / serialized / borderless / extended-art variants.
+ * Shared by both `@manadrain/core` (`selectPrinting`) and `@manadrain/catalog-builder`
+ * (`isBetterCanonical`).
+ */
+export interface PrintingPreferenceInput {
+  scryfallId: string;
+  setCode?: string | null;
+  collectorNumber?: string | null;
+  collectorNorm?: string | null;
+  releasedAt: string;
+  finishesMask: number;
+  borderColor?: string | null;
+  frameEffects?: readonly string[] | null;
+  promoTypes?: readonly string[] | null;
+}
+
+function extractNumericCollectorNumber(
+  printing: Pick<PrintingPreferenceInput, 'collectorNumber' | 'collectorNorm'>,
+): number {
+  const raw = (printing.collectorNorm || printing.collectorNumber || '').trim();
+  const match = raw.match(/\d+/);
+  if (!match) return Number.POSITIVE_INFINITY;
+  const parsed = Number.parseInt(match[0], 10);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Scores how "standard / regular" a printing is (higher is strictly preferred as a default):
+ * 1. Non-promo (`promoTypes.length === 0`) strongly beats promo (`prerelease`, `serialized`,
+ *    `textured`, `boosterfun`, `promopack`, `judgegift`, `buyabox`, etc.); `serialized` ranks lowest.
+ * 2. Regular black border (`borderColor === 'black'`) beats `borderless` / `gold` / `silver` / `white`.
+ * 3. Standard frame (no `extendedart`, `showcase`, `etched`, `inverted`, `shatteredglass`,
+ *    `fullart`, `textless` in `frameEffects`) beats special frames.
+ * 4. Non-foil capable (`(finishesMask & 1) !== 0`) beats foil-only / etched-only variants.
+ */
+export function scoreRegularPrintingPreference(printing: PrintingPreferenceInput): number {
+  const promoTypes = (printing.promoTypes ?? [])
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const frameEffects = (printing.frameEffects ?? [])
+    .map((f) => f.trim().toLowerCase())
+    .filter(Boolean);
+  const borderColor = (printing.borderColor ?? 'black').trim().toLowerCase();
+
+  let score = 0;
+
+  // 1. Non-promo strongly beats promo (weights are strictly lexicographic: 1000 > 400 + 200 + 100)
+  if (promoTypes.length === 0) {
+    score += 1000;
+  } else if (promoTypes.includes('serialized')) {
+    score -= 1000;
+  }
+
+  // 2. Regular black border beats borderless / gold / silver / white
+  if (borderColor === 'black') {
+    score += 400;
+  }
+
+  // 3. Standard frame beats special frames
+  const hasSpecialFrame = frameEffects.some((effect) => SPECIAL_FRAME_EFFECTS.has(effect));
+  if (!hasSpecialFrame) {
+    score += 200;
+  }
+
+  // 4. Non-foil capable beats foil-only / etched-only variants
+  if ((printing.finishesMask & 1) !== 0) {
+    score += 100;
+  }
+
+  return score;
+}
+
+/**
+ * Deterministic comparator ordering standard regular printings first (`< 0` means `a` beats `b`):
+ * 1–4. `scoreRegularPrintingPreference` DESC (non-promo > black border > standard frame > nonfoil)
+ * 5.   Within the same set & tier: lowest numeric collector number ASC (`#57` beats `#402`)
+ * 6.   Most recent `releasedAt` DESC
+ * 7.   Same release date across sets: lowest numeric collector number ASC
+ * 8.   Final deterministic tie-breaker: `scryfallId` ASC
+ */
+export function compareRegularPrintingPreference(
+  a: PrintingPreferenceInput,
+  b: PrintingPreferenceInput,
+): number {
+  const scoreDiff = scoreRegularPrintingPreference(b) - scoreRegularPrintingPreference(a);
+  if (scoreDiff !== 0) return scoreDiff;
+
+  const setA = (a.setCode ?? '').trim().toLowerCase();
+  const setB = (b.setCode ?? '').trim().toLowerCase();
+  if (setA && setA === setB) {
+    const colDiff = extractNumericCollectorNumber(a) - extractNumericCollectorNumber(b);
+    if (colDiff !== 0) return colDiff;
+    const normA = (a.collectorNorm || a.collectorNumber || '').toLowerCase();
+    const normB = (b.collectorNorm || b.collectorNumber || '').toLowerCase();
+    const normDiff = normA.localeCompare(normB);
+    if (normDiff !== 0) return normDiff;
+  }
+
+  const dateDiff = b.releasedAt.localeCompare(a.releasedAt);
+  if (dateDiff !== 0) return dateDiff;
+
+  const colDiff = extractNumericCollectorNumber(a) - extractNumericCollectorNumber(b);
+  if (colDiff !== 0) return colDiff;
+
+  return a.scryfallId.localeCompare(b.scryfallId);
+}
+
+/**
+ * Returns a copy of `printings` ordered by `compareRegularPrintingPreference`.
+ */
+export function sortPrintingsByRegularPreference<T extends PrintingPreferenceInput>(
+  printings: readonly T[],
+): T[] {
+  return [...printings].sort(compareRegularPrintingPreference);
 }
 
 function pickPreferred(
@@ -640,11 +764,27 @@ function pickPreferred(
   canonicalScryfallId?: string | null,
 ): Printing | null {
   if (sortedPrintings.length === 0) return null;
+  const bestRegular = sortedPrintings[0]!;
+
   if (canonicalScryfallId) {
     const canonical = sortedPrintings.find((p) => p.scryfallId === canonicalScryfallId);
-    if (canonical) return canonical;
+    if (canonical) {
+      // Never honor a canonical printing that is a special/promo/borderless/foil-only variant
+      // when a regular standard printing exists, nor a higher collector-number variant in the same set
+      // (so existing catalog snapshots immediately benefit before tomorrow's rebuild).
+      const bestScore = scoreRegularPrintingPreference(bestRegular);
+      const canonicalScore = scoreRegularPrintingPreference(canonical);
+      const isHigherCollectorInSameSet =
+        canonical.setCode.toLowerCase() === bestRegular.setCode.toLowerCase() &&
+        extractNumericCollectorNumber(canonical) > extractNumericCollectorNumber(bestRegular);
+
+      if (canonicalScore >= bestScore && !isHigherCollectorInSameSet) {
+        return canonical;
+      }
+    }
   }
-  return sortedPrintings[0] ?? null;
+
+  return bestRegular;
 }
 
 /**
@@ -655,8 +795,9 @@ function pickPreferred(
  * 2. Partial `(setCode)` or `(collectorNorm)` match (combined with Set Lock if active)
  * 3. Active **Set Lock** (`setLockCodes`) filter
  * 4. Single-printing shortcut
- * 5. Fallback: `canonicalScryfallId` or most recent (`releasedAt DESC`) in **Quick Mode**,
- *    or `needsDisambiguation: true` (`matchSource: 'ambiguous'`) in **Strict Mode**.
+ * 5. Fallback: regular standard printing preference (honoring `canonicalScryfallId` only when
+ *    it is itself a regular standard printing) in **Quick Mode**, or `needsDisambiguation: true`
+ *    (`matchSource: 'ambiguous'`) in **Strict Mode**.
  */
 export function selectPrinting(
   printings: readonly Printing[],
@@ -680,7 +821,7 @@ export function selectPrinting(
 
   // 1. Exact (setCode, collectorNorm) match
   if (targetSet && targetCol) {
-    const exact = sortByReleasedAtDesc(
+    const exact = sortPrintingsByRegularPreference(
       printings.filter(
         (p) =>
           p.setCode.toLowerCase() === targetSet &&
@@ -708,7 +849,7 @@ export function selectPrinting(
 
   // 2. Partial collector strip matches (setCode only OR collectorNorm only)
   if (targetSet && !targetCol) {
-    const bySet = sortByReleasedAtDesc(
+    const bySet = sortPrintingsByRegularPreference(
       printings.filter((p) => p.setCode.toLowerCase() === targetSet),
     );
     if (bySet.length === 1) {
@@ -733,7 +874,7 @@ export function selectPrinting(
   if (!targetSet && targetCol) {
     // Prefer intersection with active Set Lock first
     if (setLockSet.size > 0) {
-      const lockedByCol = sortByReleasedAtDesc(
+      const lockedByCol = sortPrintingsByRegularPreference(
         printings.filter(
           (p) =>
             setLockSet.has(p.setCode.toLowerCase()) &&
@@ -759,7 +900,7 @@ export function selectPrinting(
       }
     }
 
-    const byCol = sortByReleasedAtDesc(
+    const byCol = sortPrintingsByRegularPreference(
       printings.filter(
         (p) => normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
       ),
@@ -776,7 +917,7 @@ export function selectPrinting(
 
   // 3. Active Set Lock filter
   if (setLockSet.size > 0) {
-    const locked = sortByReleasedAtDesc(
+    const locked = sortPrintingsByRegularPreference(
       printings.filter((p) => setLockSet.has(p.setCode.toLowerCase())),
     );
     if (locked.length === 1) {
@@ -808,8 +949,8 @@ export function selectPrinting(
     };
   }
 
-  // 5. Fallback: canonicalScryfallId or most recent (releasedAt DESC)
-  const sortedAll = sortByReleasedAtDesc(printings);
+  // 5. Fallback: regular standard printing preference (honoring regular canonicalScryfallId)
+  const sortedAll = sortPrintingsByRegularPreference(printings);
   const picked = pickPreferred(sortedAll, opts.canonicalScryfallId);
 
   if (quickMode) {

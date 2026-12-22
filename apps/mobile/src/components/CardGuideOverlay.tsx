@@ -6,28 +6,30 @@
  * misleading inner TITLE / SET sub-zones:
  * - Soft corner brackets as an optional visual framing cue
  * - Full-viewfinder-edge 180 ms border flash color-coded to the winning TriageBucket
- * - Compact non-intrusive status hint (live OCR feedback, focus lock, glare/blur, or latch)
+ *
+ * Status / latch micro-hints are rendered inside `ScannerHUD` in the bottom vertical
+ * flex stack cleanly above the 3-pill toast so they never overlap or clip on any screen.
  */
 
 import type { TriageBucket } from '@manadrain/core';
 import { useEffect, useRef } from 'react';
-import { Animated, StyleSheet, Text, View } from 'react-native';
+import { Animated, StyleSheet, View } from 'react-native';
 import {
   DEFAULT_CARD_GUIDE_RECT,
   type NormalizedCardRect,
 } from '../camera/nativeOcrPlugin';
-import { bucketTheme, colors, radius, spacing } from '../theme';
+import { bucketTheme, colors, radius } from '../theme';
 
 export interface CardGuideOverlayProps {
   /** Winning bucket for the latest scan (sets the 180ms flash border color). */
   flashBucket: TriageBucket | null;
   /** Monotonic counter incremented on every scan/re-evaluation to re-trigger the 180ms flash. */
   flashTrigger: number;
-  /** True when Stage 0 dedup latch is holding the current card. */
+  /** Retained for backwards prop compatibility; status pill now renders inside ScannerHUD. */
   isLatched?: boolean;
-  /** True when user double-tapped to lock focus. */
+  /** Retained for backwards prop compatibility; status pill now renders inside ScannerHUD. */
   focusLocked?: boolean;
-  /** Optional transient Stage 0 / live OCR status hint. */
+  /** Retained for backwards prop compatibility; status pill now renders inside ScannerHUD. */
   statusHint?: string | null;
   /** Optional detected card rect (retained for prop compatibility). */
   detectedCardRect?: NormalizedCardRect | null;
@@ -39,9 +41,6 @@ const CORNER_THICKNESS = 2.5;
 export function CardGuideOverlay({
   flashBucket,
   flashTrigger,
-  isLatched = false,
-  focusLocked = false,
-  statusHint = null,
   detectedCardRect = null,
 }: CardGuideOverlayProps) {
   const flashOpacity = useRef(new Animated.Value(0)).current;
@@ -69,16 +68,6 @@ export function CardGuideOverlay({
     height: `${activeRect.height * 100}%` as const,
   };
 
-  const hintTopPct = Math.min(84, (activeRect.y + activeRect.height) * 100 + 1.5);
-
-  const hintLabel = statusHint
-    ? statusHint
-    : focusLocked
-      ? 'FOCUS LOCKED · DOUBLE-TAP TO UNLOCK'
-      : isLatched
-        ? 'CARD LATCHED · TAP TO RESCAN'
-        : null;
-
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none">
       {/* Full-viewfinder-edge 180 ms Triage-Bucket Border Color Flash */}
@@ -99,22 +88,6 @@ export function CardGuideOverlay({
         <View style={[styles.corner, styles.cornerBL]} />
         <View style={[styles.corner, styles.cornerBR]} />
       </View>
-
-      {/* Subtle micro-hint pill */}
-      {hintLabel ? (
-        <View
-          style={[
-            styles.hintContainer,
-            { top: `${hintTopPct}%` },
-          ]}
-        >
-          <View style={styles.hintChip}>
-            <Text style={styles.hintText} numberOfLines={1}>
-              {hintLabel}
-            </Text>
-          </View>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -162,26 +135,5 @@ const styles = StyleSheet.create({
     borderBottomWidth: CORNER_THICKNESS,
     borderRightWidth: CORNER_THICKNESS,
     borderBottomRightRadius: radius.lg,
-  },
-  hintContainer: {
-    position: 'absolute',
-    left: spacing.md,
-    right: spacing.md,
-    alignItems: 'center',
-  },
-  hintChip: {
-    maxWidth: '92%',
-    backgroundColor: colors.overlay,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.pill,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-  },
-  hintText: {
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    color: colors.textSecondary,
   },
 });

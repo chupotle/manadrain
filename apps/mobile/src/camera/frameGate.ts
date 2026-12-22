@@ -399,3 +399,143 @@ export class CardDedupLatch {
     return true;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Native Multi-Attempt Motion-Wake Tracker (mirrors Kotlin & Swift plugins)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_LATCH_MOTION_SPIKE_THRESHOLD = 0.055;
+export const DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD = 0.045;
+export const DEFAULT_MOTION_WAKE_RETRY_PASSES = 3;
+
+export interface MotionWakeEvalInput {
+  isLatched: boolean;
+  latchedSignature: readonly number[] | null | undefined;
+  currSignature: readonly number[];
+  wakeOcrDelta?: number;
+  pendingRefine?: boolean;
+}
+
+export interface MotionWakeEvalResult {
+  motionDelta: number;
+  latchedChanged: boolean;
+  wakeFromMotionSettled: boolean;
+  wakeFromSigDelta: boolean;
+  latchedIdle: boolean;
+  motionWakeRetriesRemaining: number;
+}
+
+function signaturesDiffer(
+  a: readonly number[] | null | undefined,
+  b: readonly number[] | null | undefined,
+): boolean {
+  if (!a && !b) return false;
+  if (!a || !b || a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs((a[i] ?? 0) - (b[i] ?? 0)) > 1e-4) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure-TS mirror of the native Android/iOS `motionWakeRetriesRemaining` state machine.
+ *
+ * When a card swap spikes frame motion (`>= 0.055`) while latched, arms up to
+ * `maxRetries` (default `3`) consecutive steady async OCR passes (`motion < 0.045`),
+ * automatically resetting to `0` as soon as `latchedSignature` changes from a newly
+ * committed card — preventing 1 blurry settling frame from leaving the scanner stuck
+ * on a previous similar-color card.
+ */
+export class NativeMotionWakeTracker {
+  private readonly spikeThreshold: number;
+  private readonly settledThreshold: number;
+  private readonly maxRetries: number;
+
+  private prevLumaSignature: number[] | null = null;
+  private prevIsLatched = false;
+  private prevLatchedSignature: number[] | null = null;
+  private motionWakeRetriesRemaining = 0;
+
+  constructor(options?: {
+    spikeThreshold?: number;
+    settledThreshold?: number;
+    maxRetries?: number;
+  }) {
+    this.spikeThreshold = options?.spikeThreshold ?? DEFAULT_LATCH_MOTION_SPIKE_THRESHOLD;
+    this.settledThreshold = options?.settledThreshold ?? DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD;
+    this.maxRetries = Math.max(1, options?.maxRetries ?? DEFAULT_MOTION_WAKE_RETRY_PASSES);
+  }
+
+  evaluateFrame(input: MotionWakeEvalInput): MotionWakeEvalResult {
+    const wakeOcrDelta = input.wakeOcrDelta ?? DEFAULT_WAKE_OCR_DELTA;
+    const motionDelta = computeSignatureDelta(this.prevLumaSignature, input.currSignature);
+    if (input.currSignature.length > 0) {
+      this.prevLumaSignature = [...input.currSignature];
+    }
+
+    const normalizedLatchedSig =
+      input.isLatched && input.latchedSignature && input.latchedSignature.length > 0
+        ? input.latchedSignature
+        : null;
+
+    const latchedChanged =
+      input.isLatched !== this.prevIsLatched ||
+      (input.isLatched && signaturesDiffer(this.prevLatchedSignature, normalizedLatchedSig));
+
+    if (!input.isLatched || latchedChanged) {
+      this.motionWakeRetriesRemaining = 0;
+    }
+    this.prevIsLatched = input.isLatched;
+    this.prevLatchedSignature = normalizedLatchedSig ? [...normalizedLatchedSig] : null;
+
+    if (input.isLatched && motionDelta >= this.spikeThreshold) {
+      this.motionWakeRetriesRemaining = this.maxRetries;
+    }
+
+    const wakeFromMotionSettled =
+      input.isLatched &&
+      this.motionWakeRetriesRemaining > 0 &&
+      motionDelta < this.settledThreshold;
+
+    const wakeFromSigDelta =
+      input.isLatched &&
+      normalizedLatchedSig !== null &&
+      input.currSignature.length > 0 &&
+      computeSignatureDelta(normalizedLatchedSig, input.currSignature) >= wakeOcrDelta;
+
+    const latchedIdle =
+      input.isLatched &&
+      !input.pendingRefine &&
+      !wakeFromMotionSettled &&
+      !wakeFromSigDelta;
+
+    return {
+      motionDelta,
+      latchedChanged,
+      wakeFromMotionSettled,
+      wakeFromSigDelta,
+      latchedIdle,
+      motionWakeRetriesRemaining: this.motionWakeRetriesRemaining,
+    };
+  }
+
+  /** Called when an async OCR pass is actually launched on a steady frame. */
+  consumeRetryOnLaunch(wakeFromMotionSettled: boolean): void {
+    if (wakeFromMotionSettled && this.motionWakeRetriesRemaining > 0) {
+      this.motionWakeRetriesRemaining -= 1;
+    }
+  }
+
+  getRetriesRemaining(): number {
+    return this.motionWakeRetriesRemaining;
+  }
+
+  reset(): void {
+    this.prevLumaSignature = null;
+    this.prevIsLatched = false;
+    this.prevLatchedSignature = null;
+    this.motionWakeRetriesRemaining = 0;
+  }
+}

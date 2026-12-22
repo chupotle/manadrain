@@ -29,6 +29,12 @@ export interface ScannerHUDProps {
   topOffset?: number;
   /** Bottom offset above the QuickActionPill & tab bar. */
   toastBottomOffset?: number;
+  /** True when Stage 0 dedup latch is holding the current card. */
+  isLatched?: boolean;
+  /** True when user double-tapped to lock focus. */
+  focusLocked?: boolean;
+  /** Optional transient Stage 0 / live OCR status hint. */
+  statusHint?: string | null;
 }
 
 const PROVIDER_SHORT: Record<PricingProvider, string> = {
@@ -123,6 +129,9 @@ export function ScannerHUD({
   onOpenBuckets,
   topOffset = 12,
   toastBottomOffset = 82,
+  isLatched = false,
+  focusLocked = false,
+  statusHint = null,
 }: ScannerHUDProps) {
   const machine = useScanSessionStore((s) => s.machine);
   const sessionTotal = useScanSessionStore((s) => s.sessionTotal);
@@ -135,6 +144,14 @@ export function ScannerHUD({
   const focusedItem: ScanStateItem | null = machine.focusedKey
     ? (machine.itemsByKey[machine.focusedKey] ?? null)
     : null;
+
+  const hintLabel = statusHint
+    ? statusHint
+    : focusLocked
+      ? 'FOCUS LOCKED · DOUBLE-TAP TO UNLOCK'
+      : isLatched
+        ? 'CARD LATCHED · TAP TO RESCAN'
+        : null;
 
   const buckets = groupScanItemsByBucket(machine);
   const totalCopies = Object.values(machine.itemsByKey).reduce(
@@ -176,11 +193,13 @@ export function ScannerHUD({
           accessibilityLabel="Open session triage buckets"
         >
           <View style={styles.sessionTopRow}>
-            <Text style={styles.sessionTotalText}>
+            <Text style={styles.sessionTotalText} numberOfLines={1}>
               {formatCurrency(sessionTotal.totalCents, currency)}
             </Text>
             <View style={styles.countBadge}>
-              <Text style={styles.countBadgeText}>{totalCopies}</Text>
+              <Text style={styles.countBadgeText} numberOfLines={1}>
+                {totalCopies}
+              </Text>
             </View>
             <Ionicons name="chevron-up" size={14} color={colors.textSecondary} />
           </View>
@@ -189,13 +208,20 @@ export function ScannerHUD({
             {bucketCounts.map((b) => (
               <View key={b.key} style={styles.bucketMiniStat}>
                 <View style={[styles.bucketDot, { backgroundColor: b.color }]} />
-                <Text style={styles.bucketMiniText}>{b.count}</Text>
+                <Text style={styles.bucketMiniText} numberOfLines={1}>
+                  {b.count}
+                </Text>
               </View>
             ))}
           </View>
 
           {excludeBulkFromTotal ? (
-            <Text style={styles.bulkCutoffLabel}>
+            <Text
+              style={styles.bulkCutoffLabel}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+            >
               Bulk &lt;{formatCurrency(bulkCutoffCents, currency)} excl
               {sessionTotal.excludedItemCount > 0
                 ? ` (${sessionTotal.excludedItemCount})`
@@ -210,7 +236,12 @@ export function ScannerHUD({
             {setLockCodes.length > 0 ? (
               <View style={styles.lockPill}>
                 <Ionicons name="lock-closed" size={10} color={colors.accent} />
-                <Text style={styles.lockPillText}>
+                <Text
+                  style={styles.lockPillText}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.8}
+                >
                   SET {setLockCodes.map((c) => c.toUpperCase()).join(',')}
                 </Text>
               </View>
@@ -218,7 +249,10 @@ export function ScannerHUD({
             {machine.foilLock ? (
               <View style={[styles.lockPill, styles.foilLockPill]}>
                 <Ionicons name="sparkles" size={10} color={colors.pillGold} />
-                <Text style={[styles.lockPillText, { color: colors.pillGold }]}>
+                <Text
+                  style={[styles.lockPillText, { color: colors.pillGold }]}
+                  numberOfLines={1}
+                >
                   FOIL LOCK
                 </Text>
               </View>
@@ -227,72 +261,93 @@ export function ScannerHUD({
         ) : null}
       </View>
 
-      {/* Fixed-Slot 3-Pill Glanceable Toast + Pile Badge */}
-      {focusedItem ? (
+      {/* Bottom vertical stack: Status/Latch Micro-Pill cleanly above Fixed-Slot 3-Pill Toast */}
+      {(hintLabel || focusedItem) ? (
         <View style={[styles.toastWrap, { bottom: toastBottomOffset }]} pointerEvents="box-none">
-          <View style={styles.toastCard}>
-            <View style={styles.toastHeaderRow}>
-              <Text style={styles.cardNameText} numberOfLines={1}>
-                {focusedItem.cardName}
-              </Text>
-              <View style={styles.badgeGroup}>
-                {focusedItem.evaluation.isComboHit ? (
-                  <View style={styles.comboPill}>
-                    <Text style={styles.comboPillText}>COMBO</Text>
-                  </View>
-                ) : null}
-                <View
-                  style={[
-                    styles.pileBadge,
-                    {
-                      backgroundColor: bucketTheme[focusedItem.triageBucket].bg,
-                      borderColor: bucketTheme[focusedItem.triageBucket].color,
-                    },
-                  ]}
+          {hintLabel ? (
+            <View style={styles.statusHintWrap} pointerEvents="none">
+              <View style={styles.statusHintChip}>
+                <Text
+                  style={styles.statusHintText}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.78}
                 >
-                  <Text
-                    style={[
-                      styles.pileBadgeText,
-                      { color: bucketTheme[focusedItem.triageBucket].color },
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {formatPileBadgeText(focusedItem)}
-                  </Text>
-                </View>
+                  {hintLabel}
+                </Text>
               </View>
             </View>
+          ) : null}
 
-            {/* Consistent left-to-right 3-slot pill strip */}
-            <View style={styles.threePillRow}>
-              {[buildSlot1(focusedItem), buildSlot2(focusedItem), buildSlot3(focusedItem)].map(
-                (slot, idx) => {
-                  const palette = badgeToneColors[slot.tone];
-                  return (
-                    <View
-                      key={idx}
-                      style={[
-                        styles.signalPill,
-                        {
-                          backgroundColor: palette.bg,
-                          borderColor: palette.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[styles.signalPillText, { color: palette.text }]}
-                        numberOfLines={1}
-                        adjustsFontSizeToFit
-                        minimumFontScale={0.8}
-                      >
-                        {slot.text}
+          {focusedItem ? (
+            <View style={styles.toastCard}>
+              <View style={styles.toastHeaderRow}>
+                <Text style={styles.cardNameText} numberOfLines={1}>
+                  {focusedItem.cardName}
+                </Text>
+                <View style={styles.badgeGroup}>
+                  {focusedItem.evaluation.isComboHit ? (
+                    <View style={styles.comboPill}>
+                      <Text style={styles.comboPillText} numberOfLines={1}>
+                        COMBO
                       </Text>
                     </View>
-                  );
-                },
-              )}
+                  ) : null}
+                  <View
+                    style={[
+                      styles.pileBadge,
+                      {
+                        backgroundColor: bucketTheme[focusedItem.triageBucket].bg,
+                        borderColor: bucketTheme[focusedItem.triageBucket].color,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.pileBadgeText,
+                        { color: bucketTheme[focusedItem.triageBucket].color },
+                      ]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.8}
+                    >
+                      {formatPileBadgeText(focusedItem)}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+
+              {/* Consistent left-to-right 3-slot pill strip */}
+              <View style={styles.threePillRow}>
+                {[buildSlot1(focusedItem), buildSlot2(focusedItem), buildSlot3(focusedItem)].map(
+                  (slot, idx) => {
+                    const palette = badgeToneColors[slot.tone];
+                    return (
+                      <View
+                        key={idx}
+                        style={[
+                          styles.signalPill,
+                          {
+                            backgroundColor: palette.bg,
+                            borderColor: palette.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.signalPillText, { color: palette.text }]}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.75}
+                        >
+                          {slot.text}
+                        </Text>
+                      </View>
+                    );
+                  },
+                )}
+              </View>
             </View>
-          </View>
+          ) : null}
         </View>
       ) : null}
     </>
@@ -378,6 +433,8 @@ const styles = StyleSheet.create({
   lockPill: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 1,
+    maxWidth: '100%',
     gap: 4,
     backgroundColor: colors.overlay,
     borderWidth: 1,
@@ -390,6 +447,7 @@ const styles = StyleSheet.create({
     borderColor: colors.pillGold,
   },
   lockPillText: {
+    flexShrink: 1,
     fontSize: 10,
     fontWeight: '700',
     color: colors.accent,
@@ -399,7 +457,27 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: spacing.md,
     right: spacing.md,
-    zIndex: 18,
+    gap: 8,
+    zIndex: 19,
+  },
+  statusHintWrap: {
+    alignItems: 'center',
+    width: '100%',
+  },
+  statusHintChip: {
+    maxWidth: '96%',
+    backgroundColor: colors.overlay,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.pill,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+  },
+  statusHintText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    color: colors.textSecondary,
   },
   toastCard: {
     backgroundColor: colors.overlayStrong,
@@ -418,6 +496,7 @@ const styles = StyleSheet.create({
   },
   cardNameText: {
     flex: 1,
+    minWidth: 0,
     fontSize: 15,
     fontWeight: '700',
     color: colors.textPrimary,
@@ -425,9 +504,12 @@ const styles = StyleSheet.create({
   badgeGroup: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 1,
+    maxWidth: '54%',
     gap: 6,
   },
   comboPill: {
+    flexShrink: 0,
     backgroundColor: colors.pillGoldBg,
     borderWidth: 1,
     borderColor: colors.pillGold,
@@ -442,6 +524,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.6,
   },
   pileBadge: {
+    flexShrink: 1,
     borderWidth: 1,
     borderRadius: radius.sm,
     paddingHorizontal: 8,
@@ -459,9 +542,10 @@ const styles = StyleSheet.create({
   },
   signalPill: {
     flex: 1,
+    minWidth: 0,
     borderWidth: 1,
     borderRadius: radius.pill,
-    paddingHorizontal: 8,
+    paddingHorizontal: 6,
     paddingVertical: 5,
     alignItems: 'center',
     justifyContent: 'center',

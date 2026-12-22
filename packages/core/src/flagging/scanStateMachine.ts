@@ -544,6 +544,44 @@ export function scanStateReducer(
           signals: updatedSignals,
           evaluation,
         };
+      } else if (action.splitSingleCopy && existing.quantity > 1) {
+        nextItemsByKey[targetKey] = {
+          ...existing,
+          quantity: existing.quantity - 1,
+        };
+        const destExisting = state.itemsByKey[destKey];
+        if (destExisting) {
+          nextItemsByKey[destKey] = {
+            ...destExisting,
+            quantity: destExisting.quantity + 1,
+            setCode: action.setCode,
+            collectorNumber: action.collectorNumber,
+            finishesMask: action.finishesMask,
+            priceCents: evaluation.evaluatedPriceCents,
+            triageBucket: evaluation.bucket,
+            winningRuleId: evaluation.winningRuleId,
+            signals: updatedSignals,
+            evaluation,
+          };
+        } else {
+          nextItemsByKey[destKey] = {
+            ...existing,
+            key: destKey,
+            scryfallId: action.scryfallId,
+            setCode: action.setCode,
+            collectorNumber: action.collectorNumber,
+            finish: nextFinish,
+            finishesMask: action.finishesMask,
+            language: nextLanguage,
+            quantity: 1,
+            priceCents: evaluation.evaluatedPriceCents,
+            triageBucket: evaluation.bucket,
+            winningRuleId: evaluation.winningRuleId,
+            signals: updatedSignals,
+            evaluation,
+          };
+          nextOrder = [...state.itemOrder, destKey];
+        }
       } else {
         delete nextItemsByKey[targetKey];
         const destExisting = state.itemsByKey[destKey];
@@ -592,7 +630,7 @@ export function scanStateReducer(
         itemsByKey: nextItemsByKey,
         itemOrder: nextOrder,
         focusedKey: destKey,
-        clearDedupLatch: true,
+        clearDedupLatch: action.preserveDedupLatch ? state.clearDedupLatch : true,
         lastCue: {
           itemKey: destKey,
           audioCue: evaluation.audioCue,

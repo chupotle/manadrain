@@ -16,6 +16,7 @@ import {
   getScanItems,
   groupScanItemsByBucket,
   scanStateReducer,
+  selectPrinting,
   type CardPrice,
   type Finish,
   type FlagSignals,
@@ -59,6 +60,13 @@ export interface ScanCardInput {
   liveMatch?: LiveScanMatch;
 }
 
+export interface ChangePrintingOptions {
+  /** Keep Stage 0 dedup latch active (used for progressive collector-strip refinement). */
+  preserveDedupLatch?: boolean;
+  /** When true and existing quantity > 1, refine only 1 newly scanned copy instead of migrating the whole stack. */
+  splitSingleCopy?: boolean;
+}
+
 export interface ScanSessionStoreState {
   session: PersistedScanSession | null;
   machine: ScanSessionState;
@@ -76,6 +84,7 @@ export interface ScanSessionStoreState {
     scryfallId: string,
     itemKey?: string,
     language?: string,
+    options?: ChangePrintingOptions,
   ) => ScanStateItem | null;
   selectItem: (itemKey: string | null) => void;
   removeItem: (itemKey: string) => void;
@@ -334,18 +343,14 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
           : null;
 
       if (!printing && oracle) {
-        // Honor Set Lock if active, else canonical printing, else newest printing
+        // Honor Set Lock & regular-printing preference (never default to promo/borderless/extended-art)
         const allPrintings = catalogQueries.findPrintingsForOracle(oracle.oracleId);
-        const setLocks = get().setLockCodes;
-        if (setLocks.length > 0) {
-          printing = allPrintings.find((p) => setLocks.includes(p.setCode)) ?? null;
-        }
-        if (!printing) {
-          printing =
-            allPrintings.find((p) => p.scryfallId === oracle!.canonicalScryfallId) ??
-            allPrintings[0] ??
-            null;
-        }
+        printing =
+          selectPrinting(allPrintings, {
+            setLockCodes: get().setLockCodes,
+            canonicalScryfallId: oracle.canonicalScryfallId,
+            quickMode: true,
+          }).printing ?? null;
       }
     }
 
@@ -490,7 +495,7 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       : null;
   },
 
-  changePrinting: (scryfallId, itemKey, language) => {
+  changePrinting: (scryfallId, itemKey, language, options) => {
     const { session, machine } = get();
     if (!session) return null;
 
@@ -530,6 +535,8 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
         finishesMask: printing.finishesMask,
         language,
         updatedSignals,
+        preserveDedupLatch: options?.preserveDedupLatch,
+        splitSingleCopy: options?.splitSingleCopy,
       },
       { preset: settings.getActivePreset(), priceMetric: settings.priceMetric },
     );

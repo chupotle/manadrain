@@ -7,6 +7,7 @@ import {
   normalizeTitleForMatch,
   parseCollectorStrip,
   rankTitleCandidates,
+  scoreRegularPrintingPreference,
   selectPrinting,
   stripTrailingManaCost,
 } from '../src/matching/index.js';
@@ -638,5 +639,151 @@ describe('selectPrinting', () => {
     expect(strictRes.candidatePrintings).toHaveLength(4);
     // Still suggests canonical printing as default preview selection
     expect(strictRes.printing?.scryfallId).toBe('p-wot-25');
+  });
+
+  it('prefers regular black-border base-set #57 over same-date Extended Art #402, Borderless, Showcase, Foil-Only, and Serialized Promo variants even when canonicalScryfallId pointed to a promo/variant', () => {
+    const serialized = makePrinting({
+      scryfallId: '00000001-serialized', // lowest UUID would have won under old random UUID tie-break!
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '510',
+      releasedAt: '2026-06-15',
+      finishesMask: 2, // foil-only
+      borderColor: 'borderless',
+      frameEffects: ['showcase'],
+      promoTypes: ['serialized', 'boosterfun'],
+    });
+    const borderlessPromo = makePrinting({
+      scryfallId: '00000002-borderless',
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '450',
+      releasedAt: '2026-06-15',
+      finishesMask: 3,
+      borderColor: 'borderless',
+      frameEffects: [],
+      promoTypes: ['boosterfun'],
+    });
+    const showcase = makePrinting({
+      scryfallId: '00000003-showcase',
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '380',
+      releasedAt: '2026-06-15',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: ['showcase'],
+      promoTypes: [],
+    });
+    const extendedArt = makePrinting({
+      scryfallId: '00000004-extendedart',
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '402',
+      releasedAt: '2026-06-15',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: ['extendedart'],
+      promoTypes: [],
+    });
+    const foilOnlyRegular = makePrinting({
+      scryfallId: '00000005-foilonly',
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '57★',
+      releasedAt: '2026-06-15',
+      finishesMask: 2,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+    const collectorNumberVariant = makePrinting({
+      scryfallId: '00000006-highcol',
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '402',
+      releasedAt: '2026-06-15',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+    const regularBase = makePrinting({
+      scryfallId: 'ffffffff-regular-57', // highest UUID — MUST still win!
+      oracleId: 'oracle-agent-coulson',
+      setCode: 'msh',
+      collectorNumber: '57',
+      releasedAt: '2026-06-15',
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+    });
+
+    // Strict lexicographic score ordering
+    expect(scoreRegularPrintingPreference(regularBase)).toBeGreaterThan(
+      scoreRegularPrintingPreference(foilOnlyRegular),
+    );
+    expect(scoreRegularPrintingPreference(foilOnlyRegular)).toBeGreaterThan(
+      scoreRegularPrintingPreference(extendedArt),
+    );
+    expect(scoreRegularPrintingPreference(extendedArt)).toBeGreaterThan(
+      scoreRegularPrintingPreference(borderlessPromo),
+    );
+    expect(scoreRegularPrintingPreference(borderlessPromo)).toBeGreaterThan(
+      scoreRegularPrintingPreference(serialized),
+    );
+
+    const allVariants = [
+      serialized,
+      borderlessPromo,
+      showcase,
+      extendedArt,
+      foilOnlyRegular,
+      collectorNumberVariant,
+      regularBase,
+    ];
+
+    // Even when an existing snapshot's canonicalScryfallId pointed to Serialized, Extended Art,
+    // or a higher collector-number variant in the same set, selectPrinting MUST pick regular #57!
+    for (const staleCanonical of [
+      serialized.scryfallId,
+      borderlessPromo.scryfallId,
+      showcase.scryfallId,
+      extendedArt.scryfallId,
+      collectorNumberVariant.scryfallId,
+      null,
+    ]) {
+      const res = selectPrinting(allVariants, {
+        canonicalScryfallId: staleCanonical,
+        quickMode: true,
+      });
+      expect(res.printing?.scryfallId).toBe(regularBase.scryfallId);
+      expect(res.matchSource).toBe('canonical_fallback');
+    }
+
+    // Set-only and Set-Lock fallbacks also pick regular #57
+    const setOnly = selectPrinting(allVariants, {
+      setCode: 'msh',
+      canonicalScryfallId: extendedArt.scryfallId,
+      quickMode: true,
+    });
+    expect(setOnly.printing?.scryfallId).toBe(regularBase.scryfallId);
+
+    const setLock = selectPrinting(allVariants, {
+      setLockCodes: ['msh'],
+      canonicalScryfallId: serialized.scryfallId,
+      quickMode: true,
+    });
+    expect(setLock.printing?.scryfallId).toBe(regularBase.scryfallId);
+
+    // Exact (setCode, collectorNorm) match still selects Extended Art #402 when explicitly read!
+    const exactExtended = selectPrinting([regularBase, extendedArt], {
+      setCode: 'msh',
+      collectorNorm: '0402',
+      quickMode: true,
+    });
+    expect(exactExtended.printing?.scryfallId).toBe(extendedArt.scryfallId);
+    expect(exactExtended.matchSource).toBe('exact_printing');
   });
 });

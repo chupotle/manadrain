@@ -38,15 +38,18 @@ import kotlin.math.sqrt
  *   `lumaSignature`, and 4x4 top-quartile tile `sharpness` across the full frame (`0.05..0.95`).
  * - Top-3-tile Laplacian variance ensures a sharp card in ANY corner or partially in frame
  *   passes sharpness even when 70%+ of the frame is a smooth white chute/desk background!
- * - Tracks native motion (`1 - Pearson`) and `sawMotionSinceLatch` for zero-tap stack scanning.
+ * - Tracks native motion (`1 - Pearson`) and `motionWakeRetriesRemaining` (3 steady retries)
+ *   for zero-tap stack scanning without getting stuck on 1 blurry settling frame.
  *
  * Stage 1 (100% non-blocking async ML Kit on background executor — ZERO `Tasks.await`):
- * - Task A: Full upright frame (`x = 0..1, y = 0..1`, `maxTargetWidth = 640`, normal polarity)
- *   extracts up to 8 top-to-bottom `candidateLines` + `titleText` + any collector lines
- *   anywhere in the frame (no vertical/horizontal cutoff!).
- * - Task B: Generous dark-inverted lower half (`x = 0..1, y = 0.45..1.0`, `maxTargetWidth = 640`,
- *   ALWAYS inverted `255 - v` + soft contrast stretch + 2x upscale if narrow) reads white-on-black
- *   collector strips (`C 0103 MKM·EN`, `R 0184 SOS·EN`, etc.) at any stack height or horizontal offset.
+ * - Task A: Full upright frame (`x = 0..1, y = 0..1`, `maxTargetWidth = 640`, normal polarity,
+ *   4x3 local-band contrast stretch) extracts up to 8 top-to-bottom `candidateLines` + `titleText`
+ *   + any collector lines anywhere in the frame, keeping smoky/extended-art title bars sharp even
+ *   against bright white chute walls.
+ * - Task B: Sharper high-res bottom-left dark-inverted collector crop (`x = 0..0.65, y = 0.58..0.98`,
+ *   `maxTargetWidth = 640`, ALWAYS inverted `255 - v` + up to 2x bilinear upscale + local contrast
+ *   stretch) gives tiny white-on-black collector codes (`R 0402 / MSH · EN`, `C 0103 / MKM · EN`)
+ *   ~2x more pixels per glyph.
  * - Dark borderless title fallback: if Task A finds no candidate lines (e.g. `Warleader's Call`
  *   white text on dark art), runs a fast async inverted pass over the upper 60% derived from Task A's
  *   bitmap on the background executor before publishing `completedOcr`.
@@ -61,7 +64,7 @@ class ManadrainOcrFrameProcessorPlugin(
   companion object {
     private const val LATCH_MOTION_SPIKE_THRESHOLD = 0.055
     private const val LATCH_SETTLED_MOTION_THRESHOLD = 0.045
-    private const val NARROW_COLLECTOR_UPSCALE_CUTOFF = 360
+    private const val MOTION_WAKE_RETRY_PASSES = 3
     private const val ZSCORE_MIN_STD = 2.0
     private const val MAX_CANDIDATE_LINES = 8
     private const val DEFAULT_FALLBACK_CONFIDENCE = 0.95
@@ -69,7 +72,7 @@ class ManadrainOcrFrameProcessorPlugin(
 
     private val FULL_FRAME_STATS_RECT = NormalizedRect(0.05, 0.05, 0.90, 0.90)
     private val FULL_FRAME_OCR_RECT = NormalizedRect(0.0, 0.0, 1.0, 1.0)
-    private val LOWER_COLLECTOR_OCR_RECT = NormalizedRect(0.0, 0.45, 1.0, 0.55)
+    private val LOWER_COLLECTOR_OCR_RECT = NormalizedRect(0.0, 0.58, 0.65, 0.40)
 
     private val KNOWN_LANG_PATTERN =
       "(?:EN|JP|JA|DE|FR|IT|ES|SP|PT|KO|KR|RU|CS|CT|ZHS|ZHT|PH)"
@@ -146,7 +149,7 @@ class ManadrainOcrFrameProcessorPlugin(
   private var prevLatchedSignature: List<Double>? = null
 
   @Volatile
-  private var sawMotionSinceLatch: Boolean = false
+  private var motionWakeRetriesRemaining: Int = 0
 
   private data class NormalizedRect(
     val x: Double,
@@ -251,6 +254,7 @@ class ManadrainOcrFrameProcessorPlugin(
     val enhanceContrast = readBoolean(params, "enhanceContrast", true)
     val isLatched = readBoolean(params, "isLatched", false)
     val wakeOcrDelta = readDouble(params, "wakeOcrDelta", 0.07)
+    val pendingRefine = readBoolean(params, "pendingRefine", false)
     val latchedSignature = readDoubleList(params, "latchedSignature")
 
     // 2. Stage 0: Full-frame (`0.05..0.95`) Y-plane stats with 4x4 top-quartile tile sharpness
@@ -271,22 +275,22 @@ class ManadrainOcrFrameProcessorPlugin(
       prevLumaSignature = stats.lumaSignature
     }
 
-    // Track zero-tap stack-scanning wake state (`sawMotionSinceLatch`)
+    // Track zero-tap stack-scanning wake state (`motionWakeRetriesRemaining = 3`)
     val latchedChanged =
       (isLatched != prevIsLatched) ||
         (isLatched && signaturesDiffer(prevLatchedSignature, latchedSignature))
     if (!isLatched || latchedChanged) {
-      sawMotionSinceLatch = false
+      motionWakeRetriesRemaining = 0
     }
     prevIsLatched = isLatched
     prevLatchedSignature = if (isLatched && latchedSignature != null) latchedSignature else null
 
     if (isLatched && motionDelta >= LATCH_MOTION_SPIKE_THRESHOLD) {
-      sawMotionSinceLatch = true
+      motionWakeRetriesRemaining = MOTION_WAKE_RETRY_PASSES
     }
 
     val wakeFromMotionSettled =
-      isLatched && sawMotionSinceLatch && motionDelta < LATCH_SETTLED_MOTION_THRESHOLD
+      isLatched && motionWakeRetriesRemaining > 0 && motionDelta < LATCH_SETTLED_MOTION_THRESHOLD
     val wakeFromSigDelta =
       isLatched &&
         latchedSignature != null &&
@@ -294,7 +298,7 @@ class ManadrainOcrFrameProcessorPlugin(
         stats.lumaSignature.isNotEmpty() &&
         computeSignatureDelta(latchedSignature, stats.lumaSignature) >= wakeOcrDelta
 
-    val latchedIdle = isLatched && !wakeFromMotionSettled && !wakeFromSigDelta
+    val latchedIdle = isLatched && !pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
     val gatesPass =
       !skipOcrIfGated ||
@@ -303,10 +307,12 @@ class ManadrainOcrFrameProcessorPlugin(
           stats.sharpness >= minSharpness &&
           stats.glareRatio <= maxGlareRatio)
 
-    // 3. Launch non-blocking async dual-pass ML Kit OCR (Task A full frame + Task B inverted lower half)
+    // 3. Launch non-blocking async dual-pass ML Kit OCR (Task A full frame + Task B inverted bottom-left)
     if (runOcr && !latchedIdle && gatesPass && !ocrInFlight.get()) {
       if (ocrInFlight.compareAndSet(false, true)) {
-        sawMotionSinceLatch = false
+        if (wakeFromMotionSettled && motionWakeRetriesRemaining > 0) {
+          motionWakeRetriesRemaining -= 1
+        }
 
         var fullFrameBitmap: Bitmap? = null
         var collectorBitmap: Bitmap? = null
@@ -326,7 +332,9 @@ class ManadrainOcrFrameProcessorPlugin(
             maxTargetWidth = 640,
             enhanceContrast = enhanceContrast,
             forceInvert = false,
-            upscaleIfNarrow = false
+            upscaleIfNarrow = false,
+            bandRows = 4,
+            bandCols = 3
           )
 
           collectorBitmap = cropUprightGrayscaleBitmap(
@@ -342,7 +350,9 @@ class ManadrainOcrFrameProcessorPlugin(
             maxTargetWidth = 640,
             enhanceContrast = enhanceContrast,
             forceInvert = true,
-            upscaleIfNarrow = true
+            upscaleIfNarrow = true,
+            bandRows = 2,
+            bandCols = 2
           )
 
           var fullTask: Task<Text>? = null
@@ -1190,8 +1200,9 @@ class ManadrainOcrFrameProcessorPlugin(
 
   /**
    * Crops a single upright ROI directly from the Y-plane into a compact grayscale `Bitmap`
-   * with optional bilinear upscale, optional forced polarity inversion (`255 - v`),
-   * and soft 4th–96th percentile contrast stretch.
+   * with optional up-to-2x bilinear upscale, optional forced polarity inversion (`255 - v`),
+   * and fast bilinearly-interpolated local/band percentile contrast stretch so bright white
+   * chute margins never crush contrast on smoky/extended-art title bars or tiny collector codes.
    */
   private fun cropUprightGrayscaleBitmap(
     yBuffer: ByteBuffer,
@@ -1206,7 +1217,9 @@ class ManadrainOcrFrameProcessorPlugin(
     maxTargetWidth: Int,
     enhanceContrast: Boolean,
     forceInvert: Boolean,
-    upscaleIfNarrow: Boolean
+    upscaleIfNarrow: Boolean,
+    bandRows: Int = 1,
+    bandCols: Int = 1
   ): Bitmap? {
     val x0 = (roi.x * uprightWidth).roundToInt().coerceIn(0, uprightWidth - 1)
     val y0 = (roi.y * uprightHeight).roundToInt().coerceIn(0, uprightHeight - 1)
@@ -1219,15 +1232,15 @@ class ManadrainOcrFrameProcessorPlugin(
 
     val scale = when {
       cropW > maxTargetWidth -> maxTargetWidth.toDouble() / cropW.toDouble()
-      upscaleIfNarrow && cropW < NARROW_COLLECTOR_UPSCALE_CUTOFF ->
+      upscaleIfNarrow && cropW < maxTargetWidth ->
         min(2.0, maxTargetWidth.toDouble() / cropW.toDouble())
       else -> 1.0
     }
     val outW = max(8, (cropW * scale).roundToInt())
     val outH = max(8, (cropH * scale).roundToInt())
 
-    val lumaValues = IntArray(outW * outH)
-    val histogram = IntArray(256)
+    val total = outW * outH
+    val oriented = IntArray(total)
     val useBilinear = scale > 1.01
     val maxUx = x0 + cropW - 1
     val maxUy = y0 + cropH - 1
@@ -1255,57 +1268,121 @@ class ManadrainOcrFrameProcessorPlugin(
 
           val top = v00 * ix0 + v10 * fx
           val bot = v01 * ix0 + v11 * fx
-          val v = (top * iy0 + bot * fy).roundToInt().coerceIn(0, 255)
-          lumaValues[rowOffset + dx] = v
-          histogram[v] += 1
+          val raw = (top * iy0 + bot * fy).roundToInt().coerceIn(0, 255)
+          oriented[rowOffset + dx] = if (forceInvert) 255 - raw else raw
         }
       } else {
         val uy = y0 + ((dy * cropH) / outH)
         for (dx in 0 until outW) {
           val ux = x0 + ((dx * cropW) / outW)
-          val v = sampleUprightLuma(
+          val raw = sampleUprightLuma(
             yBuffer, srcWidth, srcHeight, rowStride, pixelStride, rotationDegrees, ux, uy
           )
-          lumaValues[rowOffset + dx] = v
-          histogram[v] += 1
+          oriented[rowOffset + dx] = if (forceInvert) 255 - raw else raw
         }
       }
     }
 
-    val total = lumaValues.size
-    val pLowTarget = (total * 0.04).toInt()
-    val pHighTarget = (total * 0.96).toInt()
-
-    var lowCut = 0
-    var highCut = 255
-    var foundLow = false
-    var acc = 0
-    for (i in 0..255) {
-      acc += histogram[i]
-      if (!foundLow && acc >= pLowTarget) {
-        lowCut = i
-        foundLow = true
-      }
-      if (acc >= pHighTarget) {
-        highCut = i
-        break
-      }
-    }
-
-    val stretchLow = if (forceInvert) 255 - highCut else lowCut
-    val stretchHigh = if (forceInvert) 255 - lowCut else highCut
-    val span = max(1, stretchHigh - stretchLow)
-    val shouldStretch = enhanceContrast && span >= 16 && span < 245
-
     val pixels = IntArray(total)
-    for (i in lumaValues.indices) {
-      val oriented = if (forceInvert) 255 - lumaValues[i] else lumaValues[i]
-      val v = if (shouldStretch) {
-        (((oriented - stretchLow) * 255) / span).coerceIn(0, 255)
-      } else {
-        oriented
+    if (!enhanceContrast) {
+      for (i in 0 until total) {
+        val v = oriented[i]
+        pixels[i] = Color.argb(255, v, v, v)
       }
-      pixels[i] = Color.argb(255, v, v, v)
+    } else {
+      val rows = max(1, min(bandRows, outH / 8))
+      val cols = max(1, min(bandCols, outW / 8))
+      val lowPct = if (forceInvert) 0.01 else 0.04
+      val highPct = 0.96
+
+      val tileLows = DoubleArray(rows * cols)
+      val tileHighs = DoubleArray(rows * cols)
+      val tileHist = IntArray(256)
+
+      for (by in 0 until rows) {
+        val ry0 = (by * outH) / rows
+        val ry1 = ((by + 1) * outH) / rows
+        for (bx in 0 until cols) {
+          val rx0 = (bx * outW) / cols
+          val rx1 = ((bx + 1) * outW) / cols
+          tileHist.fill(0)
+          var count = 0
+          for (y in ry0 until ry1) {
+            val rowOff = y * outW
+            for (x in rx0 until rx1) {
+              tileHist[oriented[rowOff + x]] += 1
+              count += 1
+            }
+          }
+
+          var lowCut = 0
+          var highCut = 255
+          if (count > 0) {
+            val pLowTarget = max(1, (count * lowPct).toInt())
+            val pHighTarget = max(pLowTarget, (count * highPct).toInt())
+            var foundLow = false
+            var acc = 0
+            for (i in 0..255) {
+              acc += tileHist[i]
+              if (!foundLow && acc >= pLowTarget) {
+                lowCut = i
+                foundLow = true
+              }
+              if (acc >= pHighTarget) {
+                highCut = i
+                break
+              }
+            }
+          }
+
+          val span = highCut - lowCut
+          val idx = by * cols + bx
+          if (span >= 18 && span < 245) {
+            tileLows[idx] = lowCut.toDouble()
+            tileHighs[idx] = highCut.toDouble()
+          } else {
+            tileLows[idx] = 0.0
+            tileHighs[idx] = 255.0
+          }
+        }
+      }
+
+      val bandH = outH.toDouble() / rows.toDouble()
+      val bandW = outW.toDouble() / cols.toDouble()
+      for (dy in 0 until outH) {
+        val fyCoord = ((dy + 0.5) / bandH) - 0.5
+        val by0 = (if (fyCoord < 0.0) 0 else fyCoord.toInt()).coerceIn(0, rows - 1)
+        val by1 = min(rows - 1, by0 + 1)
+        val wy = (fyCoord - by0).coerceIn(0.0, 1.0)
+        val iwy = 1.0 - wy
+        val rowOff = dy * outW
+
+        for (dx in 0 until outW) {
+          val fxCoord = ((dx + 0.5) / bandW) - 0.5
+          val bx0 = (if (fxCoord < 0.0) 0 else fxCoord.toInt()).coerceIn(0, cols - 1)
+          val bx1 = min(cols - 1, bx0 + 1)
+          val wx = (fxCoord - bx0).coerceIn(0.0, 1.0)
+          val iwx = 1.0 - wx
+
+          val i00 = by0 * cols + bx0
+          val i10 = by0 * cols + bx1
+          val i01 = by1 * cols + bx0
+          val i11 = by1 * cols + bx1
+
+          val localLow =
+            (tileLows[i00] * iwx + tileLows[i10] * wx) * iwy +
+              (tileLows[i01] * iwx + tileLows[i11] * wx) * wy
+          val localHigh =
+            (tileHighs[i00] * iwx + tileHighs[i10] * wx) * iwy +
+              (tileHighs[i01] * iwx + tileHighs[i11] * wx) * wy
+
+          val localSpan = max(16.0, localHigh - localLow)
+          val v = (((oriented[rowOff + dx].toDouble() - localLow) * 255.0) / localSpan)
+            .roundToInt()
+            .coerceIn(0, 255)
+          pixels[rowOff + dx] = Color.argb(255, v, v, v)
+        }
+      }
     }
 
     val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)

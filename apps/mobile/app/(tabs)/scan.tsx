@@ -101,6 +101,7 @@ export default function ScanScreen() {
   const simTickRef = useRef<number>(1000);
   const lastSyncedLatchedRef = useRef<boolean>(false);
   const lastSyncedSigRef = useRef<number[] | null>(null);
+  const lastSyncedPendingRefineRef = useRef<boolean>(false);
   const detectedRectRef = useRef<NormalizedCardRect | null>(null);
   const detectedRectMissesRef = useRef<number>(0);
 
@@ -163,6 +164,10 @@ export default function ScanScreen() {
     () => Worklets.createSharedValue<number[]>([]),
     [],
   );
+  const pendingRefineShared = useMemo(
+    () => Worklets.createSharedValue<boolean>(false),
+    [],
+  );
 
   const clearDedupLatchFlag = useScanSessionStore((s) => s.machine.clearDedupLatch);
   const resetDedupLatch = useScanSessionStore((s) => s.resetDedupLatch);
@@ -222,6 +227,7 @@ export default function ScanScreen() {
     (pipeline: CardOcrPipeline | null) => {
       const nextLatched = pipeline ? pipeline.isLatched() : false;
       const nextSig = pipeline ? pipeline.getLatchedSignature() : null;
+      const nextPendingRefine = pipeline ? pipeline.isPendingCollectorRefinement() : false;
 
       if (nextLatched !== lastSyncedLatchedRef.current) {
         lastSyncedLatchedRef.current = nextLatched;
@@ -231,9 +237,13 @@ export default function ScanScreen() {
         lastSyncedSigRef.current = nextSig;
         latchedSigShared.value = nextSig ? [...nextSig] : [];
       }
+      if (nextPendingRefine !== lastSyncedPendingRefineRef.current) {
+        lastSyncedPendingRefineRef.current = nextPendingRefine;
+        pendingRefineShared.value = nextPendingRefine;
+      }
       setIsLatched((prev) => (prev === nextLatched ? prev : nextLatched));
     },
-    [isLatchedShared, latchedSigShared],
+    [isLatchedShared, latchedSigShared, pendingRefineShared],
   );
 
   const syncDetectedCardRect = useCallback((nextRect?: NormalizedCardRect | null) => {
@@ -268,6 +278,13 @@ export default function ScanScreen() {
         catalogQueries,
         scryfallClient,
         scanCard: (input) => useScanSessionStore.getState().scanCard(input),
+        refinePrinting: (input) =>
+          useScanSessionStore.getState().changePrinting(
+            input.scryfallId,
+            input.itemKey,
+            input.language,
+            { preserveDedupLatch: true, splitSingleCopy: true },
+          ),
         getSetLockCodes: () => useScanSessionStore.getState().setLockCodes,
         getQuickMode: () => useSettingsStore.getState().quickMode,
         getClearDedupLatchFlag: () => useScanSessionStore.getState().machine.clearDedupLatch,
@@ -406,6 +423,7 @@ export default function ScanScreen() {
         'worklet';
         const latched = isLatchedShared.value;
         const latchedSig = latched ? latchedSigShared.value : undefined;
+        const pendingRefine = latched && pendingRefineShared.value;
         const result = callNativeScanCardRois(nativeOcrPlugin, frame, {
           cardRect: DEFAULT_CARD_GUIDE_RECT,
           skipOcrIfGated: true,
@@ -414,13 +432,14 @@ export default function ScanScreen() {
           isLatched: latched,
           latchedSignature: latchedSig,
           wakeOcrDelta: DEFAULT_WAKE_OCR_DELTA,
+          pendingRefine,
         });
         if (result) {
           dispatchFrameToJs(result);
         }
       });
     },
-    [nativeOcrPlugin, dispatchFrameToJs, isLatchedShared, latchedSigShared],
+    [nativeOcrPlugin, dispatchFrameToJs, isLatchedShared, latchedSigShared, pendingRefineShared],
   );
 
   const handleCycleCamera = useCallback(() => {
@@ -651,9 +670,16 @@ export default function ScanScreen() {
       <CardGuideOverlay
         flashBucket={flashBucket}
         flashTrigger={flashTrigger}
+        detectedCardRect={detectedCardRect}
+      />
+
+      {/* Top-Left Session Summary Chip + Status/Latch Micro-Pill + Fixed-Slot 3-Pill Toast */}
+      <ScannerHUD
+        onOpenBuckets={() => setBucketsOpen(true)}
+        topOffset={topInset}
+        toastBottomOffset={76}
         isLatched={isLatched}
         focusLocked={focusLocked}
-        detectedCardRect={detectedCardRect}
         statusHint={
           statusHint ??
           (useLiveLookup
@@ -662,13 +688,6 @@ export default function ScanScreen() {
               : 'LIVE FALLBACK MODE'
             : null)
         }
-      />
-
-      {/* Top-Left Session Summary Chip + Fixed-Slot 3-Pill Toast + Pile Badge */}
-      <ScannerHUD
-        onOpenBuckets={() => setBucketsOpen(true)}
-        topOffset={topInset}
-        toastBottomOffset={76}
       />
 
       {/* Top-Right Compact Floating Vertical Pill (Quick Scan, Camera Switch, Torch [OFF], Settings) */}

@@ -160,6 +160,9 @@ export function QuickActionPill({
                 styles.finishText,
                 isFoilLike && styles.finishTextFoil,
               ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
             >
               {FINISH_LABELS[focusedItem.finish]}
             </Text>
@@ -184,12 +187,19 @@ export function QuickActionPill({
             style={({ pressed }) => [styles.setBtn, pressed && styles.btnPressed]}
             accessibilityLabel="Switch printing or language"
           >
-            <Text style={styles.setCodeText} numberOfLines={1}>
+            <Text
+              style={styles.setCodeText}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.78}
+            >
               {focusedItem.setCode.toUpperCase()} #{focusedItem.collectorNumber} ·{' '}
               {focusedItem.language.toUpperCase()}
             </Text>
             <View style={styles.qtyChip}>
-              <Text style={styles.qtyChipText}>×{focusedItem.quantity}</Text>
+              <Text style={styles.qtyChipText} numberOfLines={1}>
+                ×{focusedItem.quantity}
+              </Text>
             </View>
             <Ionicons name="chevron-down" size={13} color={colors.textSecondary} />
           </Pressable>
@@ -202,7 +212,9 @@ export function QuickActionPill({
             style={({ pressed }) => [styles.qtyBtn, styles.plusBtn, pressed && styles.btnPressed]}
             accessibilityLabel="Add duplicate copy"
           >
-            <Text style={styles.plusText}>+1</Text>
+            <Text style={styles.plusText} numberOfLines={1}>
+              +1
+            </Text>
           </Pressable>
         </View>
       </View>
@@ -329,10 +341,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
     gap: 5,
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: spacing.sm,
     height: '100%',
-    minWidth: 92,
+    minWidth: 78,
   },
   finishBtnFoil: {
     backgroundColor: colors.pillGoldBg,
@@ -350,13 +363,14 @@ const styles = StyleSheet.create({
     color: '#FDE68A',
   },
   qtyBtn: {
-    width: 48,
+    flexShrink: 0,
+    width: 44,
     height: '100%',
     alignItems: 'center',
     justifyContent: 'center',
   },
   plusBtn: {
-    width: 54,
+    width: 50,
     backgroundColor: colors.accentMuted,
   },
   plusText: {
@@ -367,20 +381,23 @@ const styles = StyleSheet.create({
   },
   setBtn: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 4,
     height: '100%',
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: spacing.xs,
   },
   setCodeText: {
+    flexShrink: 1,
     fontSize: 12,
     fontWeight: '700',
     color: colors.textPrimary,
     fontVariant: ['tabular-nums'],
   },
   qtyChip: {
+    flexShrink: 0,
     backgroundColor: colors.surfaceElevated,
     borderRadius: radius.sm,
     paddingHorizontal: 6,

@@ -11,6 +11,7 @@ import {
   CATALOG_DDL_STATEMENTS,
   CATALOG_FINALIZE_STATEMENTS,
   CATALOG_SCHEMA_VERSION,
+  compareRegularPrintingPreference,
   normalizeCardName,
   slugifyEdhrecName,
   type CardPrice,
@@ -87,22 +88,36 @@ export interface BuildCatalogLiveOptions extends BuildCatalogOptions, BaseFetchO
   logger?: (message: string) => void;
 }
 
-interface CanonicalTracker {
-  rowId: number;
+export interface CanonicalPrintingCandidate {
   scryfallId: string;
+  setCode: string;
+  collectorNumber: string;
+  collectorNorm: string;
   isDigital: boolean;
   lang: string;
   releasedAt: string;
+  finishesMask: number;
+  borderColor: string;
+  frameEffects: string[];
+  promoTypes: string[];
+}
+
+interface CanonicalTracker extends CanonicalPrintingCandidate {
+  rowId: number;
   edhrecRank: number | null;
   isLegalCommander: boolean;
 }
 
 /**
  * Determines whether `candidate` should replace `current` as the `canonical_scryfall_id`
- * for an `oracle_id`: prefers non-digital English printings, then most recent `released_at`,
- * with deterministic tie-breaking on `scryfall_id`.
+ * for an `oracle_id`: prefers non-digital English printings, then standard regular printings
+ * (non-promo > black border > standard frame > nonfoil-capable > lowest collector number in set),
+ * then most recent `released_at`, with deterministic tie-breaking on `scryfall_id`.
  */
-function isBetterCanonical(candidate: ParsedScryfallCard, current: CanonicalTracker): boolean {
+export function isBetterCanonical(
+  candidate: CanonicalPrintingCandidate,
+  current: CanonicalPrintingCandidate,
+): boolean {
   const candNonDigital = !candidate.isDigital;
   const currNonDigital = !current.isDigital;
   if (candNonDigital !== currNonDigital) {
@@ -115,11 +130,7 @@ function isBetterCanonical(candidate: ParsedScryfallCard, current: CanonicalTrac
     return candEn;
   }
 
-  if (candidate.releasedAt !== current.releasedAt) {
-    return candidate.releasedAt > current.releasedAt;
-  }
-
-  return candidate.scryfallId < current.scryfallId;
+  return compareRegularPrintingPreference(candidate, current) < 0;
 }
 
 function defaultCatalogVersionFromIso(iso: string): number {
@@ -340,9 +351,16 @@ export async function buildCatalogFromSources(
           canonicalByOracle.set(card.oracleId, {
             rowId,
             scryfallId: card.scryfallId,
+            setCode: card.setCode,
+            collectorNumber: card.collectorNumber,
+            collectorNorm: card.collectorNorm,
             isDigital: card.isDigital,
             lang: card.lang,
             releasedAt: card.releasedAt,
+            finishesMask: card.finishesMask,
+            borderColor: card.borderColor,
+            frameEffects: card.frameEffects,
+            promoTypes: card.promoTypes,
             edhrecRank: card.edhrecRank,
             isLegalCommander: card.isLegalCommander,
           });
@@ -364,9 +382,16 @@ export async function buildCatalogFromSources(
             existing.rowId,
           );
           existing.scryfallId = card.scryfallId;
+          existing.setCode = card.setCode;
+          existing.collectorNumber = card.collectorNumber;
+          existing.collectorNorm = card.collectorNorm;
           existing.isDigital = card.isDigital;
           existing.lang = card.lang;
           existing.releasedAt = card.releasedAt;
+          existing.finishesMask = card.finishesMask;
+          existing.borderColor = card.borderColor;
+          existing.frameEffects = card.frameEffects;
+          existing.promoTypes = card.promoTypes;
           existing.edhrecRank = mergedRank;
           existing.isLegalCommander = existing.isLegalCommander || card.isLegalCommander;
         } else if (
