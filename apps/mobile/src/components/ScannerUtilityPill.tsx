@@ -39,6 +39,8 @@ export interface ScannerUtilityPillProps {
   onCycleCamera?: () => void;
   /** Select a specific rear lens (`null` = Auto Wide 1×). */
   onSelectCamera?: (lensKey: string | null) => void;
+  /** True while transitioning between physical camera devices (prevents overlapping switches). */
+  isSwitchingCamera?: boolean;
   /** Top offset below safe area inset. */
   topOffset?: number;
 }
@@ -54,6 +56,7 @@ export function ScannerUtilityPill({
   preferredCameraId = null,
   onCycleCamera,
   onSelectCamera,
+  isSwitchingCamera = false,
   topOffset = 12,
 }: ScannerUtilityPillProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -80,6 +83,8 @@ export function ScannerUtilityPill({
 
   const hasActiveLocks = foilLock || setLockCodes.length > 0 || !quickMode;
   const hasMultipleLenses = rearLensOptions.length > 1;
+  const hasLockedPhysicalLenses = rearLensOptions.some((opt) => opt.isPhysicalLocked);
+  const isLogicalOnlyMultiCam = hasMultipleLenses && !hasLockedPhysicalLenses;
   const activeLens =
     (activeLensKey
       ? rearLensOptions.find((opt) => opt.key === activeLensKey)
@@ -131,9 +136,11 @@ export function ScannerUtilityPill({
               style={({ pressed }) => [
                 styles.pillBtn,
                 isNonDefaultLens && styles.lensPillBtnActive,
-                pressed && styles.pillBtnPressed,
+                isSwitchingCamera && styles.pillBtnDisabled,
+                pressed && !isSwitchingCamera && styles.pillBtnPressed,
               ]}
               onPress={onCycleCamera}
+              disabled={isSwitchingCamera}
               accessibilityLabel={
                 activeLens
                   ? `Switch rear camera lens, currently ${activeLens.label}`
@@ -212,6 +219,7 @@ export function ScannerUtilityPill({
                   <View style={styles.presetList}>
                     <Pressable
                       onPress={() => onSelectCamera(null)}
+                      disabled={isSwitchingCamera}
                       style={[
                         styles.presetCard,
                         preferredCameraId === null && styles.presetCardActive,
@@ -235,7 +243,9 @@ export function ScannerUtilityPill({
                         ) : null}
                       </View>
                       <Text style={styles.presetDesc}>
-                        Automatically uses the main rear 1× wide lens
+                        {hasLockedPhysicalLenses
+                          ? 'Uses the locked physical 1× wide lens (no auto-switching)'
+                          : 'Automatically uses the main rear 1× wide lens'}
                       </Text>
                     </Pressable>
 
@@ -251,6 +261,7 @@ export function ScannerUtilityPill({
                         <Pressable
                           key={lens.key}
                           onPress={() => onSelectCamera(lens.key)}
+                          disabled={isSwitchingCamera}
                           style={[
                             styles.presetCard,
                             isSelected && styles.presetCardActive,
@@ -282,6 +293,11 @@ export function ScannerUtilityPill({
                       );
                     })}
                   </View>
+                  {isLogicalOnlyMultiCam ? (
+                    <Text style={styles.torchTip}>
+                      Note: This phone exposes a single logical rear camera to Android apps. Select Ultra-Wide for close-up scanning to prevent OS Auto-Macro lens switching.
+                    </Text>
+                  ) : null}
                 </>
               ) : null}
 
@@ -487,6 +503,9 @@ const styles = StyleSheet.create({
   },
   pillBtnPressed: {
     backgroundColor: colors.surfacePressed,
+  },
+  pillBtnDisabled: {
+    opacity: 0.55,
   },
   divider: {
     width: 22,
