@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -1240,7 +1241,9 @@ describe('End-to-End Catalog Snapshot ETL Pipeline + Verify + Benchmark', () => 
 
     // 4. Run scripts/bench-sqlite.ts against the built read-only DB and assert latency budgets
     const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const tsxBin = path.join(pkgDir, 'node_modules', '.bin', 'tsx');
+    const localTsxBin = path.join(pkgDir, 'node_modules', '.bin', 'tsx');
+    const rootTsxBin = path.resolve(pkgDir, '..', '..', 'node_modules', '.bin', 'tsx');
+    const tsxBin = existsSync(localTsxBin) ? localTsxBin : rootTsxBin;
     const benchScript = path.resolve(pkgDir, '..', '..', 'scripts', 'bench-sqlite.ts');
     const benchOutput = execFileSync(
       tsxBin,

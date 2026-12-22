@@ -122,7 +122,7 @@ jobs:
             ARTIFACT_VERSION="${GITHUB_REF_NAME}"
           else
             # Push to main: filter to mobile-relevant paths
-            # (apps/mobile/**, packages/core/**, pnpm-lock.yaml, .github/workflows/release-mobile.yml)
+            # (apps/mobile/**, packages/core/**, pnpm-lock.yaml, pnpm-workspace.yaml, .github/workflows/release-mobile.yml)
             BEFORE="${{ github.event.before }}"
             CHANGED_FILES=""
             if [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
@@ -134,7 +134,7 @@ jobs:
             echo "Changed files on push to main:"
             echo "${CHANGED_FILES}"
 
-            if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^(apps/mobile/|packages/core/|pnpm-lock\.yaml$|\.github/workflows/release-mobile\.yml$)'; then
+            if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^(apps/mobile/|packages/core/|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|\.github/workflows/release-mobile\.yml$)'; then
               SHOULD_BUILD_ANDROID="true"
               SHOULD_CHECK_IOS="false"
               BUILD_TYPE="release"
