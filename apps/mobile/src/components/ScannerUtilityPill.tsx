@@ -22,12 +22,28 @@ import { useScanSessionStore } from '../store/scanSessionStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { colors, radius, spacing, typography } from '../theme';
 
+export interface CameraOptionItem {
+  id: string;
+  label: string;
+  position: 'front' | 'back' | 'external';
+}
+
 export interface ScannerUtilityPillProps {
   /** Torch state (defaults OFF for foils/sleeves). */
   torchEnabled: boolean;
   onToggleTorch: () => void;
   /** Triggers a quick manual / simulated scan or photo scan action. */
   onQuickManualScan: () => void;
+  /** Detected camera devices (camera switcher only shown when length > 1). */
+  availableCameras?: readonly CameraOptionItem[];
+  /** Currently active camera device ID. */
+  activeCameraId?: string | null;
+  /** Persisted preferred camera ID (`null` = Auto best back camera). */
+  preferredCameraId?: string | null;
+  /** 1-tap cycle through available lenses. */
+  onCycleCamera?: () => void;
+  /** Select a specific camera lens (`null` = Auto best back camera). */
+  onSelectCamera?: (cameraId: string | null) => void;
   /** Top offset below safe area inset. */
   topOffset?: number;
 }
@@ -38,6 +54,11 @@ export function ScannerUtilityPill({
   torchEnabled,
   onToggleTorch,
   onQuickManualScan,
+  availableCameras = [],
+  activeCameraId = null,
+  preferredCameraId = null,
+  onCycleCamera,
+  onSelectCamera,
   topOffset = 12,
 }: ScannerUtilityPillProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -63,6 +84,7 @@ export function ScannerUtilityPill({
   const recomputeTotal = useScanSessionStore((s) => s.recomputeTotal);
 
   const hasActiveLocks = foilLock || setLockCodes.length > 0 || !quickMode;
+  const hasMultipleCameras = availableCameras.length > 1;
 
   const toggleSetLockChip = (code: string) => {
     const lower = code.toLowerCase();
@@ -99,6 +121,23 @@ export function ScannerUtilityPill({
         >
           <Ionicons name="camera-outline" size={20} color={colors.textPrimary} />
         </Pressable>
+
+        {hasMultipleCameras && onCycleCamera ? (
+          <>
+            <View style={styles.divider} />
+            <Pressable
+              style={({ pressed }) => [styles.pillBtn, pressed && styles.pillBtnPressed]}
+              onPress={onCycleCamera}
+              accessibilityLabel="Switch camera lens"
+            >
+              <Ionicons
+                name="camera-reverse-outline"
+                size={20}
+                color={colors.textPrimary}
+              />
+            </Pressable>
+          </>
+        ) : null}
 
         <View style={styles.divider} />
 
@@ -150,6 +189,79 @@ export function ScannerUtilityPill({
               contentContainerStyle={styles.sheetBody}
               showsVerticalScrollIndicator={false}
             >
+              {/* Camera Lens Picker (shown only on multi-camera devices) */}
+              {hasMultipleCameras && onSelectCamera ? (
+                <>
+                  <Text style={styles.sectionTitle}>CAMERA LENS</Text>
+                  <View style={styles.presetList}>
+                    <Pressable
+                      onPress={() => onSelectCamera(null)}
+                      style={[
+                        styles.presetCard,
+                        preferredCameraId === null && styles.presetCardActive,
+                      ]}
+                    >
+                      <View style={styles.presetRow}>
+                        <Text
+                          style={[
+                            styles.presetName,
+                            preferredCameraId === null && styles.presetNameActive,
+                          ]}
+                        >
+                          Auto (Best Back)
+                        </Text>
+                        {preferredCameraId === null ? (
+                          <Ionicons
+                            name="checkmark-circle"
+                            size={18}
+                            color={colors.accent}
+                          />
+                        ) : null}
+                      </View>
+                      <Text style={styles.presetDesc}>
+                        Automatically selects the primary rear camera
+                      </Text>
+                    </Pressable>
+
+                    {availableCameras.map((cam) => {
+                      const isSelected = preferredCameraId === cam.id;
+                      const isRunningAuto =
+                        preferredCameraId === null && activeCameraId === cam.id;
+                      return (
+                        <Pressable
+                          key={cam.id}
+                          onPress={() => onSelectCamera(cam.id)}
+                          style={[
+                            styles.presetCard,
+                            isSelected && styles.presetCardActive,
+                          ]}
+                        >
+                          <View style={styles.presetRow}>
+                            <Text
+                              style={[
+                                styles.presetName,
+                                isSelected && styles.presetNameActive,
+                              ]}
+                            >
+                              {cam.label}
+                            </Text>
+                            {isSelected ? (
+                              <Ionicons
+                                name="checkmark-circle"
+                                size={18}
+                                color={colors.accent}
+                              />
+                            ) : isRunningAuto ? (
+                              <Text style={styles.presetDesc}>Active</Text>
+                            ) : null}
+                          </View>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </>
+              ) : null}
+
               {/* Preset Switcher */}
               <Text style={styles.sectionTitle}>TRIAGE PRESET</Text>
               <View style={styles.presetList}>

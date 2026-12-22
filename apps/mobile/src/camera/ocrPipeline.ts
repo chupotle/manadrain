@@ -88,6 +88,8 @@ export interface OcrPipelineState {
   lastLiveLookupAtMs?: number;
   liveInFlight?: boolean;
   lastLiveDedupKey?: string | null;
+  lastLiveNormalizedTitle?: string | null;
+  liveGeneration?: number;
 }
 
 export type OcrFrameOutcomeStatus =
@@ -360,11 +362,18 @@ export function processOcrFrame(
     };
   }
 
-  // 7. Committed candidate -> check Stage 0 Dedup Latch
+  // 7. Committed candidate -> check Stage 0 Dedup Latch + same-card cooldown
   const winner = voteDecision.winner;
   const bestCollector = voteDecision.parsedCollector ?? parsedCollector;
 
-  if (state.dedupLatch.isDuplicate(winner.oracleId, bestCollector?.collectorNorm)) {
+  if (
+    state.dedupLatch.isDuplicate(
+      winner.oracleId,
+      bestCollector?.collectorNorm,
+      timestampMs,
+    )
+  ) {
+    state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
     state.voter.reset();
     return {
       status: 'deduped',
@@ -468,10 +477,11 @@ export async function processOcrFrameLive(
     if (latchCleared) {
       state.voter.reset();
       state.lastLiveDedupKey = null;
+      state.lastLiveNormalizedTitle = null;
     }
   }
 
-  // 2. Track card removal/swap (~200 ms ROI delta debounce) when latched
+  // 2. Track card removal/swap (~450 ms ROI delta debounce) when latched
   if (state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
     const autoCleared = state.dedupLatch.updatePresence(
       frameResult.lumaSignature,
@@ -481,6 +491,7 @@ export async function processOcrFrameLive(
       latchCleared = true;
       state.voter.reset();
       state.lastLiveDedupKey = null;
+      state.lastLiveNormalizedTitle = null;
     }
   }
 
@@ -572,7 +583,15 @@ export async function processOcrFrameLive(
     : `title:${normalizedTitle || rawTitle.toLowerCase()}`;
 
   // Fast-path dedup before hitting network when holding the same card steady
-  if (state.dedupLatch.isLatched() && state.lastLiveDedupKey === dedupKey) {
+  // (also matches normalized title if bottom collector strip flickered out on the same card)
+  const matchesFastLiveDedup =
+    state.dedupLatch.isLatched() &&
+    (state.lastLiveDedupKey === dedupKey ||
+      (Boolean(normalizedTitle) &&
+        state.lastLiveNormalizedTitle === normalizedTitle));
+
+  if (matchesFastLiveDedup) {
+    state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
     return {
       status: 'deduped',
       gate,
@@ -580,7 +599,7 @@ export async function processOcrFrameLive(
       normalizedTitle,
       parsedCollector,
       voteDecision: null,
-      oracleId: null,
+      oracleId: state.dedupLatch.getLatched()?.oracleId ?? null,
       scryfallId: null,
       printing: null,
       matchSource: null,
@@ -613,6 +632,7 @@ export async function processOcrFrameLive(
     };
   }
 
+  const lookupGeneration = state.liveGeneration ?? 0;
   state.liveInFlight = true;
   state.lastLiveLookupAtMs = timestampMs;
 
@@ -654,6 +674,26 @@ export async function processOcrFrameLive(
     state.liveInFlight = false;
   }
 
+  // Drop stale response if the session was reset while this lookup was in flight
+  if ((state.liveGeneration ?? 0) !== lookupGeneration) {
+    return {
+      status: 'empty_ocr',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
   if (!liveCard) {
     return {
       status: 'no_match',
@@ -674,14 +714,20 @@ export async function processOcrFrameLive(
     };
   }
 
-  // Stage 0 Dedup Latch check against resolved oracle + collector
+  const resolvedTitleNorm =
+    normalizeOcrTitle(liveCard.oracleCard.name) || normalizedTitle || null;
+
+  // Stage 0 Dedup Latch + same-card cooldown check against resolved oracle
   if (
     state.dedupLatch.isDuplicate(
       liveCard.oracleCard.oracleId,
       liveCard.printing.collectorNorm,
+      timestampMs,
     )
   ) {
+    state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
     state.lastLiveDedupKey = dedupKey;
+    state.lastLiveNormalizedTitle = resolvedTitleNorm;
     return {
       status: 'deduped',
       gate,
@@ -708,6 +754,7 @@ export async function processOcrFrameLive(
     timestampMs,
   );
   state.lastLiveDedupKey = dedupKey;
+  state.lastLiveNormalizedTitle = resolvedTitleNorm;
   state.voter.reset();
 
   const scannedItem = deps.scanCard({
@@ -748,6 +795,7 @@ export interface CardOcrPipelineOptions {
   gateConfig?: FrameGateConfig;
   removalDeltaThreshold?: number;
   removalDebounceMs?: number;
+  sameCardCooldownMs?: number;
 }
 
 /**
@@ -773,11 +821,14 @@ export class CardOcrPipeline {
       dedupLatch: new CardDedupLatch({
         removalDeltaThreshold: options.removalDeltaThreshold,
         removalDebounceMs: options.removalDebounceMs,
+        sameCardCooldownMs: options.sameCardCooldownMs,
       }),
       gateConfig: options.gateConfig ?? {},
       lastLiveLookupAtMs: -Infinity,
       liveInFlight: false,
       lastLiveDedupKey: null,
+      lastLiveNormalizedTitle: null,
+      liveGeneration: 0,
     };
   }
 
@@ -804,6 +855,7 @@ export class CardOcrPipeline {
     this.state.dedupLatch.clear(reason);
     this.state.voter.reset();
     this.state.lastLiveDedupKey = null;
+    this.state.lastLiveNormalizedTitle = null;
   }
 
   /** Resets all pipeline state (called when starting a fresh session). */
@@ -814,10 +866,16 @@ export class CardOcrPipeline {
     this.state.lastLiveLookupAtMs = -Infinity;
     this.state.liveInFlight = false;
     this.state.lastLiveDedupKey = null;
+    this.state.lastLiveNormalizedTitle = null;
+    this.state.liveGeneration = (this.state.liveGeneration ?? 0) + 1;
   }
 
   isLatched(): boolean {
     return this.state.dedupLatch.isLatched();
+  }
+
+  getLatchedSignature(): number[] | null {
+    return this.state.dedupLatch.getLatchedSignature();
   }
 
   getState(): Readonly<OcrPipelineState> {

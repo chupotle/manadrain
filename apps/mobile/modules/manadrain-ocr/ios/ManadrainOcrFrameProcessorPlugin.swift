@@ -19,6 +19,7 @@ import VisionCamera
 public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private let defaultRecognitionLevel: VNRequestTextRecognitionLevel
+  private var prevLumaSignature: [Double]?
 
   public override init(proxy: VisionCameraProxyHolder, options: [AnyHashable: Any]! = [:]) {
     let mode = (options?["recognitionLevel"] as? String)?.lowercased() ?? "fast"
@@ -48,8 +49,13 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
     let minSharpness = readDouble(arguments, "minSharpness", 18.0)
     let maxGlareRatio = readDouble(arguments, "maxGlareRatio", 0.18)
+    let minMeanLuma = readDouble(arguments, "minMeanLuma", 12.0)
+    let maxMotionDelta = readDouble(arguments, "maxMotionDelta", 0.11)
     let runOcr = readBool(arguments, "runOcr", true)
     let skipOcrIfGated = readBool(arguments, "skipOcrIfGated", true)
+    let isLatched = readBool(arguments, "isLatched", false)
+    let wakeOcrDelta = readDouble(arguments, "wakeOcrDelta", 0.14)
+    let latchedSignature = readDoubleArray(arguments, "latchedSignature")
 
     let levelParam = (arguments?["recognitionLevel"] as? String)?.lowercased()
     let recognitionLevel: VNRequestTextRecognitionLevel = {
@@ -60,8 +66,29 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
     let stats = computeYPlaneStats(pixelBuffer: pixelBuffer, cardRect: cardRect)
 
+    // Native frame-to-frame motion delta (skip Vision OCR immediately when moving fast)
+    let motionDelta = computeSignatureDelta(prevLumaSignature, stats.lumaSignature)
+    if !stats.lumaSignature.isEmpty {
+      prevLumaSignature = stats.lumaSignature
+    }
+
+    // Native latched idle fast-skip (<1 ms, zero Vision requests while holding a scanned card)
+    let latchedIdle: Bool = {
+      guard isLatched, let latched = latchedSignature, !latched.isEmpty, !stats.lumaSignature.isEmpty else {
+        return false
+      }
+      return computeSignatureDelta(latched, stats.lumaSignature) < wakeOcrDelta
+    }()
+
     let gatedOut =
-      !runOcr || (skipOcrIfGated && (stats.sharpness < minSharpness || stats.glareRatio > maxGlareRatio))
+      !runOcr ||
+      latchedIdle ||
+      (skipOcrIfGated && (
+        motionDelta > maxMotionDelta ||
+        stats.meanLuma < minMeanLuma ||
+        stats.sharpness < minSharpness ||
+        stats.glareRatio > maxGlareRatio
+      ))
 
     if gatedOut {
       return buildResult(
@@ -331,6 +358,38 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private func readBool(_ dict: [AnyHashable: Any]?, _ key: String, _ fallback: Bool) -> Bool {
     return (dict?[key] as? NSNumber)?.boolValue ?? fallback
+  }
+
+  private func readDoubleArray(_ dict: [AnyHashable: Any]?, _ key: String) -> [Double]? {
+    guard let raw = dict?[key] as? [Any], !raw.isEmpty else {
+      return nil
+    }
+    var out: [Double] = []
+    out.reserveCapacity(raw.count)
+    for item in raw {
+      if let num = item as? NSNumber {
+        let val = num.doubleValue
+        if val.isFinite {
+          out.append(val)
+        }
+      }
+    }
+    return out.isEmpty ? nil : out
+  }
+
+  private func computeSignatureDelta(_ a: [Double]?, _ b: [Double]?) -> Double {
+    guard let lhs = a, let rhs = b else {
+      return 0.0
+    }
+    let len = min(lhs.count, rhs.count)
+    guard len > 0 else {
+      return 0.0
+    }
+    var sum = 0.0
+    for i in 0..<len {
+      sum += abs(rhs[i] - lhs[i])
+    }
+    return sum / Double(len)
   }
 
   private func clamp(_ value: Double, _ minVal: Double, _ maxVal: Double) -> Double {

@@ -44,11 +44,16 @@ export interface NativeOcrCallOptions {
   bottomYEnd?: number;
   minSharpness?: number;
   maxGlareRatio?: number;
+  minMeanLuma?: number;
+  maxMotionDelta?: number;
   runOcr?: boolean;
   skipOcrIfGated?: boolean;
   enhanceContrast?: boolean;
   recognitionLevel?: 'fast' | 'accurate';
   ocrTimeoutMs?: number;
+  isLatched?: boolean;
+  latchedSignature?: readonly number[] | null;
+  wakeOcrDelta?: number;
 }
 
 export interface NativeOcrFrameResult {
@@ -186,7 +191,10 @@ export function callNativeScanCardRois(
     return null;
   }
   const rect = options.cardRect ?? DEFAULT_CARD_GUIDE_RECT;
-  const raw = plugin.call(frame, {
+  const callArgs: Record<
+    string,
+    string | number | boolean | undefined | number[] | Record<string, number>
+  > = {
     cardRect: {
       x: rect.x,
       y: rect.y,
@@ -199,12 +207,29 @@ export function callNativeScanCardRois(
     bottomYEnd: options.bottomYEnd ?? DEFAULT_OCR_ROI_BANDS.bottomYEnd,
     minSharpness: options.minSharpness ?? 18.0,
     maxGlareRatio: options.maxGlareRatio ?? 0.18,
+    minMeanLuma: options.minMeanLuma ?? 12.0,
+    maxMotionDelta: options.maxMotionDelta ?? 0.11,
     runOcr: options.runOcr ?? true,
     skipOcrIfGated: options.skipOcrIfGated ?? true,
     enhanceContrast: options.enhanceContrast ?? true,
     recognitionLevel: options.recognitionLevel ?? 'fast',
     ocrTimeoutMs: options.ocrTimeoutMs ?? 220,
-  });
+    isLatched: Boolean(options.isLatched),
+    wakeOcrDelta: options.wakeOcrDelta ?? 0.14,
+  };
 
+  // Copy into a plain JS array so react-native-worklets-core SharedValue C++ Proxy
+  // HostObjects are never handed directly to VisionCamera's JSI->JNI/ObjC converter.
+  const rawLatchedSig = options.latchedSignature;
+  if (rawLatchedSig && rawLatchedSig.length > 0) {
+    const plainSig: number[] = [];
+    for (let i = 0; i < rawLatchedSig.length; i++) {
+      const n = Number(rawLatchedSig[i]);
+      plainSig.push(Number.isFinite(n) ? n : 0);
+    }
+    callArgs.latchedSignature = plainSig;
+  }
+
+  const raw = plugin.call(frame, callArgs);
   return coerceNativeOcrResult(raw, Date.now());
 }

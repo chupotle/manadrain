@@ -129,6 +129,11 @@ export function evaluateFrameGate(
 // Card Dedup Latch (Section 5.3 & 6.1)
 // ---------------------------------------------------------------------------
 
+export const DEFAULT_REMOVAL_DELTA_THRESHOLD = 0.26;
+export const DEFAULT_REMOVAL_DEBOUNCE_MS = 450;
+export const DEFAULT_SAME_CARD_COOLDOWN_MS = 2500;
+export const DEFAULT_WAKE_OCR_DELTA = 0.14;
+
 export type DedupLatchClearReason =
   | 'card_removed'
   | 'manual_tap'
@@ -136,10 +141,16 @@ export type DedupLatchClearReason =
   | 'session_reset';
 
 export interface CardDedupLatchOptions {
-  /** Mean abs luma signature diff vs latched card that indicates removal/swap. Default: 0.16. */
+  /** Mean abs luma signature diff vs latched card that indicates removal/swap. Default: 0.26. */
   removalDeltaThreshold?: number;
-  /** Debounce window (ms) the ROI must remain changed before auto-clearing latch. Default: 200. */
+  /** Debounce window (ms) the ROI must remain changed before auto-clearing latch. Default: 450. */
   removalDebounceMs?: number;
+  /**
+   * Cooldown window (ms) preventing the exact same `oracleId` from auto-re-committing
+   * after a transient `card_removed` clear. Explicit user intent (`manual_tap`,
+   * `finish_toggle`, `session_reset`) clears this immediately. Default: 2500.
+   */
+  sameCardCooldownMs?: number;
 }
 
 export interface LatchedCardSnapshot {
@@ -161,24 +172,32 @@ export function makeDedupLatchKey(
 /**
  * Stateful Stage 0 card deduplication latch.
  *
- * Latches `(oracleId, collectorNorm)` after a scan commits and prevents duplicate
- * fires until:
- * 1. ROI luma delta indicates card removal/swap sustained for `~200 ms`,
- * 2. The user single-taps the viewfinder to scan a consecutive copy, OR
- * 3. `scanSessionStore` signals `clearDedupLatch` (e.g., after tapping Finish to
+ * Latches `oracleId` after a scan commits and prevents duplicate fires until:
+ * 1. ROI luma delta indicates card removal/swap sustained for `~450 ms`
+ *    (with a `2500 ms` same-card cooldown against transient shadow/tilt re-fires),
+ * 2. A different card (`oracleId !== latched.oracleId`) enters the frame (commits immediately),
+ * 3. The user single-taps the viewfinder to scan a consecutive copy (clears cooldown immediately), OR
+ * 4. `scanSessionStore` signals `clearDedupLatch` (e.g., after tapping Finish to
  *    split/mark a card Foil so the next normal copy scans cleanly).
  */
 export class CardDedupLatch {
   private readonly removalDeltaThreshold: number;
   private readonly removalDebounceMs: number;
+  private readonly sameCardCooldownMs: number;
 
   private latched: LatchedCardSnapshot | null = null;
   private removalStartedAtMs: number | null = null;
   private lastClearReason: DedupLatchClearReason | null = null;
+  private lastCommittedOracleId: string | null = null;
+  private lastCommittedAtMs: number | null = null;
 
   constructor(options: CardDedupLatchOptions = {}) {
-    this.removalDeltaThreshold = options.removalDeltaThreshold ?? 0.16;
-    this.removalDebounceMs = options.removalDebounceMs ?? 200;
+    this.removalDeltaThreshold =
+      options.removalDeltaThreshold ?? DEFAULT_REMOVAL_DELTA_THRESHOLD;
+    this.removalDebounceMs =
+      options.removalDebounceMs ?? DEFAULT_REMOVAL_DEBOUNCE_MS;
+    this.sameCardCooldownMs =
+      options.sameCardCooldownMs ?? DEFAULT_SAME_CARD_COOLDOWN_MS;
   }
 
   isLatched(): boolean {
@@ -187,6 +206,10 @@ export class CardDedupLatch {
 
   getLatched(): LatchedCardSnapshot | null {
     return this.latched;
+  }
+
+  getLatchedSignature(): number[] | null {
+    return this.latched ? this.latched.lumaSignature : null;
   }
 
   getLastClearReason(): DedupLatchClearReason | null {
@@ -212,29 +235,60 @@ export class CardDedupLatch {
     };
     this.latched = snapshot;
     this.removalStartedAtMs = null;
+    this.lastCommittedOracleId = oracleId;
+    this.lastCommittedAtMs = timestampMs;
     return snapshot;
   }
 
   /**
-   * Checks whether an incoming matched card is blocked by the active latch.
+   * Checks whether an incoming matched card is blocked by the active latch
+   * or the post-commit same-card cooldown.
+   *
+   * Strict `oracleId` matching: noisy collector-number misreads on the same card
+   * never bypass dedup, while a different card (`oracleId !== latched.oracleId`)
+   * commits immediately without requiring an empty-table gap.
    */
-  isDuplicate(oracleId: string, collectorNorm?: string | null): boolean {
-    if (!this.latched) {
-      return false;
-    }
-    const incomingCol = collectorNorm?.trim().toLowerCase() || null;
-    if (this.latched.oracleId !== oracleId) {
-      return false;
-    }
-    // Same oracle card: treat as duplicate if collector numbers match or either side omitted it
-    if (
-      this.latched.collectorNorm === null ||
-      incomingCol === null ||
-      this.latched.collectorNorm === incomingCol
-    ) {
+  isDuplicate(
+    oracleId: string,
+    _collectorNorm?: string | null,
+    timestampMs?: number,
+  ): boolean {
+    if (this.latched !== null && this.latched.oracleId === oracleId) {
       return true;
     }
+
+    if (
+      this.sameCardCooldownMs > 0 &&
+      this.lastCommittedOracleId === oracleId &&
+      this.lastCommittedAtMs !== null
+    ) {
+      const nowMs = timestampMs ?? Date.now();
+      const elapsed = nowMs - this.lastCommittedAtMs;
+      if (elapsed >= 0 && elapsed < this.sameCardCooldownMs) {
+        return true;
+      }
+    }
+
     return false;
+  }
+
+  /**
+   * Re-anchors the active latch's ROI luma signature after a suppressed duplicate
+   * scan (e.g., user slightly shifted hand or lighting changed) so native OCR
+   * immediately returns to `<1 ms` idle without triggering further OCR runs.
+   */
+  reanchorSignature(
+    currSignature: readonly number[] | null | undefined,
+    _timestampMs: number,
+  ): void {
+    if (!this.latched || !currSignature || currSignature.length === 0) {
+      return;
+    }
+    this.latched = {
+      ...this.latched,
+      lumaSignature: [...currSignature],
+    };
+    this.removalStartedAtMs = null;
   }
 
   /**
@@ -271,12 +325,24 @@ export class CardDedupLatch {
   }
 
   /**
-   * Explicitly clears the latch (single-tap rescan, Finish toggle, or session reset).
+   * Clears the latch. Explicit user intent (`manual_tap`, `finish_toggle`,
+   * `session_reset`) also clears the same-card cooldown immediately so the next
+   * copy can scan with 0 ms delay; automatic `card_removed` preserves the
+   * cooldown to prevent transient shadow/tilt double-scans.
    */
   clear(reason: DedupLatchClearReason): void {
     this.latched = null;
     this.removalStartedAtMs = null;
     this.lastClearReason = reason;
+
+    if (
+      reason === 'manual_tap' ||
+      reason === 'finish_toggle' ||
+      reason === 'session_reset'
+    ) {
+      this.lastCommittedOracleId = null;
+      this.lastCommittedAtMs = null;
+    }
   }
 
   /**
