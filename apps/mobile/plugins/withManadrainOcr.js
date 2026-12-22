@@ -26,10 +26,13 @@ const KOTLIN_PACKAGE_IMPORT = 'com.manadrain.ocr.ManadrainOcrFrameProcessorPlugi
 const ANDROID_FILES = [
   'ManadrainOcrFrameProcessorPlugin.kt',
   'ManadrainOcrFrameProcessorPluginPackage.kt',
+  'ManadrainCatalogIoModule.kt',
 ];
 const IOS_FILES = [
   'ManadrainOcrFrameProcessorPlugin.swift',
   'ManadrainOcrFrameProcessorPlugin.m',
+  'ManadrainCatalogIoModule.swift',
+  'ManadrainCatalogIoModule.m',
 ];
 
 function addMlKitDependency(buildGradleContents) {
@@ -198,19 +201,25 @@ function withIosOcrPlugin(config) {
     }
 
     const groupName = 'ManadrainOcr';
+    const projectGroupKey = xcodeProject.findPBXGroupKey({ name: projectName });
+    const parentGroupKey =
+      projectGroupKey || xcodeProject.getFirstProject().firstProject.mainGroup;
+    const parentGroupObj = parentGroupKey
+      ? xcodeProject.getPBXGroupByKey(parentGroupKey)
+      : null;
+    const rawParentPath =
+      parentGroupObj && typeof parentGroupObj.path === 'string'
+        ? parentGroupObj.path.replace(/^"|"$/g, '')
+        : '';
+    const groupPath =
+      rawParentPath === projectName ? groupName : `${projectName}/${groupName}`;
+
     let groupKey = xcodeProject.findPBXGroupKey({ name: groupName });
     if (!groupKey) {
-      const created = xcodeProject.addPbxGroup(
-        [],
-        groupName,
-        `${projectName}/${groupName}`,
-      );
+      const created = xcodeProject.addPbxGroup([], groupName, groupPath);
       groupKey = created.uuid;
-      const mainGroupKey =
-        xcodeProject.findPBXGroupKey({ name: projectName }) ||
-        xcodeProject.getFirstProject().firstProject.mainGroup;
-      if (mainGroupKey) {
-        xcodeProject.addToPbxGroup(groupKey, mainGroupKey);
+      if (parentGroupKey) {
+        xcodeProject.addToPbxGroup(groupKey, parentGroupKey);
       }
     }
 

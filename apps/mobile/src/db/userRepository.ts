@@ -404,6 +404,11 @@ export class UserRepository {
     });
   }
 
+  deleteSetting(key: string): boolean {
+    const res = this.driver.execute(`DELETE FROM user_settings WHERE key = ?`, [key]);
+    return res.changes > 0;
+  }
+
   // -------------------------------------------------------------------------
   // flag_presets
   // -------------------------------------------------------------------------

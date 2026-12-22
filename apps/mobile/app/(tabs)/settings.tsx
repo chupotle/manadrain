@@ -5,7 +5,6 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import type { FlagPreset, PriceMetric, PricingProvider } from '@manadrain/core';
-import Constants from 'expo-constants';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -18,6 +17,10 @@ import {
   View,
 } from 'react-native';
 import {
+  formatCatalogSyncStatusText,
+  resolveCatalogManifestUrl,
+} from '../../src/components/CatalogSyncBanner';
+import {
   PresetRuleEditor,
   summarizePresetRules,
 } from '../../src/components/PresetRuleEditor';
@@ -27,13 +30,9 @@ import {
   formatPriceCents,
 } from '../../src/components/SignalBadges';
 import { CATALOG_ALIAS } from '../../src/db/databaseManager';
-import type { CatalogSyncStage } from '../../src/services/catalogSync';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import { useSettingsStore } from '../../src/store/settingsStore';
 import { colors, radius, spacing } from '../../src/theme';
-
-const DEFAULT_CATALOG_MANIFEST_URL =
-  'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json';
 
 interface MarketplaceOption {
   provider: PricingProvider;
@@ -80,15 +79,6 @@ const PRICE_METRICS: readonly {
 ];
 
 const BULK_CUTOFF_PRESETS_CENTS = [50, 100, 200, 500] as const;
-
-const SYNC_STAGE_LABELS: Record<CatalogSyncStage, string> = {
-  checking: 'Checking manifest...',
-  downloading: 'Downloading snapshot...',
-  verifying: 'Verifying SHA-256...',
-  decompressing: 'Decompressing SQLite...',
-  swapping: 'Swapping read-only catalog...',
-  complete: 'Catalog ready',
-};
 
 interface CatalogSnapshotStats {
   catalogVersion: string | null;
@@ -150,18 +140,6 @@ function readCatalogSnapshotStats(): CatalogSnapshotStats | null {
   }
 }
 
-function resolveCatalogManifestUrl(): string {
-  const fromConfig = Constants.expoConfig?.extra?.catalogManifestUrl;
-  if (typeof fromConfig === 'string' && fromConfig.trim().length > 0) {
-    return fromConfig.trim();
-  }
-  const fromEnv = process.env.EXPO_PUBLIC_CATALOG_MANIFEST_URL;
-  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) {
-    return fromEnv.trim();
-  }
-  return DEFAULT_CATALOG_MANIFEST_URL;
-}
-
 function formatIsoShort(iso: string | null | undefined): string {
   if (!iso) return '—';
   if (iso.length >= 16 && iso.includes('T')) {
@@ -184,6 +162,10 @@ export default function SettingsScreen() {
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const catalogSyncStage = useSettingsStore((s) => s.catalogSyncStage);
   const catalogSyncError = useSettingsStore((s) => s.catalogSyncError);
+  const catalogDownloadProgress = useSettingsStore((s) => s.catalogDownloadProgress);
+  const catalogBytesWritten = useSettingsStore((s) => s.catalogBytesWritten);
+  const catalogTotalBytes = useSettingsStore((s) => s.catalogTotalBytes);
+  const skippedCatalogVersion = useSettingsStore((s) => s.skippedCatalogVersion);
   const lastCatalogSyncedAt = useSettingsStore((s) => s.lastCatalogSyncedAt);
 
   const setPricingProvider = useSettingsStore((s) => s.setPricingProvider);
@@ -195,6 +177,7 @@ export default function SettingsScreen() {
   const setExcludeBulkFromTotal = useSettingsStore((s) => s.setExcludeBulkFromTotal);
   const setBulkCutoffCents = useSettingsStore((s) => s.setBulkCutoffCents);
   const syncCatalog = useSettingsStore((s) => s.syncCatalog);
+  const skipCatalogUpdate = useSettingsStore((s) => s.skipCatalogUpdate);
   const refreshCatalogStatus = useSettingsStore((s) => s.refreshCatalogStatus);
 
   const [editingPreset, setEditingPreset] = useState<FlagPreset | null>(null);
@@ -231,7 +214,7 @@ export default function SettingsScreen() {
     if (isCatalogSyncing) return;
     setSyncFeedback(null);
     const manifestUrl = resolveCatalogManifestUrl();
-    const result = await syncCatalog(manifestUrl);
+    const result = await syncCatalog(manifestUrl, { force: true, manual: true });
     refreshCatalogStatus();
 
     if (result.status === 'updated') {
@@ -240,6 +223,8 @@ export default function SettingsScreen() {
       );
     } else if (result.status === 'up_to_date') {
       setSyncFeedback(`Catalog v${result.version} is already up to date.`);
+    } else if (result.status === 'cancelled') {
+      setSyncFeedback('Catalog download cancelled.');
     } else if (result.status === 'incompatible_schema') {
       setSyncFeedback(
         `App update required: remote schema v${result.remoteSchemaVersion} (app supports v${result.expectedSchemaVersion}).`,
@@ -645,35 +630,79 @@ export default function SettingsScreen() {
           </View>
         ) : null}
 
-        <Pressable
-          style={({ pressed }) => [
-            styles.updateCatalogBtn,
-            isCatalogSyncing && styles.btnDisabled,
-            pressed && !isCatalogSyncing && styles.btnPressed,
-          ]}
-          disabled={isCatalogSyncing}
-          onPress={handleCheckCatalogUpdate}
-        >
-          {isCatalogSyncing ? (
-            <>
-              <ActivityIndicator size="small" color={colors.textInverse} />
-              <Text style={styles.updateCatalogText}>
-                {SYNC_STAGE_LABELS[catalogSyncStage]}
+        {!isCatalogSyncing &&
+        skippedCatalogVersion !== null &&
+        skippedCatalogVersion > catalogVersion ? (
+          <Text style={styles.helperCaption}>
+            Update v{skippedCatalogVersion} was skipped — tap below to download anytime.
+          </Text>
+        ) : null}
+
+        {isCatalogSyncing ? (
+          <View style={styles.syncProgressBox}>
+            <View style={styles.syncProgressHeader}>
+              <ActivityIndicator size="small" color={colors.accent} />
+              <Text style={styles.syncProgressText} numberOfLines={2}>
+                {formatCatalogSyncStatusText(
+                  catalogSyncStage,
+                  catalogBytesWritten,
+                  catalogTotalBytes,
+                  catalogDownloadProgress,
+                )}
               </Text>
-            </>
-          ) : (
-            <>
-              <Ionicons
-                name="cloud-download-outline"
-                size={18}
-                color={colors.textInverse}
+            </View>
+            <View style={styles.syncProgressTrack}>
+              <View
+                style={[
+                  styles.syncProgressFill,
+                  {
+                    width: `${Math.round(
+                      (catalogSyncStage === 'downloading'
+                        ? (catalogDownloadProgress ?? 0.2) * 0.85
+                        : catalogSyncStage === 'verifying'
+                          ? 0.9
+                          : catalogSyncStage === 'decompressing'
+                            ? 0.94
+                            : catalogSyncStage === 'swapping'
+                              ? 0.98
+                              : 0.1) * 100,
+                    )}%`,
+                  },
+                ]}
               />
-              <Text style={styles.updateCatalogText}>
-                Check for Catalog Update
-              </Text>
-            </>
-          )}
-        </Pressable>
+            </View>
+            <Pressable
+              style={({ pressed }) => [
+                styles.cancelCatalogBtn,
+                pressed && styles.btnPressed,
+              ]}
+              onPress={() => {
+                skipCatalogUpdate();
+                setSyncFeedback('Catalog download cancelled.');
+              }}
+            >
+              <Ionicons name="close-circle-outline" size={16} color={colors.textSecondary} />
+              <Text style={styles.cancelCatalogText}>Cancel</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <Pressable
+            style={({ pressed }) => [
+              styles.updateCatalogBtn,
+              pressed && styles.btnPressed,
+            ]}
+            onPress={handleCheckCatalogUpdate}
+          >
+            <Ionicons
+              name="cloud-download-outline"
+              size={18}
+              color={colors.textInverse}
+            />
+            <Text style={styles.updateCatalogText}>
+              {catalogAttached ? 'Check for Catalog Update' : 'Download Catalog'}
+            </Text>
+          </Pressable>
+        )}
       </View>
 
       {/* Flagging Rule Editor Modal */}
@@ -1105,6 +1134,54 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 12,
     color: '#86EFAC',
+  },
+  syncProgressBox: {
+    backgroundColor: colors.bg,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  syncProgressHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  syncProgressText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    color: colors.textPrimary,
+  },
+  syncProgressTrack: {
+    height: 6,
+    width: '100%',
+    borderRadius: radius.pill,
+    backgroundColor: colors.border,
+    overflow: 'hidden',
+  },
+  syncProgressFill: {
+    height: '100%',
+    borderRadius: radius.pill,
+    backgroundColor: colors.accent,
+  },
+  cancelCatalogBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    backgroundColor: colors.surfaceElevated,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    paddingVertical: 9,
+  },
+  cancelCatalogText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textSecondary,
   },
   updateCatalogBtn: {
     flexDirection: 'row',

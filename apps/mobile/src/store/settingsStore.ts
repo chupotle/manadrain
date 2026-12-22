@@ -1,6 +1,6 @@
 /**
  * settingsStore — Persisted user preferences, pricing marketplace/metric,
- * built-in & custom flagging presets, scanner toggles, and catalog status.
+ * built-in & custom flagging presets, scanner toggles, and catalog sync state.
  */
 
 import {
@@ -12,7 +12,12 @@ import {
   type PricingProvider,
 } from '@manadrain/core';
 import { create } from 'zustand';
-import type { CatalogSyncResult, CatalogSyncStage } from '../services/catalogSync';
+import {
+  DEFAULT_CATALOG_MANIFEST_URL,
+  SKIPPED_CATALOG_VERSION_KEY,
+  type CatalogSyncResult,
+  type CatalogSyncStage,
+} from '../services/catalogSync';
 import { getAppServices, hasAppServices } from './serviceRegistry';
 
 export interface SettingsState {
@@ -30,6 +35,16 @@ export interface SettingsState {
   catalogAttached: boolean;
   catalogSyncStage: CatalogSyncStage | 'idle';
   catalogSyncError: string | null;
+  catalogDownloadProgress: number | null;
+  catalogBytesWritten: number;
+  catalogTotalBytes: number;
+  catalogSyncMessage: string | null;
+  catalogBannerDismissed: boolean;
+  catalogSyncManual: boolean;
+  sessionSkippedCatalog: boolean;
+  skippedCatalogVersion: number | null;
+  pendingCatalogVersion: number | null;
+  lastCatalogManifestUrl: string | null;
   lastCatalogSyncedAt: string | null;
 
   hydrate: () => void;
@@ -46,8 +61,11 @@ export interface SettingsState {
   setBulkCutoffCents: (cents: number) => void;
   syncCatalog: (
     manifestUrl: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean; manual?: boolean },
   ) => Promise<CatalogSyncResult>;
+  skipCatalogUpdate: () => void;
+  retryCatalogSync: (manifestUrl?: string) => Promise<CatalogSyncResult>;
+  dismissCatalogBanner: () => void;
   refreshCatalogStatus: () => void;
   reset: () => void;
 }
@@ -72,6 +90,8 @@ function parseIntOr(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+let activeSyncRunId = 0;
+
 const INITIAL_DATA = {
   hydrated: false,
   pricingProvider: 'tcgplayer' as PricingProvider,
@@ -87,6 +107,16 @@ const INITIAL_DATA = {
   catalogAttached: false,
   catalogSyncStage: 'idle' as CatalogSyncStage | 'idle',
   catalogSyncError: null as string | null,
+  catalogDownloadProgress: null as number | null,
+  catalogBytesWritten: 0,
+  catalogTotalBytes: 0,
+  catalogSyncMessage: null as string | null,
+  catalogBannerDismissed: false,
+  catalogSyncManual: false,
+  sessionSkippedCatalog: false,
+  skippedCatalogVersion: null as number | null,
+  pendingCatalogVersion: null as number | null,
+  lastCatalogManifestUrl: null as string | null,
   lastCatalogSyncedAt: null as string | null,
 };
 
@@ -113,6 +143,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const activePresetId = raw.active_preset_id || DEFAULT_FLAG_PRESET_ID;
     const catalogVersion =
       catalogState.version ?? parseIntOr(raw.catalog_version, 0);
+    const parsedSkipped = parseIntOr(raw[SKIPPED_CATALOG_VERSION_KEY], 0);
+    const skippedCatalogVersion = parsedSkipped > 0 ? parsedSkipped : null;
 
     set({
       hydrated: true,
@@ -127,6 +159,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       bulkCutoffCents: Math.max(0, parseIntOr(raw.bulk_cutoff_cents, 100)),
       catalogVersion,
       catalogAttached: catalogState.attached,
+      skippedCatalogVersion,
       lastCatalogSyncedAt: raw.catalog_synced_at ?? null,
     });
   },
@@ -235,13 +268,68 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   syncCatalog: async (manifestUrl, options) => {
+    const force = Boolean(options?.force);
+    const manual = Boolean(options?.manual ?? options?.force);
+
+    if (!force && get().sessionSkippedCatalog) {
+      return { status: 'cancelled' };
+    }
+
     const { catalogSync, dbManager, userRepo } = getAppServices();
-    set({ catalogSyncStage: 'checking', catalogSyncError: null });
+    activeSyncRunId += 1;
+    const runId = activeSyncRunId;
+
+    if (force) {
+      userRepo.deleteSetting(SKIPPED_CATALOG_VERSION_KEY);
+    }
+
+    set({
+      catalogSyncStage: 'checking',
+      catalogSyncError: null,
+      catalogSyncMessage: null,
+      catalogDownloadProgress: null,
+      catalogBytesWritten: 0,
+      catalogTotalBytes: 0,
+      catalogBannerDismissed: false,
+      catalogSyncManual: manual,
+      pendingCatalogVersion: null,
+      lastCatalogManifestUrl: manifestUrl,
+      ...(force ? { sessionSkippedCatalog: false, skippedCatalogVersion: null } : {}),
+    });
 
     const result = await catalogSync.syncIfNeeded(manifestUrl, {
-      force: options?.force,
-      onStageChange: (stage) => set({ catalogSyncStage: stage }),
+      force,
+      onManifestResolved: (manifest) => {
+        if (activeSyncRunId !== runId) {
+          return;
+        }
+        set({
+          pendingCatalogVersion: manifest.catalogVersion,
+          catalogTotalBytes: Math.max(0, manifest.compressedBytes ?? 0),
+        });
+      },
+      onStageChange: (stage) => {
+        if (activeSyncRunId !== runId) {
+          return;
+        }
+        set({ catalogSyncStage: stage });
+      },
+      onProgress: (p) => {
+        if (activeSyncRunId !== runId) {
+          return;
+        }
+        set({
+          catalogDownloadProgress: p.progress,
+          catalogBytesWritten: p.bytesWritten,
+          catalogTotalBytes: p.totalBytesExpected,
+        });
+      },
     });
+
+    // If a skip or newer sync already superseded this run, don't overwrite state
+    if (activeSyncRunId !== runId) {
+      return result;
+    }
 
     const catalogState = dbManager.getCatalogState();
     if (result.status === 'updated') {
@@ -252,6 +340,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
         catalogSyncError: null,
+        catalogDownloadProgress: 1,
+        catalogSyncMessage: `Catalog v${result.version} ready`,
+        catalogBannerDismissed: false,
+        sessionSkippedCatalog: false,
+        skippedCatalogVersion: null,
+        pendingCatalogVersion: null,
         lastCatalogSyncedAt: now,
       });
     } else if (result.status === 'up_to_date') {
@@ -260,17 +354,51 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
         catalogSyncError: null,
+        catalogDownloadProgress: null,
+        catalogBytesWritten: 0,
+        catalogTotalBytes: 0,
+        pendingCatalogVersion: null,
+      });
+    } else if (result.status === 'skipped') {
+      set({
+        catalogAttached: catalogState.attached,
+        catalogSyncStage: 'idle',
+        catalogSyncError: null,
+        catalogDownloadProgress: null,
+        catalogBytesWritten: 0,
+        catalogTotalBytes: 0,
+        skippedCatalogVersion: result.version,
+        catalogBannerDismissed: true,
+        pendingCatalogVersion: null,
+      });
+    } else if (result.status === 'cancelled') {
+      set({
+        catalogAttached: catalogState.attached,
+        catalogSyncStage: 'idle',
+        catalogSyncError: null,
+        catalogDownloadProgress: null,
+        catalogBytesWritten: 0,
+        catalogTotalBytes: 0,
+        pendingCatalogVersion: null,
       });
     } else if (result.status === 'incompatible_schema') {
       set({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
+        catalogDownloadProgress: null,
+        catalogBytesWritten: 0,
+        catalogTotalBytes: 0,
+        pendingCatalogVersion: null,
         catalogSyncError: `Catalog schema v${result.remoteSchemaVersion} requires app update (supports v${result.expectedSchemaVersion})`,
       });
     } else {
       set({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
+        catalogDownloadProgress: null,
+        catalogBytesWritten: 0,
+        catalogTotalBytes: 0,
+        pendingCatalogVersion: null,
         catalogSyncError: result.message,
       });
     }
@@ -278,17 +406,89 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     return result;
   },
 
+  skipCatalogUpdate: () => {
+    activeSyncRunId += 1;
+    const state = get();
+    let hasCatalog = state.catalogAttached;
+    let nextSkippedVersion = state.skippedCatalogVersion;
+    let nextSessionSkipped = state.sessionSkippedCatalog;
+
+    if (hasAppServices()) {
+      const { catalogSync, userRepo, dbManager } = getAppServices();
+      catalogSync.cancelActiveSync();
+      hasCatalog = dbManager.hasCatalog() || state.catalogAttached;
+
+      if (hasCatalog) {
+        if (
+          state.pendingCatalogVersion !== null &&
+          state.pendingCatalogVersion > state.catalogVersion
+        ) {
+          userRepo.setSetting(
+            SKIPPED_CATALOG_VERSION_KEY,
+            String(state.pendingCatalogVersion),
+          );
+          nextSkippedVersion = state.pendingCatalogVersion;
+        } else {
+          // Skipped before manifest resolved; suppress auto-check for this session only
+          nextSessionSkipped = true;
+        }
+      } else {
+        // First launch (no local catalog yet): session-only skip so next launch can prompt again
+        nextSessionSkipped = true;
+      }
+    } else {
+      nextSessionSkipped = true;
+    }
+
+    set({
+      catalogAttached: hasCatalog,
+      catalogSyncStage: 'idle',
+      catalogSyncError: null,
+      catalogSyncMessage: null,
+      catalogDownloadProgress: null,
+      catalogBytesWritten: 0,
+      catalogTotalBytes: 0,
+      catalogBannerDismissed: true,
+      sessionSkippedCatalog: nextSessionSkipped,
+      skippedCatalogVersion: nextSkippedVersion,
+      pendingCatalogVersion: null,
+    });
+  },
+
+  retryCatalogSync: async (manifestUrl) => {
+    const resolvedUrl =
+      manifestUrl?.trim() ||
+      get().lastCatalogManifestUrl ||
+      DEFAULT_CATALOG_MANIFEST_URL;
+    return get().syncCatalog(resolvedUrl, { force: true, manual: true });
+  },
+
+  dismissCatalogBanner: () => {
+    set({
+      catalogBannerDismissed: true,
+      catalogSyncMessage: null,
+      catalogSyncError: null,
+    });
+  },
+
   refreshCatalogStatus: () => {
     if (!hasAppServices()) {
       return;
     }
-    const { dbManager } = getAppServices();
+    const { dbManager, userRepo } = getAppServices();
     const state = dbManager.getCatalogState();
+    const skippedRaw = userRepo.getSetting(SKIPPED_CATALOG_VERSION_KEY);
+    const parsedSkipped = skippedRaw ? Number.parseInt(skippedRaw, 10) : 0;
     set({
       catalogAttached: state.attached,
       catalogVersion: state.version ?? get().catalogVersion,
+      skippedCatalogVersion:
+        Number.isFinite(parsedSkipped) && parsedSkipped > 0 ? parsedSkipped : null,
     });
   },
 
-  reset: () => set({ ...INITIAL_DATA }),
+  reset: () => {
+    activeSyncRunId += 1;
+    set({ ...INITIAL_DATA });
+  },
 }));
