@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1](https://github.com/chupotle/manadrain/compare/v0.2.0...v0.2.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ci:** detect workflow_call via inputs.release_tag and fix Xcode 26 fmt consteval ([a87bca4](https://github.com/chupotle/manadrain/commit/a87bca409ff660e2ec60315efc77d72eff900f6f))
+* **ci:** detect workflow_call via inputs.release_tag and fix Xcode 26 fmt consteval in iOS check ([4b4f84b](https://github.com/chupotle/manadrain/commit/4b4f84b0319bec424f3989fee774399062a17a8e))
+* **mobile:** eliminate camera lag, prevent duplicate scans, and add camera selector ([25b7ef5](https://github.com/chupotle/manadrain/commit/25b7ef5787271321833a38b2ad52c0b26acf5d66))
+* **mobile:** eliminate camera lag, prevent duplicate scans, and add camera selector ([9a00d9b](https://github.com/chupotle/manadrain/commit/9a00d9bced1784f2e0428c717295822e2a5a2eba))
+
 ## [0.2.0](https://github.com/chupotle/manadrain/compare/v0.1.0...v0.2.0) (2026-12-22)
 
 
