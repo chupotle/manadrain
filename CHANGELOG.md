@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/chupotle/manadrain/compare/v0.2.1...v0.2.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **mobile:** non-blocking async OCR, light-bg card detection, and zero-tap stack scanning ([#8](https://github.com/chupotle/manadrain/issues/8)) ([99edf57](https://github.com/chupotle/manadrain/commit/99edf5713d898fcf9b749bf9f8df95a691ac7d0c))
+
 ## [0.2.1](https://github.com/chupotle/manadrain/compare/v0.2.0...v0.2.1) (2026-12-22)
 
 
