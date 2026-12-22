@@ -1,6 +1,6 @@
 {
   "name": "manadrain",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Offline-first MTG bulk scanner, instant lookup, and multi-commander EDHREC triage engine.",
   "packageManager": "pnpm@12.21.0",
