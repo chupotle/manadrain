@@ -132,7 +132,7 @@ export function evaluateFrameGate(
 export const DEFAULT_REMOVAL_DELTA_THRESHOLD = 0.26;
 export const DEFAULT_REMOVAL_DEBOUNCE_MS = 450;
 export const DEFAULT_SAME_CARD_COOLDOWN_MS = 2500;
-export const DEFAULT_WAKE_OCR_DELTA = 0.14;
+export const DEFAULT_WAKE_OCR_DELTA = 0.07;
 
 export type DedupLatchClearReason =
   | 'card_removed'

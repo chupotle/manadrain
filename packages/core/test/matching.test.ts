@@ -262,6 +262,40 @@ describe('parseCollectorStrip', () => {
     expect(parseCollectorStrip('™ & © 2024 Wizards of the Coast')).toBeNull();
     expect(parseCollectorStrip('Illustrated by Kev Walker')).toBeNull();
   });
+
+  it('parses real white-chute stack bottom strips including peeking-card duplicate lines (TLE 0156, TLA 0149, MAR 0096)', () => {
+    const coastalPiracy = parseCollectorStrip(
+      'U 0156\nTLE · EN NATHANIEL HIMAWAN\nTLE · EN NATHANIEL HIMAWAN',
+    );
+    expect(coastalPiracy).not.toBeNull();
+    expect(coastalPiracy!.setCode).toBe('tle');
+    expect(coastalPiracy!.collectorNumber).toBe('0156');
+    expect(coastalPiracy!.collectorNorm).toBe('156');
+    expect(coastalPiracy!.rarityCode).toBe('U');
+    expect(coastalPiracy!.rarity).toBe('uncommon');
+    expect(coastalPiracy!.language).toBe('en');
+    expect(coastalPiracy!.confidence).toBeGreaterThanOrEqual(0.95);
+
+    const priceOfFreedom = parseCollectorStrip('U 0149\nTLA · EN KOTAKAN');
+    expect(priceOfFreedom).not.toBeNull();
+    expect(priceOfFreedom!.setCode).toBe('tla');
+    expect(priceOfFreedom!.collectorNumber).toBe('0149');
+    expect(priceOfFreedom!.collectorNorm).toBe('149');
+    expect(priceOfFreedom!.rarityCode).toBe('U');
+    expect(priceOfFreedom!.rarity).toBe('uncommon');
+    expect(priceOfFreedom!.language).toBe('en');
+    expect(priceOfFreedom!.confidence).toBeGreaterThanOrEqual(0.95);
+
+    const warleadersCall = parseCollectorStrip('M 0096\nMAR · EN GEORGE PÉREZ & TOM SMITH');
+    expect(warleadersCall).not.toBeNull();
+    expect(warleadersCall!.setCode).toBe('mar');
+    expect(warleadersCall!.collectorNumber).toBe('0096');
+    expect(warleadersCall!.collectorNorm).toBe('96');
+    expect(warleadersCall!.rarityCode).toBe('M');
+    expect(warleadersCall!.rarity).toBe('mythic');
+    expect(warleadersCall!.language).toBe('en');
+    expect(warleadersCall!.confidence).toBeGreaterThanOrEqual(0.95);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -335,6 +369,74 @@ describe('MultiFrameVoter', () => {
     expect(decision.parsedCollector?.setCode).toBe('wot');
     expect(decision.parsedCollector?.collectorNorm).toBe('25');
     expect(decision.confidence).toBeGreaterThanOrEqual(0.92);
+  });
+
+  it('immediately commits on Frame 1 in Quick Mode for exact full-card-name matches (len >= 4, conf >= 0.90) even without a collector strip, while keeping short/fuzzy/low-conf cards on multi-frame voting', () => {
+    const realStackCards: OracleCard[] = [
+      ...SAMPLE_ORACLE_CARDS,
+      makeOracleCard({ id: 9, oracleId: 'oracle-coastal-piracy', name: 'Coastal Piracy' }),
+      makeOracleCard({ id: 10, oracleId: 'oracle-price-of-freedom', name: 'Price of Freedom' }),
+      makeOracleCard({ id: 11, oracleId: 'oracle-warleaders-call', name: "Warleader's Call" }),
+      makeOracleCard({ id: 12, oracleId: 'oracle-opt', name: 'Opt' }),
+    ];
+
+    const voter = new MultiFrameVoter({ quickMode: true });
+
+    // Borderless Warleader's Call with exact title and no collector strip -> Frame-1 fast commit!
+    const dBorderless = voter.addFrame(
+      {
+        titleText: "Warleader's Call",
+        bottomStripText: '',
+        titleConfidence: 0.95,
+        timestampMs: 1000,
+      },
+      realStackCards,
+    );
+    expect(dBorderless.status).toBe('committed');
+    expect(dBorderless.reason).toBe('fast_commit');
+    expect(dBorderless.framesSeen).toBe(1);
+    expect(dBorderless.winner?.oracleId).toBe('oracle-warleaders-call');
+
+    // Exact Coastal Piracy at 0.90 confidence without bottom strip -> Frame-1 fast commit!
+    voter.reset();
+    const dCoastal = voter.addFrame(
+      {
+        titleText: 'Coastal Piracy',
+        bottomStripText: '',
+        titleConfidence: 0.9,
+        timestampMs: 1100,
+      },
+      realStackCards,
+    );
+    expect(dCoastal.status).toBe('committed');
+    expect(dCoastal.reason).toBe('fast_commit');
+    expect(dCoastal.winner?.oracleId).toBe('oracle-coastal-piracy');
+
+    // Very short 3-letter card ("Opt") without collector strip -> waits for multi-frame consensus
+    voter.reset();
+    const dShort = voter.addFrame(
+      {
+        titleText: 'Opt',
+        bottomStripText: '',
+        titleConfidence: 0.96,
+        timestampMs: 1200,
+      },
+      realStackCards,
+    );
+    expect(dShort.status).toBe('pending');
+
+    // Fuzzy title ("Rhystlc 5tudy") without collector strip -> waits for multi-frame consensus
+    voter.reset();
+    const dFuzzy = voter.addFrame(
+      {
+        titleText: 'Rhystlc 5tudy',
+        bottomStripText: '',
+        titleConfidence: 0.96,
+        timestampMs: 1300,
+      },
+      realStackCards,
+    );
+    expect(dFuzzy.status).toBe('pending');
   });
 
   it('does NOT fast-commit on Frame 1 when collector strip is missing or confidence is low; votes across 3 foil-glare frames', () => {

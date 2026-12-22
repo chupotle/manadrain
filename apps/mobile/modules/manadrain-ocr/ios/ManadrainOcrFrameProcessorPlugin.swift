@@ -6,20 +6,53 @@ import UIKit
 import Vision
 import VisionCamera
 
-/// Thin native iOS VisionCamera v4 Frame Processor Plugin (`"scanCardRois"`).
+/// Thin non-blocking native iOS VisionCamera v4 Frame Processor Plugin (`"scanCardRois"`).
 ///
-/// Stage 0: Computes fast Y-plane `meanLuma`, `sharpness` (4-neighbor Laplacian variance),
-/// `glareRatio` (fraction of saturated pixels >= 248), and an 8x8 `lumaSignature` inside
-/// the portrait card guide ROI.
+/// Stage 0 (`<0.5 ms` Y-plane):
+/// - Detects card bounds on light backgrounds (e.g. white 3D-printed chute) via a 64x64 strided
+///   luma/edge scan, falling back cleanly to `arguments["cardRect"]` on dark playmats.
+/// - Computes `meanLuma`, `sharpness` (4-neighbor Laplacian variance), `glareRatio`
+///   (fraction of saturated pixels >= 248), and an 8x8 `lumaSignature` inside the 8%-inset
+///   interior of the detected card so black borders and white chute walls never distort stats.
+/// - Tracks native motion and `sawMotionSinceLatch` for zero-tap stack scanning.
 ///
-/// Stage 1: Uses Apple Vision `VNRecognizeTextRequest` with `usesLanguageCorrection = false`
-/// (critical for MTG proper nouns and collector strip codes) and native `regionOfInterest`
-/// scoped to ONLY the top title strip (~6%-16%) and bottom collector strip (~88%-98%).
+/// Stage 1 (100% non-blocking async Apple Vision):
+/// - Dispatches `VNRecognizeTextRequest` on `DispatchQueue.global(qos: .userInitiated)` whenever
+///   `!ocrInFlight` and Stage 0 / stack-wake gates pass; returns immediately in `<2 ms`.
+/// - Delivers completed OCR results (`ocrSkipped = false`, `asyncResult = true`) on the next tick.
 @objc(ManadrainOcrFrameProcessorPlugin)
 public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
+  private static let latchMotionSpikeThreshold = 0.055
+  private static let latchSettledMotionThreshold = 0.045
+  private static let cardInteriorInset = 0.08
+  private static let boundsGridSize = 64
+
+  private struct YStats {
+    let meanLuma: Double
+    let sharpness: Double
+    let glareRatio: Double
+    let lumaSignature: [Double]
+  }
+
+  private struct CompletedOcrPayload {
+    let titleText: String
+    let bottomText: String
+    let titleConfidence: Double
+    let bottomConfidence: Double
+    let stats: YStats
+    let detectedCardRect: CGRect?
+  }
+
   private let defaultRecognitionLevel: VNRequestTextRecognitionLevel
+  private let stateLock = NSLock()
+  private var ocrInFlight: Bool = false
+  private var completedOcr: CompletedOcrPayload? = nil
+
   private var prevLumaSignature: [Double]?
+  private var prevIsLatched: Bool = false
+  private var prevLatchedSignature: [Double]?
+  private var sawMotionSinceLatch: Bool = false
 
   public override init(proxy: VisionCameraProxyHolder, options: [AnyHashable: Any]! = [:]) {
     let mode = (options?["recognitionLevel"] as? String)?.lowercased() ?? "fast"
@@ -29,6 +62,26 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   public override func callback(_ frame: Frame, withArguments arguments: [AnyHashable: Any]?) -> Any? {
     let startTime = CFAbsoluteTimeGetCurrent()
+
+    // 1. Immediately return any completed background Vision OCR pass
+    stateLock.lock()
+    let ready = completedOcr
+    completedOcr = nil
+    stateLock.unlock()
+
+    if let ready = ready {
+      return buildResult(
+        titleText: ready.titleText,
+        bottomText: ready.bottomText,
+        titleConfidence: ready.titleConfidence,
+        bottomConfidence: ready.bottomConfidence,
+        stats: ready.stats,
+        detectedCardRect: ready.detectedCardRect,
+        ocrSkipped: false,
+        asyncResult: true,
+        startTime: startTime
+      )
+    }
 
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(frame.buffer) else {
       return emptyResult(startTime: startTime, ocrSkipped: true)
@@ -42,10 +95,14 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       defaultH: 0.56
     )
 
-    let titleYStart = clamp(readDouble(arguments, "titleYStart", 0.06), 0.0, 0.45)
-    let titleYEnd = clamp(readDouble(arguments, "titleYEnd", 0.16), titleYStart + 0.02, 0.50)
-    let bottomYStart = clamp(readDouble(arguments, "bottomYStart", 0.88), 0.55, 0.96)
-    let bottomYEnd = clamp(readDouble(arguments, "bottomYEnd", 0.98), bottomYStart + 0.02, 1.0)
+    let titleYStart = clamp(readDouble(arguments, "titleYStart", 0.02), 0.0, 0.45)
+    let titleYEnd = clamp(readDouble(arguments, "titleYEnd", 0.15), titleYStart + 0.02, 0.50)
+    let titleXStart = clamp(readDouble(arguments, "titleXStart", 0.03), 0.0, 0.50)
+    let titleXEnd = clamp(readDouble(arguments, "titleXEnd", 0.80), titleXStart + 0.20, 1.0)
+    let bottomYStart = clamp(readDouble(arguments, "bottomYStart", 0.85), 0.55, 0.96)
+    let bottomYEnd = clamp(readDouble(arguments, "bottomYEnd", 0.97), bottomYStart + 0.02, 1.0)
+    let bottomXStart = clamp(readDouble(arguments, "bottomXStart", 0.02), 0.0, 0.50)
+    let bottomXEnd = clamp(readDouble(arguments, "bottomXEnd", 0.65), bottomXStart + 0.20, 1.0)
 
     let minSharpness = readDouble(arguments, "minSharpness", 18.0)
     let maxGlareRatio = readDouble(arguments, "maxGlareRatio", 0.18)
@@ -54,7 +111,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let runOcr = readBool(arguments, "runOcr", true)
     let skipOcrIfGated = readBool(arguments, "skipOcrIfGated", true)
     let isLatched = readBool(arguments, "isLatched", false)
-    let wakeOcrDelta = readDouble(arguments, "wakeOcrDelta", 0.14)
+    let wakeOcrDelta = readDouble(arguments, "wakeOcrDelta", 0.07)
     let latchedSignature = readDoubleArray(arguments, "latchedSignature")
 
     let levelParam = (arguments?["recognitionLevel"] as? String)?.lowercased()
@@ -64,97 +121,147 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       return self.defaultRecognitionLevel
     }()
 
-    let stats = computeYPlaneStats(pixelBuffer: pixelBuffer, cardRect: cardRect)
+    let orientation = frame.orientation
 
-    // Native frame-to-frame motion delta (skip Vision OCR immediately when moving fast)
+    // 2. Stage 0: Fast auto card-bounds detection on light background (<0.5 ms) + 8%-inset interior stats
+    let (detectedCardRect, stats) = analyzeYPlane(
+      pixelBuffer: pixelBuffer,
+      orientation: orientation,
+      fallbackCardRect: cardRect
+    )
+    let effectiveCardRect = detectedCardRect ?? cardRect
+
+    // Native frame-to-frame motion delta inside the card interior
     let motionDelta = computeSignatureDelta(prevLumaSignature, stats.lumaSignature)
     if !stats.lumaSignature.isEmpty {
       prevLumaSignature = stats.lumaSignature
     }
 
-    // Native latched idle fast-skip (<1 ms, zero Vision requests while holding a scanned card)
-    let latchedIdle: Bool = {
+    // Track zero-tap stack-scanning wake state (`sawMotionSinceLatch`)
+    let latchedChanged =
+      (isLatched != prevIsLatched) ||
+      (isLatched && signaturesDiffer(prevLatchedSignature, latchedSignature))
+    if !isLatched || latchedChanged {
+      sawMotionSinceLatch = false
+    }
+    prevIsLatched = isLatched
+    prevLatchedSignature = (isLatched && latchedSignature != nil) ? latchedSignature : nil
+
+    if isLatched && motionDelta >= Self.latchMotionSpikeThreshold {
+      sawMotionSinceLatch = true
+    }
+
+    let wakeFromMotionSettled =
+      isLatched && sawMotionSinceLatch && motionDelta < Self.latchSettledMotionThreshold
+    let wakeFromSigDelta: Bool = {
       guard isLatched, let latched = latchedSignature, !latched.isEmpty, !stats.lumaSignature.isEmpty else {
         return false
       }
-      return computeSignatureDelta(latched, stats.lumaSignature) < wakeOcrDelta
+      return computeSignatureDelta(latched, stats.lumaSignature) >= wakeOcrDelta
     }()
 
-    let gatedOut =
-      !runOcr ||
-      latchedIdle ||
-      (skipOcrIfGated && (
-        motionDelta > maxMotionDelta ||
-        stats.meanLuma < minMeanLuma ||
-        stats.sharpness < minSharpness ||
-        stats.glareRatio > maxGlareRatio
-      ))
+    let latchedIdle = isLatched && !wakeFromMotionSettled && !wakeFromSigDelta
 
-    if gatedOut {
-      return buildResult(
-        titleText: "",
-        bottomText: "",
-        titleConfidence: 0.0,
-        bottomConfidence: 0.0,
-        stats: stats,
-        ocrSkipped: true,
-        startTime: startTime
+    let gatesPass =
+      !skipOcrIfGated || (
+        motionDelta <= maxMotionDelta &&
+        stats.meanLuma >= minMeanLuma &&
+        stats.sharpness >= minSharpness &&
+        stats.glareRatio <= maxGlareRatio
       )
+
+    // 3. Launch non-blocking background Apple Vision OCR pass when eligible
+    if runOcr && !latchedIdle && gatesPass {
+      var acquiredFlight = false
+      stateLock.lock()
+      if !ocrInFlight {
+        ocrInFlight = true
+        acquiredFlight = true
+      }
+      stateLock.unlock()
+
+      if acquiredFlight {
+        sawMotionSinceLatch = false
+
+        // Vision normalized ROI uses bottom-left origin (y = 0 at bottom, y = 1 at top)
+        let titleTop = effectiveCardRect.origin.y + effectiveCardRect.size.height * titleYStart
+        let titleHeight = effectiveCardRect.size.height * (titleYEnd - titleYStart)
+        let titleOriginX = clamp(effectiveCardRect.origin.x + effectiveCardRect.size.width * titleXStart, 0.0, 0.96)
+        let titleOriginY = clamp(1.0 - (titleTop + titleHeight), 0.0, 0.96)
+        let titleVisionRoi = CGRect(
+          x: titleOriginX,
+          y: titleOriginY,
+          width: clamp(effectiveCardRect.size.width * (titleXEnd - titleXStart), 0.02, 1.0 - titleOriginX),
+          height: clamp(titleHeight, 0.02, 1.0 - titleOriginY)
+        )
+
+        let bottomTop = effectiveCardRect.origin.y + effectiveCardRect.size.height * bottomYStart
+        let bottomHeight = effectiveCardRect.size.height * (bottomYEnd - bottomYStart)
+        let bottomOriginX = clamp(effectiveCardRect.origin.x + effectiveCardRect.size.width * bottomXStart, 0.0, 0.96)
+        let bottomOriginY = clamp(1.0 - (bottomTop + bottomHeight), 0.0, 0.96)
+        let bottomVisionRoi = CGRect(
+          x: bottomOriginX,
+          y: bottomOriginY,
+          width: clamp(effectiveCardRect.size.width * (bottomXEnd - bottomXStart), 0.02, 1.0 - bottomOriginX),
+          height: clamp(bottomHeight, 0.02, 1.0 - bottomOriginY)
+        )
+
+        let cgOrientation = mapOrientation(orientation)
+        let capturedStats = stats
+        let capturedRect = detectedCardRect
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          guard let self = self else { return }
+          defer {
+            self.stateLock.lock()
+            self.ocrInFlight = false
+            self.stateLock.unlock()
+          }
+
+          let titleReq = self.makeTextRequest(roi: titleVisionRoi, level: recognitionLevel)
+          let bottomReq = self.makeTextRequest(roi: bottomVisionRoi, level: recognitionLevel)
+          let handler = VNImageRequestHandler(
+            cvPixelBuffer: pixelBuffer,
+            orientation: cgOrientation,
+            options: [:]
+          )
+
+          var titleOut: (text: String, confidence: Double) = ("", 0.0)
+          var bottomOut: (text: String, confidence: Double) = ("", 0.0)
+          do {
+            try handler.perform([titleReq, bottomReq])
+            titleOut = self.extractText(from: titleReq)
+            bottomOut = self.extractText(from: bottomReq)
+          } catch {
+            // Deliver empty OCR payload so pipeline remains responsive
+          }
+
+          let payload = CompletedOcrPayload(
+            titleText: titleOut.text,
+            bottomText: bottomOut.text,
+            titleConfidence: titleOut.confidence,
+            bottomConfidence: bottomOut.confidence,
+            stats: capturedStats,
+            detectedCardRect: capturedRect
+          )
+
+          self.stateLock.lock()
+          self.completedOcr = payload
+          self.stateLock.unlock()
+        }
+      }
     }
 
-    // Vision normalized ROI uses bottom-left origin (y = 0 at bottom, y = 1 at top)
-    let titleTop = cardRect.origin.y + cardRect.size.height * titleYStart
-    let titleHeight = cardRect.size.height * (titleYEnd - titleYStart)
-    let titleVisionRoi = CGRect(
-      x: clamp(cardRect.origin.x + cardRect.size.width * 0.04, 0.0, 0.98),
-      y: clamp(1.0 - (titleTop + titleHeight), 0.0, 0.98),
-      width: clamp(cardRect.size.width * 0.92, 0.02, 1.0),
-      height: clamp(titleHeight, 0.02, 1.0)
-    )
-
-    let bottomTop = cardRect.origin.y + cardRect.size.height * bottomYStart
-    let bottomHeight = cardRect.size.height * (bottomYEnd - bottomYStart)
-    let bottomVisionRoi = CGRect(
-      x: clamp(cardRect.origin.x + cardRect.size.width * 0.03, 0.0, 0.98),
-      y: clamp(1.0 - (bottomTop + bottomHeight), 0.0, 0.98),
-      width: clamp(cardRect.size.width * 0.94, 0.02, 1.0),
-      height: clamp(bottomHeight, 0.02, 1.0)
-    )
-
-    let titleReq = makeTextRequest(roi: titleVisionRoi, level: recognitionLevel)
-    let bottomReq = makeTextRequest(roi: bottomVisionRoi, level: recognitionLevel)
-
-    let cgOrientation = mapOrientation(frame.orientation)
-    let handler = VNImageRequestHandler(
-      cvPixelBuffer: pixelBuffer,
-      orientation: cgOrientation,
-      options: [:]
-    )
-
-    do {
-      try handler.perform([titleReq, bottomReq])
-    } catch {
-      return buildResult(
-        titleText: "",
-        bottomText: "",
-        titleConfidence: 0.0,
-        bottomConfidence: 0.0,
-        stats: stats,
-        ocrSkipped: false,
-        startTime: startTime
-      )
-    }
-
-    let titleOut = extractText(from: titleReq)
-    let bottomOut = extractText(from: bottomReq)
-
+    // 4. Return immediately in <2 ms with lightweight Stage 0 stats while Vision runs asynchronously
     return buildResult(
-      titleText: titleOut.text,
-      bottomText: bottomOut.text,
-      titleConfidence: titleOut.confidence,
-      bottomConfidence: bottomOut.confidence,
+      titleText: "",
+      bottomText: "",
+      titleConfidence: 0.0,
+      bottomConfidence: 0.0,
       stats: stats,
-      ocrSkipped: false,
+      detectedCardRect: detectedCardRect,
+      ocrSkipped: true,
+      asyncResult: false,
       startTime: startTime
     )
   }
@@ -195,55 +302,89 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     return (lines.joined(separator: "\n"), avgConf)
   }
 
-  private struct YStats {
-    let meanLuma: Double
-    let sharpness: Double
-    let glareRatio: Double
-    let lumaSignature: [Double]
-  }
-
-  private func computeYPlaneStats(pixelBuffer: CVPixelBuffer, cardRect: CGRect) -> YStats {
+  /// Locks `pixelBuffer` once to run `<0.5 ms` light-background card-bounds detection
+  /// and 8%-inset interior Stage 0 Y-plane statistics before releasing the lock.
+  private func analyzeYPlane(
+    pixelBuffer: CVPixelBuffer,
+    orientation: UIImage.Orientation,
+    fallbackCardRect: CGRect
+  ) -> (CGRect?, YStats) {
     CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
     let isPlanar = CVPixelBufferIsPlanar(pixelBuffer)
-    let width = isPlanar ? CVPixelBufferGetWidthOfPlane(pixelBuffer, 0) : CVPixelBufferGetWidth(pixelBuffer)
-    let height = isPlanar ? CVPixelBufferGetHeightOfPlane(pixelBuffer, 0) : CVPixelBufferGetHeight(pixelBuffer)
+    let srcWidth = isPlanar ? CVPixelBufferGetWidthOfPlane(pixelBuffer, 0) : CVPixelBufferGetWidth(pixelBuffer)
+    let srcHeight = isPlanar ? CVPixelBufferGetHeightOfPlane(pixelBuffer, 0) : CVPixelBufferGetHeight(pixelBuffer)
     let bytesPerRow = isPlanar
       ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
       : CVPixelBufferGetBytesPerRow(pixelBuffer)
 
     guard
-      width > 8,
-      height > 8,
+      srcWidth > 8,
+      srcHeight > 8,
       let baseAddress = isPlanar
         ? CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
         : CVPixelBufferGetBaseAddress(pixelBuffer)
     else {
-      return YStats(meanLuma: 0, sharpness: 0, glareRatio: 0, lumaSignature: [])
+      return (nil, YStats(meanLuma: 0, sharpness: 0, glareRatio: 0, lumaSignature: []))
     }
 
     let bytes = baseAddress.assumingMemoryBound(to: UInt8.self)
     let bytesPerPixel = isPlanar ? 1 : 4
 
-    func sampleLuma(_ x: Int, _ y: Int) -> Int {
-      let cx = min(max(x, 0), width - 1)
-      let cy = min(max(y, 0), height - 1)
+    let rotationDegrees: Int = {
+      switch orientation {
+      case .right, .rightMirrored: return 90
+      case .down, .downMirrored: return 180
+      case .left, .leftMirrored: return 270
+      default: return 0
+      }
+    }()
+
+    let uprightWidth = (rotationDegrees == 90 || rotationDegrees == 270) ? srcHeight : srcWidth
+    let uprightHeight = (rotationDegrees == 90 || rotationDegrees == 270) ? srcWidth : srcHeight
+
+    func sampleUprightLuma(_ ux: Int, _ uy: Int) -> Int {
+      let sx: Int
+      let sy: Int
+      switch rotationDegrees {
+      case 90:
+        sx = uy
+        sy = srcHeight - 1 - ux
+      case 180:
+        sx = srcWidth - 1 - ux
+        sy = srcHeight - 1 - uy
+      case 270:
+        sx = srcWidth - 1 - uy
+        sy = ux
+      default:
+        sx = ux
+        sy = uy
+      }
+      let cx = min(max(sx, 0), srcWidth - 1)
+      let cy = min(max(sy, 0), srcHeight - 1)
       let offset = cy * bytesPerRow + cx * bytesPerPixel
       if isPlanar {
         return Int(bytes[offset])
       }
-      // BGRA luma approximation: 0.114*B + 0.587*G + 0.299*R
       let b = Int(bytes[offset])
       let g = Int(bytes[offset + 1])
       let r = Int(bytes[offset + 2])
       return (29 * b + 150 * g + 77 * r) >> 8
     }
 
-    let x0 = min(max(Int(cardRect.origin.x * Double(width)), 0), width - 1)
-    let y0 = min(max(Int(cardRect.origin.y * Double(height)), 0), height - 1)
-    let roiW = min(max(8, Int(cardRect.size.width * Double(width))), width - x0)
-    let roiH = min(max(8, Int(cardRect.size.height * Double(height))), height - y0)
+    let detectedRect = detectCardBoundsOnLightBg(
+      uprightWidth: uprightWidth,
+      uprightHeight: uprightHeight,
+      sampleLuma: sampleUprightLuma
+    )
+    let effectiveCardRect = detectedRect ?? fallbackCardRect
+    let statsRect = insetRect(effectiveCardRect, insetFraction: Self.cardInteriorInset)
+
+    let x0 = min(max(Int(statsRect.origin.x * Double(uprightWidth)), 0), uprightWidth - 1)
+    let y0 = min(max(Int(statsRect.origin.y * Double(uprightHeight)), 0), uprightHeight - 1)
+    let roiW = min(max(8, Int(statsRect.size.width * Double(uprightWidth))), uprightWidth - x0)
+    let roiH = min(max(8, Int(statsRect.size.height * Double(uprightHeight))), uprightHeight - y0)
 
     let gridSize = 8
     var signature: [Double] = []
@@ -269,7 +410,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         while py < cellY1 {
           var px = cellX0
           while px < cellX1 {
-            let luma = sampleLuma(px, py)
+            let luma = sampleUprightLuma(px, py)
             cellSum += Double(luma)
             cellCount += 1
             totalLuma += Double(luma)
@@ -294,11 +435,11 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     while py < y0 + roiH - stepY {
       var px = x0 + stepX
       while px < x0 + roiW - stepX {
-        let c = sampleLuma(px, py)
-        let l = sampleLuma(px - 1, py)
-        let r = sampleLuma(px + 1, py)
-        let u = sampleLuma(px, py - 1)
-        let d = sampleLuma(px, py + 1)
+        let c = sampleUprightLuma(px, py)
+        let l = sampleUprightLuma(px - 1, py)
+        let r = sampleUprightLuma(px + 1, py)
+        let u = sampleUprightLuma(px, py - 1)
+        let d = sampleUprightLuma(px, py + 1)
         let lap = Double(4 * c - l - r - u - d)
         lapSum += lap
         lapSqSum += lap * lap
@@ -316,12 +457,229 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       return max(0.0, (lapSqSum / Double(lapCount)) - (meanLap * meanLap))
     }()
 
-    return YStats(
+    let stats = YStats(
       meanLuma: meanLuma,
       sharpness: sharpness,
       glareRatio: glareRatio,
       lumaSignature: signature
     )
+    return (detectedRect, stats)
+  }
+
+  private func detectCardBoundsOnLightBg(
+    uprightWidth: Int,
+    uprightHeight: Int,
+    sampleLuma: (Int, Int) -> Int
+  ) -> CGRect? {
+    guard uprightWidth >= 64, uprightHeight >= 64 else {
+      return nil
+    }
+
+    let g = Self.boundsGridSize
+    var grid = [Int](repeating: 0, count: g * g)
+    var borderHist = [Int](repeating: 0, count: 256)
+    var borderCount = 0
+    var centerSum = 0
+    var centerCount = 0
+
+    for gy in 0..<g {
+      let uy = min(max(Int(((Double(gy) + 0.5) * Double(uprightHeight)) / Double(g)), 0), uprightHeight - 1)
+      let rowOffset = gy * g
+      let isBorderRow = gy < 3 || gy >= g - 3
+      let isCenterRow = gy >= 20 && gy <= 43
+
+      for gx in 0..<g {
+        let ux = min(max(Int(((Double(gx) + 0.5) * Double(uprightWidth)) / Double(g)), 0), uprightWidth - 1)
+        let luma = sampleLuma(ux, uy)
+        grid[rowOffset + gx] = luma
+
+        if isBorderRow || gx < 3 || gx >= g - 3 {
+          borderHist[min(max(luma, 0), 255)] += 1
+          borderCount += 1
+        }
+        if isCenterRow && gx >= 20 && gx <= 43 {
+          centerSum += luma
+          centerCount += 1
+        }
+      }
+    }
+
+    guard borderCount > 0, centerCount > 0 else {
+      return nil
+    }
+
+    let p75Target = (borderCount * 3) / 4
+    var acc = 0
+    var bgLuma = 0
+    for i in 0..<256 {
+      acc += borderHist[i]
+      if acc >= p75Target {
+        bgLuma = i
+        break
+      }
+    }
+
+    let centerLuma = Double(centerSum) / Double(centerCount)
+    guard bgLuma >= 120, (Double(bgLuma) - centerLuma) >= 18.0 else {
+      return nil
+    }
+
+    let darkCutoff = bgLuma - 28
+    let edgeLumaCutoff = bgLuma - 8
+    var isCard = [Bool](repeating: false, count: g * g)
+
+    for gy in 1..<(g - 1) {
+      let rowOffset = gy * g
+      for gx in 1..<(g - 1) {
+        let idx = rowOffset + gx
+        let c = grid[idx]
+        if c < darkCutoff {
+          isCard[idx] = true
+        } else if c < edgeLumaCutoff {
+          let l = grid[idx - 1]
+          let r = grid[idx + 1]
+          let u = grid[idx - g]
+          let d = grid[idx + g]
+          let maxGrad = max(max(abs(c - l), abs(c - r)), max(abs(c - u), abs(c - d)))
+          if maxGrad >= 18 {
+            isCard[idx] = true
+          }
+        }
+      }
+    }
+
+    // Pass 1: initial row span across inner columns [2..61]
+    var rowActive = [Bool](repeating: false, count: g)
+    for gy in 1..<(g - 1) {
+      let rowOffset = gy * g
+      var count = 0
+      for gx in 2..<(g - 2) {
+        if isCard[rowOffset + gx] { count += 1 }
+      }
+      rowActive[gy] = count >= 15
+    }
+    guard let initialRowSpan = findLongestSpan(rowActive) else {
+      return nil
+    }
+    var topRow = initialRowSpan.0
+    var bottomRow = initialRowSpan.1
+    let initialRowCount = bottomRow - topRow + 1
+    guard initialRowCount >= 16 else {
+      return nil
+    }
+
+    // Pass 2: column span within [topRow..bottomRow]
+    let colThreshold = max(4, Int(Double(initialRowCount) * 0.25))
+    var colActive = [Bool](repeating: false, count: g)
+    for gx in 1..<(g - 1) {
+      var count = 0
+      for gy in topRow...bottomRow {
+        if isCard[gy * g + gx] { count += 1 }
+      }
+      colActive[gx] = count >= colThreshold
+    }
+    guard let colSpan = findLongestSpan(colActive) else {
+      return nil
+    }
+    let leftCol = colSpan.0
+    let rightCol = colSpan.1
+    let colCount = rightCol - leftCol + 1
+    guard colCount >= 14 else {
+      return nil
+    }
+
+    // Pass 3: refine [topRow..bottomRow] within [leftCol..rightCol]
+    let refinedRowThreshold = max(4, Int(Double(colCount) * 0.25))
+    var refinedRowActive = [Bool](repeating: false, count: g)
+    for gy in 1..<(g - 1) {
+      let rowOffset = gy * g
+      var count = 0
+      for gx in leftCol...rightCol {
+        if isCard[rowOffset + gx] { count += 1 }
+      }
+      refinedRowActive[gy] = count >= refinedRowThreshold
+    }
+    if let refinedSpan = findLongestSpan(refinedRowActive),
+       (refinedSpan.1 - refinedSpan.0 + 1) >= 16 {
+      topRow = refinedSpan.0
+      bottomRow = refinedSpan.1
+    }
+
+    let x = Double(leftCol) / Double(g)
+    let y = Double(topRow) / Double(g)
+    let width = Double(rightCol - leftCol + 1) / Double(g)
+    let height = Double(bottomRow - topRow + 1) / Double(g)
+
+    guard width >= 0.30, width <= 0.95, height >= 0.35, height <= 0.92 else {
+      return nil
+    }
+
+    let physAspect = (width * Double(uprightWidth)) / max(1.0, height * Double(uprightHeight))
+    guard physAspect >= 0.45, physAspect <= 1.15 else {
+      return nil
+    }
+
+    let clampedX = clamp(x, 0.0, 0.90)
+    let clampedY = clamp(y, 0.0, 0.90)
+    let clampedW = clamp(width, 0.30, 1.0 - clampedX)
+    let clampedH = clamp(height, 0.35, 1.0 - clampedY)
+    return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+  }
+
+  private func findLongestSpan(_ active: [Bool]) -> (Int, Int)? {
+    let n = active.count
+    var bridged = active
+    if n >= 3 {
+      for i in 1..<(n - 1) {
+        if !bridged[i] && active[i - 1] && active[i + 1] {
+          bridged[i] = true
+        }
+      }
+    }
+
+    var bestStart = -1
+    var bestEnd = -1
+    var bestLen = 0
+    let center = Double(n - 1) / 2.0
+
+    var i = 0
+    while i < n {
+      if !bridged[i] {
+        i += 1
+        continue
+      }
+      let start = i
+      while i < n && bridged[i] {
+        i += 1
+      }
+      let end = i - 1
+      let len = end - start + 1
+      if len > bestLen {
+        bestStart = start
+        bestEnd = end
+        bestLen = len
+      } else if len == bestLen && bestStart >= 0 {
+        let mid = Double(start + end) / 2.0
+        let bestMid = Double(bestStart + bestEnd) / 2.0
+        if abs(mid - center) < abs(bestMid - center) {
+          bestStart = start
+          bestEnd = end
+        }
+      }
+    }
+
+    return bestStart >= 0 ? (bestStart, bestEnd) : nil
+  }
+
+  private func insetRect(_ rect: CGRect, insetFraction: Double) -> CGRect {
+    let clampedInset = clamp(insetFraction, 0.0, 0.25)
+    let insetX = Double(rect.size.width) * clampedInset
+    let insetY = Double(rect.size.height) * clampedInset
+    let newX = clamp(Double(rect.origin.x) + insetX, 0.0, 0.92)
+    let newY = clamp(Double(rect.origin.y) + insetY, 0.0, 0.92)
+    let newW = clamp(Double(rect.size.width) * (1.0 - 2.0 * clampedInset), 0.08, 1.0 - newX)
+    let newH = clamp(Double(rect.size.height) * (1.0 - 2.0 * clampedInset), 0.08, 1.0 - newY)
+    return CGRect(x: newX, y: newY, width: newW, height: newH)
   }
 
   private func mapOrientation(_ orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
@@ -377,6 +735,19 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     return out.isEmpty ? nil : out
   }
 
+  private func signaturesDiffer(_ a: [Double]?, _ b: [Double]?) -> Bool {
+    if a == nil && b == nil { return false }
+    guard let lhs = a, let rhs = b, lhs.count == rhs.count else {
+      return true
+    }
+    for i in 0..<lhs.count {
+      if abs(lhs[i] - rhs[i]) > 1e-4 {
+        return true
+      }
+    }
+    return false
+  }
+
   private func computeSignatureDelta(_ a: [Double]?, _ b: [Double]?) -> Double {
     guard let lhs = a, let rhs = b else {
       return 0.0
@@ -402,11 +773,13 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     titleConfidence: Double,
     bottomConfidence: Double,
     stats: YStats,
+    detectedCardRect: CGRect?,
     ocrSkipped: Bool,
+    asyncResult: Bool,
     startTime: CFAbsoluteTime
   ) -> [String: Any] {
     let nativeMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-    return [
+    var dict: [String: Any] = [
       "titleText": titleText,
       "bottomText": bottomText,
       "titleConfidence": titleConfidence,
@@ -418,6 +791,18 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       "ocrSkipped": ocrSkipped,
       "nativeMs": nativeMs,
     ]
+    if let rect = detectedCardRect {
+      dict["detectedCardRect"] = [
+        "x": Double(rect.origin.x),
+        "y": Double(rect.origin.y),
+        "width": Double(rect.size.width),
+        "height": Double(rect.size.height),
+      ]
+    }
+    if asyncResult {
+      dict["asyncResult"] = true
+    }
+    return dict
   }
 
   private func emptyResult(startTime: CFAbsoluteTime, ocrSkipped: BooleanLiteralType) -> [String: Any] {
@@ -427,7 +812,9 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       titleConfidence: 0.0,
       bottomConfidence: 0.0,
       stats: YStats(meanLuma: 0, sharpness: 0, glareRatio: 0, lumaSignature: []),
+      detectedCardRect: nil,
       ocrSkipped: ocrSkipped,
+      asyncResult: false,
       startTime: startTime
     )
   }

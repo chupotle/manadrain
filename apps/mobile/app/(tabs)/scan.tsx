@@ -47,9 +47,11 @@ import {
   formatCameraDeviceLabel,
   getNativeOcrPlugin,
   getNextCameraDeviceId,
+  hasCardRectChangedSignificantly,
   resolveSelectedCameraDevice,
   sortCameraDevicesForSelection,
   type NativeOcrFrameResult,
+  type NormalizedCardRect,
   type OcrFrameOutcome,
 } from '../../src/camera';
 import { CardGuideOverlay } from '../../src/components/CardGuideOverlay';
@@ -69,6 +71,7 @@ import {
 import { colors, radius, spacing, typography } from '../../src/theme';
 
 const DOUBLE_TAP_WINDOW_MS = 280;
+const DETECTED_RECT_MISS_TOLERANCE = 3;
 
 /** Simulated OCR frames for emulator / dev testing without physical camera hardware. */
 const SIMULATED_OCR_CARDS: ReadonlyArray<{ titleText: string; bottomText: string }> = [
@@ -98,6 +101,8 @@ export default function ScanScreen() {
   const simTickRef = useRef<number>(1000);
   const lastSyncedLatchedRef = useRef<boolean>(false);
   const lastSyncedSigRef = useRef<number[] | null>(null);
+  const detectedRectRef = useRef<NormalizedCardRect | null>(null);
+  const detectedRectMissesRef = useRef<number>(0);
 
   const { hasPermission, requestPermission } = useCameraPermission();
   const allDevices = useCameraDevices();
@@ -147,6 +152,7 @@ export default function ScanScreen() {
   const [statusHint, setStatusHint] = useState<string | null>(null);
   const [flashBucket, setFlashBucket] = useState<TriageBucket | null>(null);
   const [flashTrigger, setFlashTrigger] = useState(0);
+  const [detectedCardRect, setDetectedCardRect] = useState<NormalizedCardRect | null>(null);
 
   // Shared worklet values so native OCR plugin skips ML Kit / Vision in <1 ms while holding a latched card
   const isLatchedShared = useMemo(
@@ -229,6 +235,26 @@ export default function ScanScreen() {
     },
     [isLatchedShared, latchedSigShared],
   );
+
+  const syncDetectedCardRect = useCallback((nextRect?: NormalizedCardRect | null) => {
+    if (nextRect) {
+      detectedRectMissesRef.current = 0;
+      if (hasCardRectChangedSignificantly(detectedRectRef.current, nextRect)) {
+        detectedRectRef.current = nextRect;
+        setDetectedCardRect(nextRect);
+      }
+      return;
+    }
+
+    if (detectedRectRef.current !== null) {
+      detectedRectMissesRef.current += 1;
+      if (detectedRectMissesRef.current >= DETECTED_RECT_MISS_TOLERANCE) {
+        detectedRectMissesRef.current = 0;
+        detectedRectRef.current = null;
+        setDetectedCardRect(null);
+      }
+    }
+  }, []);
 
   // Lazily create stateful Stage 0 + Stage 1 OCR pipeline bound to local SQLite, Live Scryfall & stores
   const pipelineRef = useRef<CardOcrPipeline | null>(null);
@@ -320,6 +346,8 @@ export default function ScanScreen() {
 
   const handleNativeFrame = useCallback(
     (frameResult: NativeOcrFrameResult) => {
+      syncDetectedCardRect(frameResult.detectedCardRect ?? null);
+
       const pipeline = getOrCreatePipeline();
       if (!pipeline) {
         return;
@@ -337,7 +365,7 @@ export default function ScanScreen() {
       const outcome = pipeline.processFrame(frameResult);
       applyOutcome(outcome, pipeline);
     },
-    [getOrCreatePipeline, applyOutcome],
+    [getOrCreatePipeline, applyOutcome, syncDetectedCardRect],
   );
 
   // Initialize thin native VisionCamera v4 plugin (`"scanCardRois"`) gracefully
@@ -350,8 +378,9 @@ export default function ScanScreen() {
       if (!nativeOcrPlugin) {
         return;
       }
-      // Run at ~4 fps (250 ms cadence) to keep Camera2/AVFoundation preview silky smooth
-      runAtTargetFps(4, () => {
+      // Lightweight <2 ms non-blocking native frame processor at 8 fps (~125 ms cadence)
+      // picks up completed background ML Kit / Vision OCR passes immediately with near-zero CPU cost.
+      runAtTargetFps(8, () => {
         'worklet';
         const latched = isLatchedShared.value;
         const latchedSig = latched ? latchedSigShared.value : undefined;
@@ -549,6 +578,7 @@ export default function ScanScreen() {
             isActive={cameraIsActive}
             torch={torchEnabled && activeDevice.hasTorch ? 'on' : 'off'}
             pixelFormat="yuv"
+            androidPreviewViewType="surface-view"
             frameProcessor={nativeOcrPlugin ? frameProcessor : undefined}
           />
         </Pressable>
@@ -601,6 +631,7 @@ export default function ScanScreen() {
         flashTrigger={flashTrigger}
         isLatched={isLatched}
         focusLocked={focusLocked}
+        detectedCardRect={detectedCardRect}
         statusHint={
           statusHint ??
           (useLiveLookup

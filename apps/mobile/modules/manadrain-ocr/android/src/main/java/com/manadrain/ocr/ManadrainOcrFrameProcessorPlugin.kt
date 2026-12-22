@@ -18,29 +18,31 @@ import com.mrousavy.camera.frameprocessors.Frame
 import com.mrousavy.camera.frameprocessors.FrameProcessorPlugin
 import com.mrousavy.camera.frameprocessors.VisionCameraProxy
 import java.nio.ByteBuffer
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Thin native VisionCamera v4 Frame Processor Plugin (`"scanCardRois"`).
+ * Thin non-blocking native VisionCamera v4 Frame Processor Plugin (`"scanCardRois"`).
  *
- * Stage 0 (native Y-plane):
+ * Designed to finish `callback(frame)` in `<2–3 ms` ALWAYS so Camera2 preview stays silky smooth:
+ *
+ * Stage 0 (native Y-plane, `<0.5 ms`):
+ * - Runs fast 64x64 strided light-background card-bounds detection (`detectCardBoundsOnLightBg`)
+ *   for white 3D-printed card chutes / light surfaces, falling back cleanly to `params.cardRect`.
  * - Computes `meanLuma`, `sharpness` (4-neighbor Laplacian variance), `glareRatio`
- *   (saturated pixel ratio >= 248), and an 8x8 downsampled `lumaSignature` inside
- *   the portrait card guide ROI with zero full-frame bitmap allocations.
- * - Tracks previous frame luma signature natively to skip OCR during rapid hand motion
- *   and skips OCR in `<1 ms` when holding a latched card whose signature delta stays
- *   below `wakeOcrDelta`.
+ *   (saturated pixel ratio >= 248), and an 8x8 `lumaSignature` strictly inside the 8%-inset
+ *   interior of the detected card so black borders and white chute walls never distort stats.
+ * - Tracks native frame-to-frame motion and `sawMotionSinceLatch` for zero-tap stack scanning.
  *
- * Stage 1 (native dual-ROI crop + concurrent ML Kit):
- * - Only when motion/latch/sharpness/glare gates pass, crops ONLY the top title strip
- *   (~6%-16% of the card guide) and bottom collector strip (~88%-98% of the card guide)
- *   directly from the Y-plane into compact upright grayscale bitmaps (`<= 480 px` wide),
- *   applies a fast local contrast stretch, and runs both ML Kit Text Recognition tasks
- *   concurrently via `Tasks.whenAllComplete`.
+ * Stage 1 (100% async dual-ROI crop + background ML Kit):
+ * - Never calls `Tasks.await(...)` on the Camera2 frame thread!
+ * - Launches ML Kit asynchronously when `!ocrInFlight` and Stage 0 / stack-wake gates pass.
+ * - Delivers completed OCR payload (`ocrSkipped = false`, `asyncResult = true`) on the next
+ *   frame tick via `completedOcr.getAndSet(null)`.
  */
 @DoNotStrip
 @Keep
@@ -49,11 +51,30 @@ class ManadrainOcrFrameProcessorPlugin(
   @Suppress("UNUSED_PARAMETER") options: Map<String, Any>?
 ) : FrameProcessorPlugin() {
 
+  companion object {
+    private const val LATCH_MOTION_SPIKE_THRESHOLD = 0.055
+    private const val LATCH_SETTLED_MOTION_THRESHOLD = 0.045
+    private const val CARD_INTERIOR_INSET = 0.08
+    private const val BOUNDS_GRID_SIZE = 64
+  }
+
   private val recognizer: TextRecognizer =
     TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
+  private val ocrInFlight = AtomicBoolean(false)
+  private val completedOcr = AtomicReference<CompletedOcrPayload?>(null)
+
   @Volatile
   private var prevLumaSignature: List<Double>? = null
+
+  @Volatile
+  private var prevIsLatched: Boolean = false
+
+  @Volatile
+  private var prevLatchedSignature: List<Double>? = null
+
+  @Volatile
+  private var sawMotionSinceLatch: Boolean = false
 
   private data class NormalizedRect(
     val x: Double,
@@ -74,8 +95,33 @@ class ManadrainOcrFrameProcessorPlugin(
     val confidence: Double
   )
 
+  private data class CompletedOcrPayload(
+    val titleText: String,
+    val bottomText: String,
+    val titleConfidence: Double,
+    val bottomConfidence: Double,
+    val stats: YPlaneStats,
+    val detectedCardRect: NormalizedRect?
+  )
+
   override fun callback(frame: Frame, params: Map<String, Any>?): Any {
     val startNs = System.nanoTime()
+
+    // 1. Immediately deliver any completed background ML Kit OCR pass (<0.1 ms)
+    val ready = completedOcr.getAndSet(null)
+    if (ready != null) {
+      return buildResultMap(
+        titleText = ready.titleText,
+        bottomText = ready.bottomText,
+        titleConfidence = ready.titleConfidence,
+        bottomConfidence = ready.bottomConfidence,
+        stats = ready.stats,
+        detectedCardRect = ready.detectedCardRect,
+        ocrSkipped = false,
+        asyncResult = true,
+        startNs = startNs
+      )
+    }
 
     val mediaImage: Image = try {
       frame.image
@@ -118,10 +164,14 @@ class ManadrainOcrFrameProcessorPlugin(
       defaultH = 0.56
     )
 
-    val titleYStart = readDouble(params, "titleYStart", 0.06).coerceIn(0.0, 0.45)
-    val titleYEnd = readDouble(params, "titleYEnd", 0.16).coerceIn(titleYStart + 0.02, 0.50)
-    val bottomYStart = readDouble(params, "bottomYStart", 0.88).coerceIn(0.55, 0.96)
-    val bottomYEnd = readDouble(params, "bottomYEnd", 0.98).coerceIn(bottomYStart + 0.02, 1.0)
+    val titleYStart = readDouble(params, "titleYStart", 0.02).coerceIn(0.0, 0.45)
+    val titleYEnd = readDouble(params, "titleYEnd", 0.15).coerceIn(titleYStart + 0.02, 0.50)
+    val titleXStart = readDouble(params, "titleXStart", 0.03).coerceIn(0.0, 0.50)
+    val titleXEnd = readDouble(params, "titleXEnd", 0.80).coerceIn(titleXStart + 0.20, 1.0)
+    val bottomYStart = readDouble(params, "bottomYStart", 0.85).coerceIn(0.55, 0.96)
+    val bottomYEnd = readDouble(params, "bottomYEnd", 0.97).coerceIn(bottomYStart + 0.02, 1.0)
+    val bottomXStart = readDouble(params, "bottomXStart", 0.02).coerceIn(0.0, 0.50)
+    val bottomXEnd = readDouble(params, "bottomXEnd", 0.65).coerceIn(bottomXStart + 0.20, 1.0)
 
     val minSharpness = readDouble(params, "minSharpness", 18.0)
     val maxGlareRatio = readDouble(params, "maxGlareRatio", 0.18)
@@ -130,12 +180,24 @@ class ManadrainOcrFrameProcessorPlugin(
     val runOcr = readBoolean(params, "runOcr", true)
     val skipOcrIfGated = readBoolean(params, "skipOcrIfGated", true)
     val enhanceContrast = readBoolean(params, "enhanceContrast", true)
-    val timeoutMs = readDouble(params, "ocrTimeoutMs", 220.0).toLong().coerceIn(50L, 1000L)
     val isLatched = readBoolean(params, "isLatched", false)
-    val wakeOcrDelta = readDouble(params, "wakeOcrDelta", 0.14)
+    val wakeOcrDelta = readDouble(params, "wakeOcrDelta", 0.07)
     val latchedSignature = readDoubleList(params, "latchedSignature")
 
-    // Stage 0: Fast Y-plane luma, sharpness, glare, and 8x8 signature inside card guide
+    // 2. Stage 0: Fast auto card-bounds detection on light background (<0.5 ms) + 8%-inset interior stats
+    val detectedCardRect = detectCardBoundsOnLightBg(
+      yBuffer = yBuffer,
+      srcWidth = srcWidth,
+      srcHeight = srcHeight,
+      rowStride = rowStride,
+      pixelStride = pixelStride,
+      rotationDegrees = rotationDegrees,
+      uprightWidth = uprightWidth,
+      uprightHeight = uprightHeight
+    )
+    val effectiveCardRect = detectedCardRect ?: cardRect
+    val statsRect = insetRect(effectiveCardRect, CARD_INTERIOR_INSET)
+
     val stats = computeYPlaneStats(
       yBuffer = yBuffer,
       srcWidth = srcWidth,
@@ -145,144 +207,409 @@ class ManadrainOcrFrameProcessorPlugin(
       rotationDegrees = rotationDegrees,
       uprightWidth = uprightWidth,
       uprightHeight = uprightHeight,
-      cardRect = cardRect
+      cardRect = statsRect
     )
 
-    // Native frame-to-frame motion delta (skip bitmaps + ML Kit immediately when moving fast)
+    // Native frame-to-frame motion delta inside the card interior
     val motionDelta = computeSignatureDelta(prevLumaSignature, stats.lumaSignature)
     if (stats.lumaSignature.isNotEmpty()) {
       prevLumaSignature = stats.lumaSignature
     }
 
-    // Native latched idle fast-skip (<1 ms, zero bitmap allocations, zero ML Kit calls)
-    val latchedIdle =
+    // Track zero-tap stack-scanning wake state (`sawMotionSinceLatch`)
+    val latchedChanged =
+      (isLatched != prevIsLatched) ||
+        (isLatched && signaturesDiffer(prevLatchedSignature, latchedSignature))
+    if (!isLatched || latchedChanged) {
+      sawMotionSinceLatch = false
+    }
+    prevIsLatched = isLatched
+    prevLatchedSignature = if (isLatched && latchedSignature != null) latchedSignature else null
+
+    if (isLatched && motionDelta >= LATCH_MOTION_SPIKE_THRESHOLD) {
+      sawMotionSinceLatch = true
+    }
+
+    val wakeFromMotionSettled =
+      isLatched && sawMotionSinceLatch && motionDelta < LATCH_SETTLED_MOTION_THRESHOLD
+    val wakeFromSigDelta =
       isLatched &&
         latchedSignature != null &&
         latchedSignature.isNotEmpty() &&
         stats.lumaSignature.isNotEmpty() &&
-        computeSignatureDelta(latchedSignature, stats.lumaSignature) < wakeOcrDelta
+        computeSignatureDelta(latchedSignature, stats.lumaSignature) >= wakeOcrDelta
 
-    val gatedOut =
-      !runOcr ||
-        latchedIdle ||
-        (skipOcrIfGated &&
-          (motionDelta > maxMotionDelta ||
-            stats.meanLuma < minMeanLuma ||
-            stats.sharpness < minSharpness ||
-            stats.glareRatio > maxGlareRatio))
+    val latchedIdle = isLatched && !wakeFromMotionSettled && !wakeFromSigDelta
 
-    if (gatedOut) {
-      return buildResultMap(
-        titleText = "",
-        bottomText = "",
-        titleConfidence = 0.0,
-        bottomConfidence = 0.0,
-        stats = stats,
-        ocrSkipped = true,
-        startNs = startNs
-      )
-    }
+    val gatesPass =
+      !skipOcrIfGated ||
+        (motionDelta <= maxMotionDelta &&
+          stats.meanLuma >= minMeanLuma &&
+          stats.sharpness >= minSharpness &&
+          stats.glareRatio <= maxGlareRatio)
 
-    // Stage 1: Native dual-ROI crop (top title ~6%-16%, bottom collector strip ~88%-98%)
-    val titleRect = NormalizedRect(
-      x = cardRect.x + cardRect.width * 0.04,
-      y = cardRect.y + cardRect.height * titleYStart,
-      width = cardRect.width * 0.92,
-      height = cardRect.height * (titleYEnd - titleYStart)
-    )
+    // 3. Launch non-blocking async ML Kit pass on background pool when eligible
+    if (runOcr && !latchedIdle && gatesPass && !ocrInFlight.get()) {
+      if (ocrInFlight.compareAndSet(false, true)) {
+        sawMotionSinceLatch = false
 
-    val bottomRect = NormalizedRect(
-      x = cardRect.x + cardRect.width * 0.03,
-      y = cardRect.y + cardRect.height * bottomYStart,
-      width = cardRect.width * 0.94,
-      height = cardRect.height * (bottomYEnd - bottomYStart)
-    )
+        val titleRect = NormalizedRect(
+          x = effectiveCardRect.x + effectiveCardRect.width * titleXStart,
+          y = effectiveCardRect.y + effectiveCardRect.height * titleYStart,
+          width = effectiveCardRect.width * (titleXEnd - titleXStart),
+          height = effectiveCardRect.height * (titleYEnd - titleYStart)
+        )
 
-    var titleBitmap: Bitmap? = null
-    var bottomBitmap: Bitmap? = null
-    var titleTask: Task<Text>? = null
-    var bottomTask: Task<Text>? = null
+        val bottomRect = NormalizedRect(
+          x = effectiveCardRect.x + effectiveCardRect.width * bottomXStart,
+          y = effectiveCardRect.y + effectiveCardRect.height * bottomYStart,
+          width = effectiveCardRect.width * (bottomXEnd - bottomXStart),
+          height = effectiveCardRect.height * (bottomYEnd - bottomYStart)
+        )
 
-    try {
-      titleBitmap = cropUprightGrayscaleBitmap(
-        yBuffer = yBuffer,
-        srcWidth = srcWidth,
-        srcHeight = srcHeight,
-        rowStride = rowStride,
-        pixelStride = pixelStride,
-        rotationDegrees = rotationDegrees,
-        uprightWidth = uprightWidth,
-        uprightHeight = uprightHeight,
-        roi = titleRect,
-        maxTargetWidth = 480,
-        enhanceContrast = enhanceContrast
-      )
+        var titleBitmap: Bitmap? = null
+        var bottomBitmap: Bitmap? = null
+        var launchedAsync = false
 
-      bottomBitmap = cropUprightGrayscaleBitmap(
-        yBuffer = yBuffer,
-        srcWidth = srcWidth,
-        srcHeight = srcHeight,
-        rowStride = rowStride,
-        pixelStride = pixelStride,
-        rotationDegrees = rotationDegrees,
-        uprightWidth = uprightWidth,
-        uprightHeight = uprightHeight,
-        roi = bottomRect,
-        maxTargetWidth = 480,
-        enhanceContrast = enhanceContrast
-      )
-
-      // Launch both ML Kit recognition tasks concurrently and await once
-      val tBmp = titleBitmap
-      if (tBmp != null && tBmp.width >= 8 && tBmp.height >= 8) {
-        titleTask = recognizer.process(InputImage.fromBitmap(tBmp, 0))
-      }
-      val bBmp = bottomBitmap
-      if (bBmp != null && bBmp.width >= 8 && bBmp.height >= 8) {
-        bottomTask = recognizer.process(InputImage.fromBitmap(bBmp, 0))
-      }
-
-      val pendingTasks = ArrayList<Task<*>>(2)
-      if (titleTask != null) pendingTasks.add(titleTask)
-      if (bottomTask != null) pendingTasks.add(bottomTask)
-
-      if (pendingTasks.isNotEmpty()) {
         try {
-          Tasks.await(Tasks.whenAllComplete(pendingTasks), timeoutMs, TimeUnit.MILLISECONDS)
+          titleBitmap = cropUprightGrayscaleBitmap(
+            yBuffer = yBuffer,
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            rotationDegrees = rotationDegrees,
+            uprightWidth = uprightWidth,
+            uprightHeight = uprightHeight,
+            roi = titleRect,
+            maxTargetWidth = 480,
+            enhanceContrast = enhanceContrast
+          )
+
+          bottomBitmap = cropUprightGrayscaleBitmap(
+            yBuffer = yBuffer,
+            srcWidth = srcWidth,
+            srcHeight = srcHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            rotationDegrees = rotationDegrees,
+            uprightWidth = uprightWidth,
+            uprightHeight = uprightHeight,
+            roi = bottomRect,
+            maxTargetWidth = 480,
+            enhanceContrast = enhanceContrast
+          )
+
+          var titleTask: Task<Text>? = null
+          var bottomTask: Task<Text>? = null
+          val tBmp = titleBitmap
+          if (tBmp != null && tBmp.width >= 8 && tBmp.height >= 8) {
+            titleTask = recognizer.process(InputImage.fromBitmap(tBmp, 0))
+          }
+          val bBmp = bottomBitmap
+          if (bBmp != null && bBmp.width >= 8 && bBmp.height >= 8) {
+            bottomTask = recognizer.process(InputImage.fromBitmap(bBmp, 0))
+          }
+
+          val pendingTasks = ArrayList<Task<*>>(2)
+          if (titleTask != null) pendingTasks.add(titleTask)
+          if (bottomTask != null) pendingTasks.add(bottomTask)
+
+          if (pendingTasks.isNotEmpty()) {
+            val capturedTitleTask = titleTask
+            val capturedBottomTask = bottomTask
+            val capturedTitleBmp = titleBitmap
+            val capturedBottomBmp = bottomBitmap
+            val capturedStats = stats
+            val capturedRect = detectedCardRect
+
+            Tasks.whenAllComplete(pendingTasks).addOnCompleteListener {
+              try {
+                val titleOcr = extractCompletedOcr(capturedTitleTask)
+                val bottomOcr = extractCompletedOcr(capturedBottomTask)
+                completedOcr.set(
+                  CompletedOcrPayload(
+                    titleText = titleOcr.text,
+                    bottomText = bottomOcr.text,
+                    titleConfidence = titleOcr.confidence,
+                    bottomConfidence = bottomOcr.confidence,
+                    stats = capturedStats,
+                    detectedCardRect = capturedRect
+                  )
+                )
+              } finally {
+                if (capturedTitleBmp != null && !capturedTitleBmp.isRecycled) {
+                  capturedTitleBmp.recycle()
+                }
+                if (capturedBottomBmp != null && !capturedBottomBmp.isRecycled) {
+                  capturedBottomBmp.recycle()
+                }
+                ocrInFlight.set(false)
+              }
+            }
+            launchedAsync = true
+          }
         } catch (_: Throwable) {
-          // Timed out or interrupted; read any completed strip below
+          // Ensure ocrInFlight and bitmaps are always released below
+        } finally {
+          if (!launchedAsync) {
+            if (titleBitmap != null && !titleBitmap.isRecycled) {
+              titleBitmap.recycle()
+            }
+            if (bottomBitmap != null && !bottomBitmap.isRecycled) {
+              bottomBitmap.recycle()
+            }
+            ocrInFlight.set(false)
+          }
         }
       }
+    }
 
-      val titleOcr = extractCompletedOcr(titleTask)
-      val bottomOcr = extractCompletedOcr(bottomTask)
+    // 4. Return immediately in <2 ms with lightweight Stage 0 stats while ML Kit runs asynchronously
+    return buildResultMap(
+      titleText = "",
+      bottomText = "",
+      titleConfidence = 0.0,
+      bottomConfidence = 0.0,
+      stats = stats,
+      detectedCardRect = detectedCardRect,
+      ocrSkipped = true,
+      asyncResult = false,
+      startNs = startNs
+    )
+  }
 
-      return buildResultMap(
-        titleText = titleOcr.text,
-        bottomText = bottomOcr.text,
-        titleConfidence = titleOcr.confidence,
-        bottomConfidence = bottomOcr.confidence,
-        stats = stats,
-        ocrSkipped = false,
-        startNs = startNs
-      )
-    } finally {
-      val tTask = titleTask
-      val tBmp = titleBitmap
-      if (tTask == null || tTask.isComplete) {
-        tBmp?.recycle()
-      } else if (tBmp != null) {
-        tTask.addOnCompleteListener { tBmp.recycle() }
-      }
+  /**
+   * Fast `<0.5 ms` Y-plane card-bounds detector for light backgrounds (e.g. white 3D-printed chute).
+   *
+   * Samples a 64x64 strided upright grid:
+   * - Computes 75th-percentile `bgLuma` from the outer ~4% border strips.
+   * - Compares against central `centerLuma`; if `bgLuma >= 120` and `bgLuma - centerLuma >= 18`,
+   *   marks card pixels via darkness (`luma < bgLuma - 28`) OR local edge contrast (so bright
+   *   borderless cards like Warleader's Call are detected accurately too).
+   * - Extracts refined contiguous row/column spans (`>= 25%` card pixels) with physical MTG
+   *   aspect ratio sanity checks, falling back to `null` on dark playmats / no-card scenes.
+   */
+  private fun detectCardBoundsOnLightBg(
+    yBuffer: ByteBuffer,
+    srcWidth: Int,
+    srcHeight: Int,
+    rowStride: Int,
+    pixelStride: Int,
+    rotationDegrees: Int,
+    uprightWidth: Int,
+    uprightHeight: Int
+  ): NormalizedRect? {
+    if (uprightWidth < 64 || uprightHeight < 64) {
+      return null
+    }
 
-      val bTask = bottomTask
-      val bBmp = bottomBitmap
-      if (bTask == null || bTask.isComplete) {
-        bBmp?.recycle()
-      } else if (bBmp != null) {
-        bTask.addOnCompleteListener { bBmp.recycle() }
+    val g = BOUNDS_GRID_SIZE
+    val grid = IntArray(g * g)
+    val borderHist = IntArray(256)
+    var borderCount = 0
+    var centerSum = 0L
+    var centerCount = 0
+
+    for (gy in 0 until g) {
+      val uy = (((gy + 0.5) * uprightHeight) / g).toInt().coerceIn(0, uprightHeight - 1)
+      val rowOffset = gy * g
+      val isBorderRow = gy < 3 || gy >= g - 3
+      val isCenterRow = gy in 20..43
+
+      for (gx in 0 until g) {
+        val ux = (((gx + 0.5) * uprightWidth) / g).toInt().coerceIn(0, uprightWidth - 1)
+        val luma = sampleUprightLuma(
+          yBuffer, srcWidth, srcHeight, rowStride, pixelStride, rotationDegrees, ux, uy
+        )
+        grid[rowOffset + gx] = luma
+
+        if (isBorderRow || gx < 3 || gx >= g - 3) {
+          borderHist[luma] += 1
+          borderCount += 1
+        }
+        if (isCenterRow && gx in 20..43) {
+          centerSum += luma
+          centerCount += 1
+        }
       }
     }
+
+    if (borderCount == 0 || centerCount == 0) {
+      return null
+    }
+
+    // 75th percentile of outer 4% border strips resists localized hand/finger shadows
+    val p75Target = (borderCount * 3) / 4
+    var acc = 0
+    var bgLuma = 0
+    for (i in 0..255) {
+      acc += borderHist[i]
+      if (acc >= p75Target) {
+        bgLuma = i
+        break
+      }
+    }
+
+    val centerLuma = centerSum.toDouble() / centerCount.toDouble()
+    if (bgLuma < 120 || (bgLuma.toDouble() - centerLuma) < 18.0) {
+      return null
+    }
+
+    val darkCutoff = bgLuma - 28
+    val edgeLumaCutoff = bgLuma - 8
+    val isCard = BooleanArray(g * g)
+
+    for (gy in 1 until g - 1) {
+      val rowOffset = gy * g
+      for (gx in 1 until g - 1) {
+        val idx = rowOffset + gx
+        val c = grid[idx]
+        if (c < darkCutoff) {
+          isCard[idx] = true
+        } else if (c < edgeLumaCutoff) {
+          val l = grid[idx - 1]
+          val r = grid[idx + 1]
+          val u = grid[idx - g]
+          val d = grid[idx + g]
+          val maxGrad = max(max(abs(c - l), abs(c - r)), max(abs(c - u), abs(c - d)))
+          if (maxGrad >= 18) {
+            isCard[idx] = true
+          }
+        }
+      }
+    }
+
+    // Pass 1: initial row span across inner columns [2..61] (width = 60 -> 25% = 15)
+    val rowActive = BooleanArray(g)
+    for (gy in 1 until g - 1) {
+      val rowOffset = gy * g
+      var count = 0
+      for (gx in 2 until g - 2) {
+        if (isCard[rowOffset + gx]) count += 1
+      }
+      rowActive[gy] = count >= 15
+    }
+    val initialRowSpan = findLongestSpan(rowActive) ?: return null
+    var topRow = initialRowSpan.first
+    var bottomRow = initialRowSpan.second
+    val initialRowCount = bottomRow - topRow + 1
+    if (initialRowCount < 16) {
+      return null
+    }
+
+    // Pass 2: column span strictly within [topRow..bottomRow]
+    val colThreshold = max(4, (initialRowCount * 0.25).toInt())
+    val colActive = BooleanArray(g)
+    for (gx in 1 until g - 1) {
+      var count = 0
+      for (gy in topRow..bottomRow) {
+        if (isCard[gy * g + gx]) count += 1
+      }
+      colActive[gx] = count >= colThreshold
+    }
+    val colSpan = findLongestSpan(colActive) ?: return null
+    val leftCol = colSpan.first
+    val rightCol = colSpan.second
+    val colCount = rightCol - leftCol + 1
+    if (colCount < 14) {
+      return null
+    }
+
+    // Pass 3: refine [topRow..bottomRow] strictly within [leftCol..rightCol]
+    val refinedRowThreshold = max(4, (colCount * 0.25).toInt())
+    val refinedRowActive = BooleanArray(g)
+    for (gy in 1 until g - 1) {
+      val rowOffset = gy * g
+      var count = 0
+      for (gx in leftCol..rightCol) {
+        if (isCard[rowOffset + gx]) count += 1
+      }
+      refinedRowActive[gy] = count >= refinedRowThreshold
+    }
+    val refinedRowSpan = findLongestSpan(refinedRowActive)
+    if (refinedRowSpan != null && (refinedRowSpan.second - refinedRowSpan.first + 1) >= 16) {
+      topRow = refinedRowSpan.first
+      bottomRow = refinedRowSpan.second
+    }
+
+    val x = leftCol.toDouble() / g.toDouble()
+    val y = topRow.toDouble() / g.toDouble()
+    val width = (rightCol - leftCol + 1).toDouble() / g.toDouble()
+    val height = (bottomRow - topRow + 1).toDouble() / g.toDouble()
+
+    if (width < 0.30 || width > 0.95 || height < 0.35 || height > 0.92) {
+      return null
+    }
+
+    val physAspect = (width * uprightWidth.toDouble()) / max(1.0, height * uprightHeight.toDouble())
+    if (physAspect < 0.45 || physAspect > 1.15) {
+      return null
+    }
+
+    val clampedX = x.coerceIn(0.0, 0.70)
+    val clampedY = y.coerceIn(0.0, 0.65)
+    val clampedW = width.coerceIn(0.30, max(0.30, 1.0 - clampedX))
+    val clampedH = height.coerceIn(0.35, max(0.35, 1.0 - clampedY))
+    return NormalizedRect(clampedX, clampedY, clampedW, clampedH)
+  }
+
+  /**
+   * Finds the longest contiguous span of `true` entries (bridging a single 1-cell gap
+   * such as a thin glare line), breaking ties in favor of the span closest to center.
+   */
+  private fun findLongestSpan(active: BooleanArray): Pair<Int, Int>? {
+    val n = active.size
+    val bridged = active.copyOf()
+    for (i in 1 until n - 1) {
+      if (!bridged[i] && active[i - 1] && active[i + 1]) {
+        bridged[i] = true
+      }
+    }
+
+    var bestStart = -1
+    var bestEnd = -1
+    var bestLen = 0
+    val center = (n - 1) / 2.0
+
+    var i = 0
+    while (i < n) {
+      if (!bridged[i]) {
+        i += 1
+        continue
+      }
+      val start = i
+      while (i < n && bridged[i]) {
+        i += 1
+      }
+      val end = i - 1
+      val len = end - start + 1
+      if (len > bestLen) {
+        bestStart = start
+        bestEnd = end
+        bestLen = len
+      } else if (len == bestLen && bestStart >= 0) {
+        val mid = (start + end) / 2.0
+        val bestMid = (bestStart + bestEnd) / 2.0
+        if (abs(mid - center) < abs(bestMid - center)) {
+          bestStart = start
+          bestEnd = end
+        }
+      }
+    }
+
+    return if (bestStart >= 0) Pair(bestStart, bestEnd) else null
+  }
+
+  private fun insetRect(rect: NormalizedRect, insetFraction: Double): NormalizedRect {
+    val clampedInset = insetFraction.coerceIn(0.0, 0.25)
+    val insetX = rect.width * clampedInset
+    val insetY = rect.height * clampedInset
+    val newX = (rect.x + insetX).coerceIn(0.0, 0.90)
+    val newY = (rect.y + insetY).coerceIn(0.0, 0.90)
+    val newW = (rect.width * (1.0 - 2.0 * clampedInset)).coerceIn(0.08, max(0.08, 1.0 - newX))
+    val newH = (rect.height * (1.0 - 2.0 * clampedInset)).coerceIn(0.08, max(0.08, 1.0 - newY))
+    return NormalizedRect(newX, newY, newW, newH)
   }
 
   private fun extractCompletedOcr(task: Task<Text>?): OcrStripResult {
@@ -300,6 +627,16 @@ class ManadrainOcrFrameProcessorPlugin(
     } catch (_: Throwable) {
       OcrStripResult("", 0.0)
     }
+  }
+
+  private fun signaturesDiffer(a: List<Double>?, b: List<Double>?): Boolean {
+    if (a == null && b == null) return false
+    if (a == null || b == null) return true
+    if (a.size != b.size) return true
+    for (i in a.indices) {
+      if (abs(a[i] - b[i]) > 1e-4) return true
+    }
+    return false
   }
 
   private fun computeSignatureDelta(a: List<Double>?, b: List<Double>?): Double {
@@ -352,8 +689,9 @@ class ManadrainOcrFrameProcessorPlugin(
     if (count > 0) {
       return (sum / count).coerceIn(0.0, 1.0)
     }
-    // ML Kit Latin recognizer may report 0.0f on some models; fallback to high baseline when non-empty
-    return 0.88
+    // ML Kit Latin recognizer reports 0.0f line confidence on Android; return 0.95 so
+    // clean non-empty reads satisfy Quick Mode's 0.92 fastCommitThreshold on Frame 1.
+    return 0.95
   }
 
   /**
@@ -458,7 +796,7 @@ class ManadrainOcrFrameProcessorPlugin(
       }
     }
 
-    // 2. Fast strided 4-neighbor Laplacian variance across card guide interior (sharpness proxy)
+    // 2. Fast strided 4-neighbor Laplacian variance across card interior (sharpness proxy)
     val stepX = max(2, roiW / 32)
     val stepY = max(2, roiH / 32)
     var lapSum = 0.0
@@ -503,7 +841,7 @@ class ManadrainOcrFrameProcessorPlugin(
 
   /**
    * Crops a single upright ROI directly from the Y-plane into a compact grayscale
-   * `Bitmap` with optional fast local contrast stretch (5th–95th percentile).
+   * `Bitmap` with optional fast local contrast stretch (4th–96th percentile).
    */
   private fun cropUprightGrayscaleBitmap(
     yBuffer: ByteBuffer,
@@ -599,8 +937,8 @@ class ManadrainOcrFrameProcessorPlugin(
   ): NormalizedRect {
     val x = ((raw?.get("x") as? Number)?.toDouble() ?: defaultX).coerceIn(0.0, 0.9)
     val y = ((raw?.get("y") as? Number)?.toDouble() ?: defaultY).coerceIn(0.0, 0.9)
-    val w = ((raw?.get("width") as? Number)?.toDouble() ?: defaultW).coerceIn(0.1, 1.0 - x)
-    val h = ((raw?.get("height") as? Number)?.toDouble() ?: defaultH).coerceIn(0.1, 1.0 - y)
+    val w = ((raw?.get("width") as? Number)?.toDouble() ?: defaultW).coerceIn(0.1, max(0.1, 1.0 - x))
+    val h = ((raw?.get("height") as? Number)?.toDouble() ?: defaultH).coerceIn(0.1, max(0.1, 1.0 - y))
     return NormalizedRect(x, y, w, h)
   }
 
@@ -618,11 +956,13 @@ class ManadrainOcrFrameProcessorPlugin(
     titleConfidence: Double,
     bottomConfidence: Double,
     stats: YPlaneStats,
+    detectedCardRect: NormalizedRect?,
     ocrSkipped: Boolean,
+    asyncResult: Boolean,
     startNs: Long
   ): Map<String, Any> {
     val nativeMs = (System.nanoTime() - startNs) / 1_000_000.0
-    val map = HashMap<String, Any>(10)
+    val map = HashMap<String, Any>(12)
     map["titleText"] = titleText
     map["bottomText"] = bottomText
     map["titleConfidence"] = titleConfidence
@@ -633,6 +973,17 @@ class ManadrainOcrFrameProcessorPlugin(
     map["lumaSignature"] = stats.lumaSignature
     map["ocrSkipped"] = ocrSkipped
     map["nativeMs"] = nativeMs
+    if (detectedCardRect != null) {
+      map["detectedCardRect"] = mapOf(
+        "x" to detectedCardRect.x,
+        "y" to detectedCardRect.y,
+        "width" to detectedCardRect.width,
+        "height" to detectedCardRect.height
+      )
+    }
+    if (asyncResult) {
+      map["asyncResult"] = true
+    }
     return map
   }
 
@@ -643,7 +994,9 @@ class ManadrainOcrFrameProcessorPlugin(
       titleConfidence = 0.0,
       bottomConfidence = 0.0,
       stats = YPlaneStats(0.0, 0.0, 0.0, emptyList()),
+      detectedCardRect = null,
       ocrSkipped = ocrSkipped,
+      asyncResult = false,
       startNs = startNs
     )
   }

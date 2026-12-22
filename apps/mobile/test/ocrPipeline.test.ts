@@ -17,13 +17,17 @@ import {
   DEFAULT_REMOVAL_DEBOUNCE_MS,
   DEFAULT_REMOVAL_DELTA_THRESHOLD,
   DEFAULT_SAME_CARD_COOLDOWN_MS,
+  DEFAULT_WAKE_OCR_DELTA,
   callNativeScanCardRois,
   coerceNativeOcrResult,
   computeSignatureDelta,
+  detectCardBoundsOnLightBg,
   evaluateFrameGate,
   formatCameraDeviceLabel,
   getNativeOcrPlugin,
   getNextCameraDeviceId,
+  hasCardRectChangedSignificantly,
+  insetCardRect,
   resetNativeOcrPluginCache,
   resolveSelectedCameraDevice,
   type CameraDeviceLike,
@@ -432,7 +436,8 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(fast.voteDecision?.framesSeen).toBe(1);
     expect(fast.scryfallId).toBe('sf-sol-cmm');
 
-    // 2. Set Lock disambiguation when bottom collector strip is occluded (pre-M15/missing)
+    // 2. Set Lock disambiguation when bottom collector strip is occluded (pre-M15/missing):
+    //    exact full-card-name match commits immediately on Frame 1 in Quick Mode!
     pipeline.clearLatch('manual_tap');
     useScanSessionStore.getState().setSetLockCodes(['cmr']);
 
@@ -444,21 +449,12 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         timestampMs: 4000,
       }),
     );
-    // Without collector strip, Quick Mode waits for 2-frame consensus to be safe
-    expect(locked1.status).toBe('voting');
-
-    const locked2 = pipeline.processFrame(
-      makeFrame({
-        titleText: 'Sol Ring',
-        bottomText: '',
-        titleConfidence: 0.96,
-        timestampMs: 4070,
-      }),
-    );
-    expect(locked2.status).toBe('matched');
-    expect(locked2.scryfallId).toBe('sf-sol-cmr');
-    expect(locked2.matchSource).toBe('set_lock_fallback');
-    expect(locked2.needsDisambiguation).toBe(false);
+    expect(locked1.status).toBe('matched');
+    expect(locked1.voteDecision?.reason).toBe('fast_commit');
+    expect(locked1.voteDecision?.framesSeen).toBe(1);
+    expect(locked1.scryfallId).toBe('sf-sol-cmr');
+    expect(locked1.matchSource).toBe('set_lock_fallback');
+    expect(locked1.needsDisambiguation).toBe(false);
 
     // 3. Strict Mode without Set Lock and without bottom collector strip flags needsDisambiguation
     pipeline.clearLatch('manual_tap');
@@ -487,6 +483,122 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(s2.matchSource).toBe('ambiguous');
     expect(s2.needsDisambiguation).toBe(true);
     expect(s2.candidatePrintings.length).toBe(5);
+  });
+
+  it('supports zero-tap stack scanning (Card A latched -> hand motion -> settles onto Card B -> immediate async commit; bumping Card A stays deduped)', () => {
+    const pipeline = createBoundPipeline();
+    const cardASig = makeSignature(0.36);
+    const handMotionSig = makeSignature(0.72); // motion spike >= 0.055
+    const cardBSig = makeSignature(0.42); // quiet stack swap (delta vs Card A = 0.06)
+    const nextHandSig = makeSignature(0.76); // user starts peeling Card B right before async OCR lands
+    const bumpedCardASig = makeSignature(0.39);
+    const chuteRect = { x: 0.17, y: 0.2, width: 0.64, height: 0.54 };
+
+    // 1. Card A (Rhystic Study) commits and latches with detected chute bounds
+    const scanA = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic Study',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.95,
+        lumaSignature: cardASig,
+        detectedCardRect: chuteRect,
+        asyncResult: true,
+        timestampMs: 1000,
+      }),
+    );
+    expect(scanA.status).toBe('matched');
+    expect(scanA.oracleId).toBe('orc-rhystic');
+    expect(scanA.detectedCardRect).toEqual(chuteRect);
+    expect(pipeline.isLatched()).toBe(true);
+
+    // 2. User bumps Card A (hand motion spike -> settles back on Card A -> async OCR wakes) -> MUST stay deduped!
+    const bumpMotion = pipeline.processFrame(
+      makeFrame({
+        ocrSkipped: true,
+        lumaSignature: handMotionSig,
+        detectedCardRect: chuteRect,
+        timestampMs: 1125,
+      }),
+    );
+    expect(bumpMotion.status).toBe('gated');
+    expect(bumpMotion.gate.reason).toBe('motion');
+
+    const bumpSettled = pipeline.processFrame(
+      makeFrame({
+        ocrSkipped: true,
+        lumaSignature: bumpedCardASig,
+        detectedCardRect: chuteRect,
+        timestampMs: 1250,
+      }),
+    );
+    expect(bumpSettled.status).toBe('gated'); // step from handMotionSig -> bumpedCardASig
+
+    const bumpOcr = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic Study',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0.95,
+        lumaSignature: bumpedCardASig,
+        detectedCardRect: chuteRect,
+        asyncResult: true,
+        timestampMs: 1375,
+      }),
+    );
+    expect(bumpOcr.status).toBe('deduped');
+    expect(pipeline.getLatchedSignature()).toEqual(bumpedCardASig);
+
+    // 3. User peels Card A off stack revealing Card B (Sol Ring) underneath — NO manual tap!
+    const peelHand = pipeline.processFrame(
+      makeFrame({
+        ocrSkipped: true,
+        lumaSignature: handMotionSig,
+        timestampMs: 1500,
+      }),
+    );
+    expect(peelHand.status).toBe('gated');
+
+    // Hand clears and Card B settles steady -> native launches async ML Kit pass
+    pipeline.processFrame(
+      makeFrame({
+        ocrSkipped: true,
+        lumaSignature: cardBSig,
+        detectedCardRect: { x: 0.18, y: 0.21, width: 0.63, height: 0.53 },
+        timestampMs: 1625,
+      }),
+    );
+
+    // Even if user already starts moving hand before async ML Kit finishes, completed asyncResult MUST NOT be dropped as motion!
+    pipeline.processFrame(
+      makeFrame({
+        ocrSkipped: true,
+        lumaSignature: nextHandSig,
+        timestampMs: 1750,
+      }),
+    );
+
+    const cardBRect = { x: 0.18, y: 0.21, width: 0.63, height: 0.53 };
+    const scanB = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Sol Ring',
+        bottomText: 'U 0410 CMM · EN',
+        titleConfidence: 0.95,
+        lumaSignature: cardBSig,
+        detectedCardRect: cardBRect,
+        asyncResult: true,
+        timestampMs: 1875,
+      }),
+    );
+    expect(scanB.status).toBe('matched');
+    expect(scanB.oracleId).toBe('orc-sol-ring');
+    expect(scanB.scryfallId).toBe('sf-sol-cmm');
+    expect(scanB.detectedCardRect).toEqual(cardBRect);
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.getLatchedSignature()).toEqual(cardBSig);
+
+    // Verify exact counts in session store: 1 Rhystic Study, 1 Sol Ring (zero double-scans!)
+    const items = useScanSessionStore.getState().machine.itemsByKey;
+    expect(items[makeScanItemKey('sf-rhystic-mkm-183', 'nonfoil', 'en')]?.quantity).toBe(1);
+    expect(items[makeScanItemKey('sf-sol-cmm', 'nonfoil', 'en')]?.quantity).toBe(1);
   });
 
   it('runs end-to-end scan -> flag -> +1 duplicate -> Foil split -> dedup latch reset -> fresh non-foil scan of the same card', () => {
@@ -1115,4 +1227,97 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     const twiceApp = plugin.registerPackageInMainApplication(onceApp, 'kt');
     expect(twiceApp).toBe(onceApp);
   });
+
+  it('coerces detectedCardRect & asyncResult, defaults wakeOcrDelta to 0.07, and detects card bounds on white chute vs dark playmat', () => {
+    expect(DEFAULT_WAKE_OCR_DELTA).toBe(0.07);
+
+    const capturedDefaults: Array<Record<string, unknown>> = [];
+    const mockPlugin = {
+      call: (_frame: unknown, options?: Record<string, unknown>) => {
+        if (options) capturedDefaults.push(options);
+        return {
+          titleText: 'Coastal Piracy',
+          bottomText: 'U 0156\nTLE · EN NATHANIEL HIMAWAN',
+          titleConfidence: 0.95,
+          bottomConfidence: 0.95,
+          meanLuma: 118,
+          sharpness: 62,
+          glareRatio: 0.01,
+          lumaSignature: [0.4, 0.42],
+          ocrSkipped: false,
+          nativeMs: 0.4,
+          detectedCardRect: { x: 0.17, y: 0.19, width: 0.65, height: 0.54 },
+          asyncResult: true,
+        };
+      },
+    };
+
+    const res = callNativeScanCardRois(mockPlugin as never, {} as never, {});
+    expect(capturedDefaults[0]?.wakeOcrDelta).toBe(0.07);
+    expect(capturedDefaults[0]?.titleYStart).toBe(0.02);
+    expect(capturedDefaults[0]?.titleYEnd).toBe(0.15);
+    expect(capturedDefaults[0]?.titleXStart).toBe(0.03);
+    expect(capturedDefaults[0]?.titleXEnd).toBe(0.8);
+    expect(capturedDefaults[0]?.bottomYStart).toBe(0.85);
+    expect(capturedDefaults[0]?.bottomYEnd).toBe(0.97);
+    expect(capturedDefaults[0]?.bottomXStart).toBe(0.02);
+    expect(capturedDefaults[0]?.bottomXEnd).toBe(0.65);
+    expect(res?.detectedCardRect).toEqual({ x: 0.17, y: 0.19, width: 0.65, height: 0.54 });
+    expect(res?.asyncResult).toBe(true);
+
+    // 1. Standard black-bordered MTG card (~62% frame) on bright white 3D-printed chute (720x1280 portrait)
+    const W = 720;
+    const H = 1280;
+    const cardLeft = Math.round(W * 0.18);
+    const cardRight = Math.round(W * 0.8);
+    const cardTop = Math.round(H * 0.2);
+    const cardBottom = Math.round(H * 0.72);
+    const detectedStandard = detectCardBoundsOnLightBg(W, H, (ux, uy) => {
+      const inCard = ux >= cardLeft && ux <= cardRight && uy >= cardTop && uy <= cardBottom;
+      return inCard ? 72 : 236;
+    });
+    expect(detectedStandard).not.toBeNull();
+    expect(detectedStandard!.x).toBeCloseTo(0.18, 1);
+    expect(detectedStandard!.y).toBeCloseTo(0.2, 1);
+    expect(detectedStandard!.width).toBeCloseTo(0.62, 1);
+    expect(detectedStandard!.height).toBeCloseTo(0.52, 1);
+
+    // 2. Borderless bright-art card (like Warleader's Call: bright textured upper art + darker lower text/collector strip)
+    const detectedBorderless = detectCardBoundsOnLightBg(W, H, (ux, uy) => {
+      const inCard = ux >= cardLeft && ux <= cardRight && uy >= cardTop && uy <= cardBottom;
+      if (!inCard) return 240;
+      // Top 40% is bright sky/gold art with alternating high-contrast detail edges (luma 195..225)
+      if (uy < cardTop + (cardBottom - cardTop) * 0.4) {
+        return ((Math.floor(ux / 12) + Math.floor(uy / 12)) % 2 === 0) ? 222 : 196;
+      }
+      // Lower half is darker text box & collector strip
+      return 95;
+    });
+    expect(detectedBorderless).not.toBeNull();
+    expect(detectedBorderless!.x).toBeCloseTo(0.18, 1);
+    expect(detectedBorderless!.y).toBeCloseTo(0.2, 1);
+    expect(detectedBorderless!.width).toBeCloseTo(0.62, 1);
+    expect(detectedBorderless!.height).toBeCloseTo(0.52, 1);
+
+    // 3. Dark playmat fallback -> returns null so caller uses DEFAULT_CARD_GUIDE_RECT
+    const darkPlaymat = detectCardBoundsOnLightBg(W, H, (ux, uy) => {
+      const inCard = ux >= cardLeft && ux <= cardRight && uy >= cardTop && uy <= cardBottom;
+      return inCard ? 110 : 42;
+    });
+    expect(darkPlaymat).toBeNull();
+
+    // 4. 8%-inset interior helper & overlay jitter threshold
+    const inset = insetCardRect({ x: 0.2, y: 0.2, width: 0.6, height: 0.5 }, 0.08);
+    expect(inset.x).toBeCloseTo(0.248, 4);
+    expect(inset.y).toBeCloseTo(0.24, 4);
+    expect(inset.width).toBeCloseTo(0.504, 4);
+    expect(inset.height).toBeCloseTo(0.42, 4);
+
+    const rectA = { x: 0.18, y: 0.2, width: 0.62, height: 0.52 };
+    expect(hasCardRectChangedSignificantly(rectA, { ...rectA, x: 0.185 })).toBe(false);
+    expect(hasCardRectChangedSignificantly(rectA, { ...rectA, y: 0.23 })).toBe(true);
+    expect(hasCardRectChangedSignificantly(null, rectA)).toBe(true);
+    expect(hasCardRectChangedSignificantly(null, null)).toBe(false);
+  });
 });
+

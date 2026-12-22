@@ -28,20 +28,28 @@ export const DEFAULT_CARD_GUIDE_RECT: NormalizedCardRect = {
   height: 0.56,
 };
 
-/** Default native dual-crop strip bounds relative to the card guide height. */
+/** Default native dual-crop strip bounds relative to the detected/guide card bounds. */
 export const DEFAULT_OCR_ROI_BANDS = {
-  titleYStart: 0.06,
-  titleYEnd: 0.16,
-  bottomYStart: 0.88,
-  bottomYEnd: 0.98,
+  titleYStart: 0.02,
+  titleYEnd: 0.15,
+  titleXStart: 0.03,
+  titleXEnd: 0.8,
+  bottomYStart: 0.85,
+  bottomYEnd: 0.97,
+  bottomXStart: 0.02,
+  bottomXEnd: 0.65,
 } as const;
 
 export interface NativeOcrCallOptions {
   cardRect?: NormalizedCardRect;
   titleYStart?: number;
   titleYEnd?: number;
+  titleXStart?: number;
+  titleXEnd?: number;
   bottomYStart?: number;
   bottomYEnd?: number;
+  bottomXStart?: number;
+  bottomXEnd?: number;
   minSharpness?: number;
   maxGlareRatio?: number;
   minMeanLuma?: number;
@@ -68,6 +76,10 @@ export interface NativeOcrFrameResult {
   ocrSkipped: boolean;
   nativeMs: number;
   timestampMs?: number;
+  /** Tight card rectangle detected on a light background (e.g. white chute), when available. */
+  detectedCardRect?: NormalizedCardRect;
+  /** True when delivered asynchronously from a completed background ML Kit / Vision pass. */
+  asyncResult?: boolean;
 }
 
 let cachedPlugin: FrameProcessorPlugin | null | undefined;
@@ -145,7 +157,7 @@ export function coerceNativeOcrResult(
     }
   }
 
-  return {
+  const result: NativeOcrFrameResult = {
     titleText: typeof dict.titleText === 'string' ? dict.titleText : '',
     bottomText: typeof dict.bottomText === 'string' ? dict.bottomText : '',
     titleConfidence:
@@ -176,6 +188,31 @@ export function coerceNativeOcrResult(
         : 0,
     timestampMs,
   };
+
+  const rawRect = dict.detectedCardRect;
+  if (rawRect && typeof rawRect === 'object') {
+    const r = rawRect as Record<string, unknown>;
+    const x = Number(r.x);
+    const y = Number(r.y);
+    const width = Number(r.width);
+    const height = Number(r.height);
+    if (
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0
+    ) {
+      result.detectedCardRect = { x, y, width, height };
+    }
+  }
+
+  if (dict.asyncResult === true) {
+    result.asyncResult = true;
+  }
+
+  return result;
 }
 
 /**
@@ -203,8 +240,12 @@ export function callNativeScanCardRois(
     },
     titleYStart: options.titleYStart ?? DEFAULT_OCR_ROI_BANDS.titleYStart,
     titleYEnd: options.titleYEnd ?? DEFAULT_OCR_ROI_BANDS.titleYEnd,
+    titleXStart: options.titleXStart ?? DEFAULT_OCR_ROI_BANDS.titleXStart,
+    titleXEnd: options.titleXEnd ?? DEFAULT_OCR_ROI_BANDS.titleXEnd,
     bottomYStart: options.bottomYStart ?? DEFAULT_OCR_ROI_BANDS.bottomYStart,
     bottomYEnd: options.bottomYEnd ?? DEFAULT_OCR_ROI_BANDS.bottomYEnd,
+    bottomXStart: options.bottomXStart ?? DEFAULT_OCR_ROI_BANDS.bottomXStart,
+    bottomXEnd: options.bottomXEnd ?? DEFAULT_OCR_ROI_BANDS.bottomXEnd,
     minSharpness: options.minSharpness ?? 18.0,
     maxGlareRatio: options.maxGlareRatio ?? 0.18,
     minMeanLuma: options.minMeanLuma ?? 12.0,
@@ -215,7 +256,7 @@ export function callNativeScanCardRois(
     recognitionLevel: options.recognitionLevel ?? 'fast',
     ocrTimeoutMs: options.ocrTimeoutMs ?? 220,
     isLatched: Boolean(options.isLatched),
-    wakeOcrDelta: options.wakeOcrDelta ?? 0.14,
+    wakeOcrDelta: options.wakeOcrDelta ?? 0.07,
   };
 
   // Copy into a plain JS array so react-native-worklets-core SharedValue C++ Proxy
