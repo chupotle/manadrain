@@ -30,7 +30,7 @@ import {
   type FrameGateConfig,
   type FrameGateResult,
 } from './frameGate';
-import type { NativeOcrFrameResult } from './nativeOcrPlugin';
+import type { NativeOcrFrameResult, NormalizedCardRect } from './nativeOcrPlugin';
 
 /**
  * Post-v0 Stage 2/3 extension point (Section 6.1.3) for scoped visual art
@@ -117,6 +117,8 @@ export interface OcrFrameOutcome {
   elapsedMs: number;
   /** Optional error message when a Live Scryfall lookup fails or is rate-limited. */
   liveError?: string | null;
+  /** Tight card rectangle detected on a light background (e.g. white chute), when present. */
+  detectedCardRect?: NormalizedCardRect | null;
 }
 
 /**
@@ -231,8 +233,11 @@ export function processOcrFrame(
     }
   }
 
-  // 2. Track card removal/swap (~200 ms ROI delta debounce) when latched
-  if (state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
+  const detectedCardRect = frameResult.detectedCardRect ?? null;
+  const isAsyncResult = frameResult.asyncResult === true;
+
+  // 2. Track card removal/swap (~450 ms ROI delta debounce) when latched on live frames
+  if (!isAsyncResult && state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
     const autoCleared = state.dedupLatch.updatePresence(
       frameResult.lumaSignature,
       timestampMs,
@@ -244,15 +249,17 @@ export function processOcrFrame(
   }
 
   // 3. Stage 0 Frame Gate (motion / blur / glare / dark)
+  // For completed async native OCR payloads, the frame already passed native motion gating at
+  // capture time — avoid falsely dropping it if the user started sliding the card before OCR finished.
   const gate = evaluateFrameGate(
-    state.prevSignature,
+    isAsyncResult ? null : state.prevSignature,
     frameResult.lumaSignature,
     frameResult.sharpness,
     frameResult.glareRatio,
     state.gateConfig,
     frameResult.meanLuma,
   );
-  if (frameResult.lumaSignature.length > 0) {
+  if ((!isAsyncResult || state.prevSignature === null) && frameResult.lumaSignature.length > 0) {
     state.prevSignature = [...frameResult.lumaSignature];
   }
 
@@ -275,6 +282,7 @@ export function processOcrFrame(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -297,6 +305,7 @@ export function processOcrFrame(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -339,6 +348,7 @@ export function processOcrFrame(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -359,6 +369,7 @@ export function processOcrFrame(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -390,6 +401,7 @@ export function processOcrFrame(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -442,6 +454,7 @@ export function processOcrFrame(
     candidatePrintings: selected.candidatePrintings,
     scannedItem,
     elapsedMs: Date.now() - startMs,
+    detectedCardRect,
   };
 }
 
@@ -481,8 +494,11 @@ export async function processOcrFrameLive(
     }
   }
 
-  // 2. Track card removal/swap (~450 ms ROI delta debounce) when latched
-  if (state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
+  const detectedCardRect = frameResult.detectedCardRect ?? null;
+  const isAsyncResult = frameResult.asyncResult === true;
+
+  // 2. Track card removal/swap (~450 ms ROI delta debounce) when latched on live frames
+  if (!isAsyncResult && state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
     const autoCleared = state.dedupLatch.updatePresence(
       frameResult.lumaSignature,
       timestampMs,
@@ -497,14 +513,14 @@ export async function processOcrFrameLive(
 
   // 3. Stage 0 Frame Gate (motion / blur / glare / dark)
   const gate = evaluateFrameGate(
-    state.prevSignature,
+    isAsyncResult ? null : state.prevSignature,
     frameResult.lumaSignature,
     frameResult.sharpness,
     frameResult.glareRatio,
     state.gateConfig,
     frameResult.meanLuma,
   );
-  if (frameResult.lumaSignature.length > 0) {
+  if ((!isAsyncResult || state.prevSignature === null) && frameResult.lumaSignature.length > 0) {
     state.prevSignature = [...frameResult.lumaSignature];
   }
 
@@ -527,6 +543,7 @@ export async function processOcrFrameLive(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -549,6 +566,7 @@ export async function processOcrFrameLive(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -572,6 +590,7 @@ export async function processOcrFrameLive(
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
       liveError: 'Live Scryfall client unavailable',
+      detectedCardRect,
     };
   }
 
@@ -607,6 +626,7 @@ export async function processOcrFrameLive(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -629,6 +649,7 @@ export async function processOcrFrameLive(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -691,6 +712,7 @@ export async function processOcrFrameLive(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -711,6 +733,7 @@ export async function processOcrFrameLive(
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
       liveError,
+      detectedCardRect,
     };
   }
 
@@ -743,6 +766,7 @@ export async function processOcrFrameLive(
       candidatePrintings: [],
       scannedItem: null,
       elapsedMs: Date.now() - startMs,
+      detectedCardRect,
     };
   }
 
@@ -787,6 +811,7 @@ export async function processOcrFrameLive(
     candidatePrintings: [liveCard.printing],
     scannedItem,
     elapsedMs: Date.now() - startMs,
+    detectedCardRect,
   };
 }
 

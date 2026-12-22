@@ -414,12 +414,19 @@ export class MultiFrameVoter {
       (parsedCollector.setCode !== null || parsedCollector.confidence >= 0.85) &&
       (frame.bottomConfidence === undefined || frame.bottomConfidence >= 0.7);
 
+    const hasExactTitleFastCommit =
+      topCandidate !== null &&
+      topCandidate.matchKind === 'exact' &&
+      topCandidate.score >= 0.99 &&
+      topCandidate.nameNorm.length >= 4 &&
+      effectiveConfidence >= 0.9;
+
     if (
       this.quickMode &&
       framesSeen === 1 &&
       topCandidate !== null &&
-      effectiveConfidence >= this.fastCommitThreshold &&
-      hasCollectorMatch
+      ((effectiveConfidence >= this.fastCommitThreshold && hasCollectorMatch) ||
+        hasExactTitleFastCommit)
     ) {
       return {
         status: 'committed',
