@@ -197,7 +197,20 @@ class ManadrainOcrFrameProcessorPlugin(
 
   override fun callback(frame: Frame, params: Map<String, Any>?): Any {
     val startNs = System.nanoTime()
+    return try {
+      processFrameSafely(frame, params, startNs)
+    } catch (_: Throwable) {
+      // Never allow an uncaught exception (e.g. IllegalStateException: Image is already closed
+      // during CameraX unbind/rebind when switching rear lenses) to cross JNI and crash the app.
+      emptyResult(startNs, ocrSkipped = true)
+    }
+  }
 
+  private fun processFrameSafely(
+    frame: Frame,
+    params: Map<String, Any>?,
+    startNs: Long
+  ): Map<String, Any> {
     // 1. Immediately deliver any completed background ML Kit OCR pass (<0.1 ms)
     val ready = completedOcr.getAndSet(null)
     if (ready != null) {
@@ -220,16 +233,43 @@ class ManadrainOcrFrameProcessorPlugin(
       return emptyResult(startNs, ocrSkipped = true)
     }
 
-    if (mediaImage.format != ImageFormat.YUV_420_888 || mediaImage.planes.isEmpty()) {
+    val imageFormat: Int
+    val planes: Array<Image.Plane>
+    val srcWidth: Int
+    val srcHeight: Int
+    try {
+      imageFormat = mediaImage.format
+      planes = mediaImage.planes
+      srcWidth = mediaImage.width
+      srcHeight = mediaImage.height
+    } catch (_: Throwable) {
       return emptyResult(startNs, ocrSkipped = true)
     }
 
-    val yPlane = mediaImage.planes[0]
-    val yBuffer = yPlane.buffer
-    val rowStride = yPlane.rowStride
-    val pixelStride = yPlane.pixelStride
-    val srcWidth = mediaImage.width
-    val srcHeight = mediaImage.height
+    if (
+      imageFormat != ImageFormat.YUV_420_888 ||
+      planes.isEmpty() ||
+      srcWidth < 16 ||
+      srcHeight < 16
+    ) {
+      return emptyResult(startNs, ocrSkipped = true)
+    }
+
+    val yPlane = planes[0]
+    val yBuffer: ByteBuffer
+    val rowStride: Int
+    val pixelStride: Int
+    try {
+      yBuffer = yPlane.buffer
+      rowStride = yPlane.rowStride
+      pixelStride = yPlane.pixelStride
+    } catch (_: Throwable) {
+      return emptyResult(startNs, ocrSkipped = true)
+    }
+
+    if (rowStride <= 0 || pixelStride <= 0 || yBuffer.limit() <= 0) {
+      return emptyResult(startNs, ocrSkipped = true)
+    }
 
     val rotationDegrees = try {
       when (frame.orientation) {
@@ -244,6 +284,9 @@ class ManadrainOcrFrameProcessorPlugin(
 
     val uprightWidth = if (rotationDegrees == 90 || rotationDegrees == 270) srcHeight else srcWidth
     val uprightHeight = if (rotationDegrees == 90 || rotationDegrees == 270) srcWidth else srcHeight
+    if (uprightWidth < 16 || uprightHeight < 16) {
+      return emptyResult(startNs, ocrSkipped = true)
+    }
 
     val minSharpness = readDouble(params, "minSharpness", 10.0)
     val maxGlareRatio = readDouble(params, "maxGlareRatio", 0.45)
@@ -449,6 +492,8 @@ class ManadrainOcrFrameProcessorPlugin(
                             stats = capturedStats
                           )
                         )
+                      } catch (_: Throwable) {
+                        // Never allow background ML Kit exceptions to crash ocrExecutor
                       } finally {
                         if (!invUpperBmp.isRecycled) invUpperBmp.recycle()
                         if (!capturedFullBmp.isRecycled) capturedFullBmp.recycle()
@@ -480,6 +525,8 @@ class ManadrainOcrFrameProcessorPlugin(
                     )
                   )
                 }
+              } catch (_: Throwable) {
+                // Never allow background ML Kit exceptions to crash ocrExecutor
               } finally {
                 if (!handedOffToFallback) {
                   if (capturedFullBmp != null && !capturedFullBmp.isRecycled) {

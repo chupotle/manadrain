@@ -1607,10 +1607,10 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
     expect(isScannerCameraDevice(multiLensAndroid[0]!)).toBe(false);
     expect(isScannerCameraDevice(multiLensAndroid[1]!)).toBe(true);
     expect(sortCameraDevicesForSelection(multiLensAndroid).map((d) => d.id)).toEqual([
-      'back-multi',
       'back-wide',
       'back-uw',
       'back-tele',
+      'back-multi',
     ]);
 
     // Single rear camera + front camera phone -> only 1 scanner camera (no switch button shown!)
@@ -1630,7 +1630,7 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
       'back-wide',
     );
 
-    // Null or missing saved ID falls back to fallbackBackDevice, then first back device
+    // Null or missing saved ID falls back to fallbackBackDevice, then first discrete physical back device
     expect(resolveSelectedCameraDevice(multiLensAndroid, null, fallbackBack)?.id).toBe(
       'back-wide',
     );
@@ -1638,7 +1638,7 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
       'back-wide',
     );
     expect(resolveSelectedCameraDevice(multiLensAndroid, 'stale-id', null)?.id).toBe(
-      'back-multi',
+      'back-wide',
     );
   });
 
@@ -1646,18 +1646,18 @@ describe('Multi-camera lens labeling, selection & cycling helpers', () => {
     expect(getNextCameraDeviceId([], null)).toBeNull();
     expect(getNextCameraDeviceId(singleCamera, '0')).toBe('0');
 
-    // Expected sorted order: back-multi -> back-wide -> back-uw -> back-tele -> wrap (NO front-1!)
+    // Expected sorted order: back-wide -> back-uw -> back-tele -> back-multi -> wrap (NO front-1!)
     const order: string[] = [];
-    let current: string | null = 'back-multi';
+    let current: string | null = 'back-wide';
     for (let i = 0; i < 4; i++) {
       current = getNextCameraDeviceId(multiLensAndroid, current);
       order.push(current!);
     }
     expect(order).toEqual([
-      'back-wide',
       'back-uw',
       'back-tele',
       'back-multi',
+      'back-wide',
     ]);
   });
 

@@ -233,7 +233,10 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
     let orientation = frame.orientation
 
-    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    let lockStatus = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    guard lockStatus == kCVReturnSuccess else {
+      return emptyResult(startTime: startTime, ocrSkipped: true)
+    }
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
     let isPlanar = CVPixelBufferIsPlanar(pixelBuffer)
@@ -242,10 +245,12 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let bytesPerRow = isPlanar
       ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
       : CVPixelBufferGetBytesPerRow(pixelBuffer)
+    let bytesPerPixel = isPlanar ? 1 : 4
 
     guard
-      srcWidth > 8,
-      srcHeight > 8,
+      srcWidth >= 16,
+      srcHeight >= 16,
+      bytesPerRow >= srcWidth * bytesPerPixel,
       let baseAddress = isPlanar
         ? CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
         : CVPixelBufferGetBaseAddress(pixelBuffer)
@@ -254,7 +259,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     }
 
     let bytes = baseAddress.assumingMemoryBound(to: UInt8.self)
-    let bytesPerPixel = isPlanar ? 1 : 4
+    let totalBytes = bytesPerRow * srcHeight
 
     let rotationDegrees: Int = {
       switch orientation {
@@ -267,6 +272,9 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
     let uprightWidth = (rotationDegrees == 90 || rotationDegrees == 270) ? srcHeight : srcWidth
     let uprightHeight = (rotationDegrees == 90 || rotationDegrees == 270) ? srcWidth : srcHeight
+    guard uprightWidth >= 16, uprightHeight >= 16 else {
+      return emptyResult(startTime: startTime, ocrSkipped: true)
+    }
 
     func sampleUprightLuma(_ ux: Int, _ uy: Int) -> Int {
       let sx: Int
@@ -289,8 +297,10 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       let cy = min(max(sy, 0), srcHeight - 1)
       let offset = cy * bytesPerRow + cx * bytesPerPixel
       if isPlanar {
+        guard offset >= 0, offset < totalBytes else { return 0 }
         return Int(bytes[offset])
       }
+      guard offset >= 0, offset + 2 < totalBytes else { return 0 }
       let b = Int(bytes[offset])
       let g = Int(bytes[offset + 1])
       let r = Int(bytes[offset + 2])

@@ -31,12 +31,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Camera,
+  getCameraFormat,
   runAtTargetFps,
-  useCameraDevice,
   useCameraDevices,
-  useCameraFormat,
   useCameraPermission,
   useFrameProcessor,
+  type CameraRuntimeError,
 } from 'react-native-vision-camera';
 import { Worklets, useRunOnJS } from 'react-native-worklets-core';
 import {
@@ -45,15 +45,20 @@ import {
   DEFAULT_WAKE_OCR_DELTA,
   buildRearLensOptions,
   callNativeScanCardRois,
+  clampZoomForDevice,
   getNativeOcrPlugin,
   getNextRearLensKey,
   hasCardRectChangedSignificantly,
+  isFatalLensBindingError,
   resolveSelectedRearLens,
+  selectSafeCameraFormat,
+  selectSafeCameraFps,
   sortCameraDevicesForSelection,
   type NativeOcrFrameResult,
   type NormalizedCardRect,
   type OcrFrameOutcome,
 } from '../../src/camera';
+import { CameraErrorBoundary } from '../../src/components/CameraErrorBoundary';
 import { CardGuideOverlay } from '../../src/components/CardGuideOverlay';
 import { QuickActionPill } from '../../src/components/QuickActionPill';
 import { ScanBucketSheet } from '../../src/components/ScanBucketSheet';
@@ -69,6 +74,11 @@ import { colors, radius, spacing, typography } from '../../src/theme';
 
 const DOUBLE_TAP_WINDOW_MS = 280;
 const DETECTED_RECT_MISS_TOLERANCE = 3;
+const ZOOM_SWITCH_COOLDOWN_MS = 160;
+const DEVICE_SWITCH_COOLDOWN_MS = 420;
+const DEVICE_SWITCH_PAUSE_MS = 120;
+const DEVICE_SWITCH_RESUME_MS = 60;
+const DEVICE_SWITCH_OCR_SAFETY_MS = 380;
 
 /** Simulated OCR frames for emulator / dev testing without physical camera hardware. */
 const SIMULATED_OCR_CARDS: ReadonlyArray<{ titleText: string; bottomText: string }> = [
@@ -94,6 +104,10 @@ export default function ScanScreen() {
   const lastTapAtRef = useRef<number>(0);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastLensSwitchAtRef = useRef<number>(0);
+  const switchCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const switchResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const switchOcrUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const simIndexRef = useRef<number>(0);
   const simTickRef = useRef<number>(1000);
   const lastSyncedLatchedRef = useRef<boolean>(false);
@@ -105,33 +119,35 @@ export default function ScanScreen() {
 
   const { hasPermission, requestPermission } = useCameraPermission();
   const allDevices = useCameraDevices();
-  const fallbackBackDevice = useCameraDevice('back');
 
   const preferredCameraId = useSettingsStore((s) => s.preferredCameraId);
   const setPreferredCameraId = useSettingsStore((s) => s.setPreferredCameraId);
 
-  const sortedDevices = useMemo(() => {
-    const source =
-      allDevices.length > 0
-        ? allDevices
-        : fallbackBackDevice
-          ? [fallbackBackDevice]
-          : [];
-    return sortCameraDevicesForSelection(source);
-  }, [allDevices, fallbackBackDevice]);
+  // Track rear camera IDs that failed to configure/bind this session so we automatically
+  // exclude them and fall back to a working rear camera instead of crashing or black-screening.
+  const [failedDeviceIds, setFailedDeviceIds] = useState<string[]>([]);
+  const [isSwitchingDevice, setIsSwitchingDevice] = useState(false);
+
+  const failedDeviceIdSet = useMemo(() => new Set(failedDeviceIds), [failedDeviceIds]);
+
+  const sortedDevices = useMemo(
+    () =>
+      sortCameraDevicesForSelection(allDevices, {
+        failedDeviceIds: failedDeviceIdSet,
+      }),
+    [allDevices, failedDeviceIdSet],
+  );
 
   const rearLensOptions = useMemo(
-    () => buildRearLensOptions(sortedDevices),
-    [sortedDevices],
+    () =>
+      buildRearLensOptions(allDevices, {
+        failedDeviceIds: failedDeviceIdSet,
+      }),
+    [allDevices, failedDeviceIdSet],
   );
   const activeRearLens = useMemo(
-    () =>
-      resolveSelectedRearLens(
-        rearLensOptions,
-        preferredCameraId,
-        fallbackBackDevice,
-      ),
-    [rearLensOptions, preferredCameraId, fallbackBackDevice],
+    () => resolveSelectedRearLens(rearLensOptions, preferredCameraId),
+    [rearLensOptions, preferredCameraId],
   );
   const activeDevice = useMemo(() => {
     if (activeRearLens) {
@@ -140,16 +156,30 @@ export default function ScanScreen() {
         return matched;
       }
     }
-    return fallbackBackDevice ?? sortedDevices[0];
-  }, [activeRearLens, sortedDevices, fallbackBackDevice]);
-  const activeZoom = activeRearLens?.zoom ?? activeDevice?.neutralZoom ?? 1;
+    return sortedDevices[0];
+  }, [activeRearLens, sortedDevices]);
+  const activeZoom = useMemo(
+    () =>
+      clampZoomForDevice(
+        activeRearLens?.zoom ?? activeDevice?.neutralZoom ?? 1,
+        activeDevice,
+      ),
+    [activeRearLens?.zoom, activeDevice],
+  );
 
-  // Explicit 720p/30fps format keeps Camera2/AVFoundation buffers fast and prevents 12MP–48MP frame starvation
-  const format = useCameraFormat(activeDevice, [
-    { videoResolution: { width: 1280, height: 720 } },
-    { fps: 30 },
-  ]);
-  const targetFps = format ? Math.min(30, format.maxFps) : undefined;
+  // Explicit 720p/30fps format keeps Camera2/AVFoundation buffers fast without ever throwing
+  // on 0-format secondary sensors or passing an out-of-range fixed FPS.
+  const format = useMemo(
+    () =>
+      selectSafeCameraFormat(activeDevice, (dev) =>
+        getCameraFormat(dev, [
+          { videoResolution: { width: 1280, height: 720 } },
+          { fps: 30 },
+        ]),
+      ),
+    [activeDevice],
+  );
+  const targetFps = useMemo(() => selectSafeCameraFps(format, 30), [format]);
 
   const [screenFocused, setScreenFocused] = useState(true);
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
@@ -164,7 +194,8 @@ export default function ScanScreen() {
   const [flashTrigger, setFlashTrigger] = useState(0);
   const [detectedCardRect, setDetectedCardRect] = useState<NormalizedCardRect | null>(null);
 
-  // Shared worklet values so native OCR plugin skips ML Kit / Vision in <1 ms while holding a latched card
+  // Shared worklet values so native OCR plugin skips ML Kit / Vision in <1 ms while holding
+  // a latched card OR while switching physical camera devices (avoiding closed-Image JNI races).
   const isLatchedShared = useMemo(
     () => Worklets.createSharedValue<boolean>(false),
     [],
@@ -178,6 +209,10 @@ export default function ScanScreen() {
     [],
   );
   const isVotingShared = useMemo(
+    () => Worklets.createSharedValue<boolean>(false),
+    [],
+  );
+  const isSwitchingCameraShared = useMemo(
     () => Worklets.createSharedValue<boolean>(false),
     [],
   );
@@ -326,6 +361,21 @@ export default function ScanScreen() {
     resetDedupLatch();
   }, [clearDedupLatchFlag, resetDedupLatch, syncLatchState]);
 
+  const clearSwitchTimers = useCallback(() => {
+    if (switchCommitTimerRef.current) {
+      clearTimeout(switchCommitTimerRef.current);
+      switchCommitTimerRef.current = null;
+    }
+    if (switchResumeTimerRef.current) {
+      clearTimeout(switchResumeTimerRef.current);
+      switchResumeTimerRef.current = null;
+    }
+    if (switchOcrUnlockTimerRef.current) {
+      clearTimeout(switchOcrUnlockTimerRef.current);
+      switchOcrUnlockTimerRef.current = null;
+    }
+  }, []);
+
   // Clean up timers on unmount
   useEffect(() => {
     return () => {
@@ -335,8 +385,9 @@ export default function ScanScreen() {
       if (hintTimerRef.current) {
         clearTimeout(hintTimerRef.current);
       }
+      clearSwitchTimers();
     };
-  }, []);
+  }, [clearSwitchTimers]);
 
   const triggerBorderFlash = useCallback((bucket: TriageBucket) => {
     setFlashBucket(bucket);
@@ -433,13 +484,16 @@ export default function ScanScreen() {
   const frameProcessor = useFrameProcessor(
     (frame) => {
       'worklet';
-      if (!nativeOcrPlugin) {
+      if (!nativeOcrPlugin || isSwitchingCameraShared.value) {
         return;
       }
       // Lightweight <2 ms non-blocking native frame processor at 8 fps (~125 ms cadence)
       // picks up completed background ML Kit / Vision OCR passes immediately with near-zero CPU cost.
       runAtTargetFps(8, () => {
         'worklet';
+        if (isSwitchingCameraShared.value) {
+          return;
+        }
         const latched = isLatchedShared.value;
         const latchedSig = latched ? latchedSigShared.value : undefined;
         const pendingRefine = latched && pendingRefineShared.value;
@@ -467,50 +521,167 @@ export default function ScanScreen() {
       latchedSigShared,
       pendingRefineShared,
       isVotingShared,
+      isSwitchingCameraShared,
+    ],
+  );
+
+  const handleCameraReady = useCallback(() => {
+    if (switchOcrUnlockTimerRef.current) {
+      clearTimeout(switchOcrUnlockTimerRef.current);
+      switchOcrUnlockTimerRef.current = null;
+    }
+    isSwitchingCameraShared.value = false;
+  }, [isSwitchingCameraShared]);
+
+  const recoverFromFailedDevice = useCallback(
+    (failingDeviceId: string | undefined) => {
+      clearSwitchTimers();
+      setIsSwitchingDevice(false);
+      isSwitchingCameraShared.value = false;
+
+      if (!failingDeviceId) {
+        showTemporaryHint('CAMERA RESET · RETRYING', 1800);
+        return;
+      }
+
+      // Only exclude this lens ID if at least one other usable rear camera exists,
+      // so we never leave the user with zero cameras on a transient error.
+      const remaining = sortCameraDevicesForSelection(allDevices, {
+        failedDeviceIds: new Set([...failedDeviceIds, failingDeviceId]),
+      });
+
+      if (remaining.length > 0) {
+        setFailedDeviceIds((prev) =>
+          prev.includes(failingDeviceId) ? prev : [...prev, failingDeviceId],
+        );
+        setPreferredCameraId(null);
+        setFocusLocked(false);
+        setTorchEnabled(false);
+        showTemporaryHint('LENS UNAVAILABLE · USING WIDE', 2000);
+      } else {
+        setPreferredCameraId(null);
+        showTemporaryHint('CAMERA RESET · RETRYING', 1800);
+      }
+    },
+    [
+      allDevices,
+      clearSwitchTimers,
+      failedDeviceIds,
+      isSwitchingCameraShared,
+      setPreferredCameraId,
+      showTemporaryHint,
+    ],
+  );
+
+  const handleCameraError = useCallback(
+    (error: CameraRuntimeError) => {
+      if (!isFatalLensBindingError(error.code)) {
+        return;
+      }
+      recoverFromFailedDevice(activeDevice?.id);
+    },
+    [activeDevice?.id, recoverFromFailedDevice],
+  );
+
+  const handleCameraBoundaryError = useCallback(
+    (deviceId: string) => {
+      recoverFromFailedDevice(deviceId);
+    },
+    [recoverFromFailedDevice],
+  );
+
+  const transitionToLens = useCallback(
+    (targetKey: string | null, targetLabel?: string) => {
+      const targetLens = resolveSelectedRearLens(rearLensOptions, targetKey);
+      const currentDeviceId = activeDevice?.id;
+      const nextDeviceId = targetLens?.deviceId;
+      const isPhysicalDeviceSwitch = Boolean(
+        currentDeviceId && nextDeviceId && currentDeviceId !== nextDeviceId,
+      );
+
+      const now = Date.now();
+      const requiredCooldown = isPhysicalDeviceSwitch
+        ? DEVICE_SWITCH_COOLDOWN_MS
+        : ZOOM_SWITCH_COOLDOWN_MS;
+      if (isSwitchingDevice || now - lastLensSwitchAtRef.current < requiredCooldown) {
+        return;
+      }
+      lastLensSwitchAtRef.current = now;
+
+      setFocusLocked(false);
+      if (targetLens) {
+        const nextDev = sortedDevices.find((d) => d.id === targetLens.deviceId);
+        if (nextDev && !nextDev.hasTorch) {
+          setTorchEnabled(false);
+        }
+      }
+
+      const hintText = targetLabel
+        ? `LENS · ${targetLabel.toUpperCase()}`
+        : targetLens
+          ? `LENS · ${targetLens.label.toUpperCase()}`
+          : 'LENS · AUTO (WIDE 1×)';
+
+      // Same physical deviceId (zoom-only preset switch): instant in-place update, zero teardown!
+      if (!isPhysicalDeviceSwitch) {
+        setPreferredCameraId(targetKey);
+        showTemporaryHint(hintText, 1400);
+        return;
+      }
+
+      // Different physical deviceId: serialize shutdown -> rebind -> resume while silencing
+      // native FrameProcessor callbacks so CameraX unbind/rebind never races active Image planes.
+      clearSwitchTimers();
+      isSwitchingCameraShared.value = true;
+      setIsSwitchingDevice(true);
+      detectedRectRef.current = null;
+      detectedRectMissesRef.current = 0;
+      setDetectedCardRect(null);
+      showTemporaryHint(hintText, 1600);
+
+      switchCommitTimerRef.current = setTimeout(() => {
+        switchCommitTimerRef.current = null;
+        setPreferredCameraId(targetKey);
+
+        switchResumeTimerRef.current = setTimeout(() => {
+          switchResumeTimerRef.current = null;
+          setIsSwitchingDevice(false);
+
+          switchOcrUnlockTimerRef.current = setTimeout(() => {
+            switchOcrUnlockTimerRef.current = null;
+            isSwitchingCameraShared.value = false;
+          }, DEVICE_SWITCH_OCR_SAFETY_MS);
+        }, DEVICE_SWITCH_RESUME_MS);
+      }, DEVICE_SWITCH_PAUSE_MS);
+    },
+    [
+      activeDevice?.id,
+      clearSwitchTimers,
+      isSwitchingCameraShared,
+      isSwitchingDevice,
+      rearLensOptions,
+      setPreferredCameraId,
+      showTemporaryHint,
+      sortedDevices,
     ],
   );
 
   const handleCycleCamera = useCallback(() => {
     const nextKey = getNextRearLensKey(rearLensOptions, activeRearLens?.key);
-    if (!nextKey) {
+    if (!nextKey || nextKey === activeRearLens?.key) {
       return;
     }
-    setPreferredCameraId(nextKey);
-    setFocusLocked(false);
-    const nextLens = rearLensOptions.find((opt) => opt.key === nextKey);
-    if (nextLens) {
-      const nextDev = sortedDevices.find((d) => d.id === nextLens.deviceId);
-      if (nextDev && !nextDev.hasTorch) {
-        setTorchEnabled(false);
-      }
-      showTemporaryHint(`LENS · ${nextLens.label.toUpperCase()}`, 1400);
-    }
-  }, [
-    rearLensOptions,
-    activeRearLens?.key,
-    sortedDevices,
-    setPreferredCameraId,
-    showTemporaryHint,
-  ]);
+    transitionToLens(nextKey);
+  }, [rearLensOptions, activeRearLens?.key, transitionToLens]);
 
   const handleSelectCamera = useCallback(
     (lensKey: string | null) => {
-      setPreferredCameraId(lensKey);
-      setFocusLocked(false);
-      if (lensKey === null) {
-        showTemporaryHint('LENS · AUTO (WIDE 1×)', 1400);
-        return;
-      }
-      const nextLens = rearLensOptions.find((opt) => opt.key === lensKey);
-      if (nextLens) {
-        const nextDev = sortedDevices.find((d) => d.id === nextLens.deviceId);
-        if (nextDev && !nextDev.hasTorch) {
-          setTorchEnabled(false);
-        }
-        showTemporaryHint(`LENS · ${nextLens.label.toUpperCase()}`, 1400);
-      }
+      transitionToLens(
+        lensKey,
+        lensKey === null ? 'Auto (Wide 1×)' : undefined,
+      );
     },
-    [rearLensOptions, sortedDevices, setPreferredCameraId, showTemporaryHint],
+    [transitionToLens],
   );
 
   // Single-tap -> clear dedup latch (rescan consecutive copy); Double-tap -> lock/unlock focus
@@ -528,7 +699,12 @@ export default function ScanScreen() {
 
         const nextLocked = !focusLocked;
         setFocusLocked(nextLocked);
-        if (nextLocked && cameraRef.current && activeDevice?.supportsFocus) {
+        if (
+          nextLocked &&
+          !isSwitchingDevice &&
+          cameraRef.current &&
+          activeDevice?.supportsFocus
+        ) {
           void cameraRef.current.focus({ x: locationX, y: locationY }).catch(() => undefined);
         }
         return;
@@ -549,6 +725,7 @@ export default function ScanScreen() {
     [
       activeDevice?.supportsFocus,
       focusLocked,
+      isSwitchingDevice,
       resetDedupLatch,
       syncLatchState,
       showTemporaryHint,
@@ -648,29 +825,51 @@ export default function ScanScreen() {
   }, [startSession, syncLatchState]);
 
   const cameraReady = Boolean(hasPermission && activeDevice);
-  const cameraIsActive = cameraReady && screenFocused && appActive && !bucketsOpen;
+  const cameraIsActive =
+    cameraReady && screenFocused && appActive && !bucketsOpen && !isSwitchingDevice;
   const topInset = insets.top + 10;
 
   return (
     <View style={styles.root}>
       {/* Full-bleed Camera Viewfinder OR Permission / Emulator Fallback */}
       {cameraReady && activeDevice ? (
-        <Pressable style={StyleSheet.absoluteFill} onPress={handleViewfinderPress}>
-          <Camera
-            ref={cameraRef}
-            style={StyleSheet.absoluteFill}
-            device={activeDevice}
-            format={format}
-            fps={targetFps}
-            zoom={activeZoom}
-            enableZoomGesture={false}
-            isActive={cameraIsActive}
-            torch={torchEnabled && activeDevice.hasTorch ? 'on' : 'off'}
-            pixelFormat="yuv"
-            androidPreviewViewType="surface-view"
-            frameProcessor={nativeOcrPlugin ? frameProcessor : undefined}
-          />
-        </Pressable>
+        <CameraErrorBoundary
+          deviceId={activeDevice.id}
+          onCameraError={handleCameraBoundaryError}
+          fallback={
+            <View style={styles.fallbackSurface}>
+              <Ionicons name="camera-outline" size={44} color={colors.textSecondary} />
+              <Text style={styles.fallbackTitle}>Recovering Camera…</Text>
+              <Text style={styles.fallbackBody}>
+                The selected rear lens could not start. Switching back to the primary camera.
+              </Text>
+            </View>
+          }
+        >
+          <Pressable style={StyleSheet.absoluteFill} onPress={handleViewfinderPress}>
+            <Camera
+              ref={cameraRef}
+              style={StyleSheet.absoluteFill}
+              device={activeDevice}
+              format={format}
+              fps={targetFps}
+              zoom={activeZoom}
+              enableZoomGesture={false}
+              isActive={cameraIsActive}
+              torch={
+                torchEnabled && activeDevice.hasTorch && !isSwitchingDevice
+                  ? 'on'
+                  : 'off'
+              }
+              pixelFormat="yuv"
+              androidPreviewViewType="surface-view"
+              frameProcessor={nativeOcrPlugin ? frameProcessor : undefined}
+              onInitialized={handleCameraReady}
+              onStarted={handleCameraReady}
+              onError={handleCameraError}
+            />
+          </Pressable>
+        </CameraErrorBoundary>
       ) : (
         <View style={styles.fallbackSurface}>
           <Ionicons
@@ -748,6 +947,7 @@ export default function ScanScreen() {
         preferredCameraId={preferredCameraId}
         onCycleCamera={handleCycleCamera}
         onSelectCamera={handleSelectCamera}
+        isSwitchingCamera={isSwitchingDevice}
         topOffset={topInset}
       />
 

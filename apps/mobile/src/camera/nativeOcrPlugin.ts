@@ -328,6 +328,10 @@ export function callNativeScanCardRois(
     callArgs.latchedSignature = plainSig;
   }
 
-  const raw = plugin.call(frame, callArgs);
-  return coerceNativeOcrResult(raw, Date.now());
+  try {
+    const raw = plugin.call(frame, callArgs);
+    return coerceNativeOcrResult(raw, Date.now());
+  } catch {
+    return null;
+  }
 }

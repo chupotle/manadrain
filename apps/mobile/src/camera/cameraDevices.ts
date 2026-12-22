@@ -1,10 +1,28 @@
 /**
- * Pure-TS rear/external camera lens discovery, labeling, sorting, and selection helpers
- * for multi-camera phones (wide, ultra-wide, telephoto, macro, multi-cam, external USB).
- * Front selfie cameras are intentionally excluded from scanner lens switching.
+ * Pure-TS rear/external camera lens discovery, filtering, labeling, sorting,
+ * safe format/FPS/zoom clamping, and selection helpers for multi-camera phones
+ * (wide, ultra-wide, telephoto, macro, multi-cam, external USB).
+ *
+ * Key guarantees:
+ * 1. Front selfie cameras are strictly excluded from scanner lens switching.
+ * 2. Unusable secondary sensors (0 formats, auxiliary depth/IR/monochrome/bokeh,
+ *    or session-failed device IDs) are filtered out so cycling never crashes.
+ * 3. Discrete single-lens physical rear cameras (`!isMultiCam`) are ALWAYS
+ *    preferred over Android/iOS logical multi-cam so the OS HAL cannot
+ *    automatically switch physical lenses mid-scan.
  */
 
 export type CameraDevicePosition = 'front' | 'back' | 'external';
+export type CameraHardwareLevel = 'legacy' | 'limited' | 'full';
+
+export interface CameraDeviceFormatLike {
+  videoWidth: number;
+  videoHeight: number;
+  photoWidth?: number;
+  photoHeight?: number;
+  minFps: number;
+  maxFps: number;
+}
 
 export interface CameraDeviceLike {
   id: string;
@@ -13,10 +31,17 @@ export interface CameraDeviceLike {
   physicalDevices: readonly string[];
   isMultiCam?: boolean;
   hasTorch?: boolean;
+  hardwareLevel?: CameraHardwareLevel;
   minFocusDistance?: number;
   minZoom?: number;
   neutralZoom?: number;
   maxZoom?: number;
+  /**
+   * Optional VisionCamera formats list. When present and empty (`[]`), VisionCamera's
+   * `getCameraFormat()` throws synchronously and CameraX `VideoCapture` has no
+   * CamcorderProfile qualities, so the device must be excluded from selection.
+   */
+  formats?: readonly CameraDeviceFormatLike[];
 }
 
 export interface RearLensOption {
@@ -24,7 +49,7 @@ export interface RearLensOption {
   key: string;
   /** Underlying VisionCamera `CameraDevice.id`. */
   deviceId: string;
-  /** Target VisionCamera `<Camera zoom={...}>` factor clamped to `[minZoom, maxZoom]`. */
+  /** Target VisionCamera `<Camera zoom={...}>` factor strictly clamped to float32 `[minZoom, maxZoom]`. */
   zoom: number;
   /** Human-friendly label shown in Scanner Settings and lens-switch hints. */
   label: string;
@@ -32,6 +57,17 @@ export interface RearLensOption {
   shortLabel: string;
   /** Optional short description shown in the Scanner Settings modal. */
   description?: string;
+  /**
+   * `true` when bound directly to a discrete single-lens physical sensor (`!isMultiCam`),
+   * making OS HAL auto-lens-switching physically impossible.
+   * `false` when backed by a logical multi-camera where Android/iOS HAL controls lens switching.
+   */
+  isPhysicalLocked: boolean;
+}
+
+export interface CameraSelectionFilterOptions {
+  /** Camera device IDs that failed to configure/bind during this session and must be skipped. */
+  failedDeviceIds?: ReadonlySet<string> | readonly string[];
 }
 
 const POSITION_SORT_ORDER: Record<CameraDevicePosition, number> = {
@@ -40,15 +76,68 @@ const POSITION_SORT_ORDER: Record<CameraDevicePosition, number> = {
   front: 2,
 };
 
+const HARDWARE_LEVEL_RANK: Record<CameraHardwareLevel, number> = {
+  full: 0,
+  limited: 1,
+  legacy: 2,
+};
+
+const AUXILIARY_NON_COLOR_NAME_RE =
+  /\b(depth|tof|time[\s-]?of[\s-]?flight|infrared|ir|monochrome|mono|bokeh|lidar)\b/i;
+
+function toFailedSet(
+  failedDeviceIds?: ReadonlySet<string> | readonly string[],
+): ReadonlySet<string> | null {
+  if (!failedDeviceIds) {
+    return null;
+  }
+  if (Array.isArray(failedDeviceIds)) {
+    return failedDeviceIds.length > 0 ? new Set(failedDeviceIds) : null;
+  }
+  const set = failedDeviceIds as ReadonlySet<string>;
+  return set.size > 0 ? set : null;
+}
+
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-function clampZoom(value: number, minZoom: number, maxZoom: number): number {
-  if (!Number.isFinite(value)) {
-    return minZoom;
+/**
+ * Clamps `value` strictly within `[minZoom, maxZoom]` with IEEE-754 float32 safety so
+ * Android's `CameraViewManager.setZoom(zoom.toFloat())` never passes a value outside
+ * CameraX's `[minZoomRatio, maxZoomRatio]` due to double->float rounding.
+ */
+export function clampZoomSafe(
+  value: number,
+  minZoom: number,
+  maxZoom: number,
+): number {
+  const safeMin =
+    Number.isFinite(minZoom) && minZoom > 0 ? minZoom : 1.0;
+  const safeMax =
+    Number.isFinite(maxZoom) && maxZoom >= safeMin ? maxZoom : safeMin;
+
+  if (!Number.isFinite(value) || value <= 0) {
+    return safeMin;
   }
-  return Math.min(maxZoom, Math.max(minZoom, value));
+
+  let clamped = Math.min(safeMax, Math.max(safeMin, value));
+
+  if (safeMax > safeMin) {
+    const fMin = Math.fround(safeMin);
+    const fMax = Math.fround(safeMax);
+    const span = safeMax - safeMin;
+    const nudge = Math.min(1e-4, span * 0.01);
+
+    if (Math.fround(clamped) < fMin) {
+      clamped = Math.min(safeMax, safeMin + nudge);
+    }
+    if (Math.fround(clamped) > fMax) {
+      clamped = Math.max(safeMin, safeMax - nudge);
+    }
+  }
+
+  return clamped;
 }
 
 function formatZoomFactor(ratio: number): string {
@@ -57,13 +146,22 @@ function formatZoomFactor(ratio: number): string {
   return `${text}×`;
 }
 
-function getZoomBounds(device: CameraDeviceLike): {
+export function getDeviceZoomBounds(device: CameraDeviceLike | undefined): {
   neutral: number;
   minZoom: number;
   maxZoom: number;
   minRatio: number;
   maxRatio: number;
 } {
+  if (!device) {
+    return {
+      neutral: 1.0,
+      minZoom: 1.0,
+      maxZoom: 1.0,
+      minRatio: 1.0,
+      maxRatio: 1.0,
+    };
+  }
   const neutral =
     typeof device.neutralZoom === 'number' &&
     Number.isFinite(device.neutralZoom) &&
@@ -94,11 +192,160 @@ function getZoomBounds(device: CameraDeviceLike): {
 }
 
 /**
+ * Clamps any target zoom factor safely against a live `CameraDevice`'s bounds.
+ */
+export function clampZoomForDevice(
+  zoom: number,
+  device: CameraDeviceLike | undefined,
+): number {
+  const { neutral, minZoom, maxZoom } = getDeviceZoomBounds(device);
+  const target = Number.isFinite(zoom) && zoom > 0 ? zoom : neutral;
+  return clampZoomSafe(target, minZoom, maxZoom);
+}
+
+/**
+ * Safely selects the best camera format without throwing when a secondary sensor
+ * reports `formats: []` (common on Android when `CamcorderProfile` is absent for
+ * auxiliary camera IDs).
+ */
+export function selectSafeCameraFormat<
+  TDevice extends { formats?: readonly CameraDeviceFormatLike[] },
+>(
+  device: TDevice | undefined,
+  selector?: (
+    device: TDevice,
+  ) => NonNullable<TDevice['formats']>[number] | undefined,
+): NonNullable<TDevice['formats']>[number] | undefined {
+  if (!device || !Array.isArray(device.formats) || device.formats.length === 0) {
+    return undefined;
+  }
+  const fallback = device.formats[0] as NonNullable<TDevice['formats']>[number];
+  if (!selector) {
+    return fallback;
+  }
+  try {
+    return selector(device) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Computes a valid VisionCamera `fps` range tuple `[minFps, maxFps]` strictly
+ * inside `[format.minFps, format.maxFps]` (avoiding `InvalidFpsError` and fixed-FPS
+ * rejection on secondary rear sensors), or `undefined` when no valid range exists.
+ */
+export function selectSafeCameraFps(
+  format: Pick<CameraDeviceFormatLike, 'minFps' | 'maxFps'> | undefined,
+  targetMaxFps = 30,
+): [number, number] | undefined {
+  if (!format) {
+    return undefined;
+  }
+  if (
+    !Number.isFinite(format.minFps) ||
+    !Number.isFinite(format.maxFps) ||
+    format.maxFps < 1
+  ) {
+    return undefined;
+  }
+
+  const minAllowed = Math.max(1, Math.ceil(format.minFps));
+  const maxAllowed = Math.floor(format.maxFps);
+  if (maxAllowed < minAllowed) {
+    return undefined;
+  }
+
+  const clampedMax = Math.min(Math.max(1, Math.floor(targetMaxFps)), maxAllowed);
+  if (clampedMax >= minAllowed) {
+    return [minAllowed, clampedMax];
+  }
+  // Format requires higher minimum FPS than targetMaxFps (e.g. 60fps-only format):
+  // stay strictly inside [minAllowed, maxAllowed] instead of throwing InvalidFpsError.
+  return [minAllowed, maxAllowed];
+}
+
+/**
+ * Returns `true` when a VisionCamera runtime error code indicates the selected camera
+ * lens failed to configure, bind, or stream and should trigger fallback to another lens.
+ */
+export function isFatalLensBindingError(code: string | null | undefined): boolean {
+  if (!code) {
+    return false;
+  }
+  const normalized = code.trim().toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  // Permission or transient single-action errors (like focus canceled) are not broken lenses
+  if (
+    normalized.startsWith('permission/') ||
+    normalized.startsWith('capture/') ||
+    normalized === 'system/view-not-found'
+  ) {
+    return false;
+  }
+  return (
+    normalized.startsWith('device/') ||
+    normalized.startsWith('session/') ||
+    normalized.startsWith('format/') ||
+    normalized.startsWith('parameter/') ||
+    normalized.startsWith('system/') ||
+    normalized.startsWith('unknown/')
+  );
+}
+
+/**
+ * Returns true when a camera device is a logical multi-camera combining multiple
+ * physical sensors (where Android/iOS HAL may auto-switch lenses).
+ */
+export function isLogicalMultiCam(
+  device: Pick<CameraDeviceLike, 'isMultiCam' | 'physicalDevices'>,
+): boolean {
+  return Boolean(device.isMultiCam) || device.physicalDevices.length > 1;
+}
+
+/**
+ * Returns true when a camera device name indicates a depth, ToF, IR, monochrome,
+ * or bokeh-only auxiliary sensor unsuitable for card scanning.
+ */
+export function isAuxiliaryNonColorSensor(
+  device: Pick<CameraDeviceLike, 'name'>,
+): boolean {
+  return AUXILIARY_NON_COLOR_NAME_RE.test(device.name ?? '');
+}
+
+/**
  * Returns true for rear (`back`) and `external` cameras usable for card scanning.
  * Excludes `front` selfie cameras.
  */
-export function isScannerCameraDevice(device: Pick<CameraDeviceLike, 'position'>): boolean {
+export function isScannerCameraDevice(
+  device: Pick<CameraDeviceLike, 'position'>,
+): boolean {
   return device.position === 'back' || device.position === 'external';
+}
+
+/**
+ * Returns true for rear/external cameras that are safe to bind in VisionCamera v4:
+ * - excludes `front` cameras
+ * - excludes session-failed device IDs
+ * - excludes devices that explicitly report `formats: []` (crashes `getCameraFormat`
+ *   and lacks `CamcorderProfile` video qualities required by CameraX `VideoCapture`)
+ */
+export function isUsableScannerCameraDevice(
+  device: CameraDeviceLike,
+  failedDeviceIds?: ReadonlySet<string> | null,
+): boolean {
+  if (!isScannerCameraDevice(device)) {
+    return false;
+  }
+  if (failedDeviceIds && failedDeviceIds.has(device.id)) {
+    return false;
+  }
+  if (Array.isArray(device.formats) && device.formats.length === 0) {
+    return false;
+  }
+  return true;
 }
 
 function mapPhysicalDeviceLabel(type: string): string | null {
@@ -115,14 +362,23 @@ function mapPhysicalDeviceLabel(type: string): string | null {
 }
 
 function getLensSortRank(device: CameraDeviceLike): number {
-  if (device.isMultiCam && device.physicalDevices.length > 1) {
-    return 0;
+  // Always prioritize discrete single-lens physical sensors ahead of logical multi-cam
+  // so Android/iOS HAL cannot automatically switch cameras while scanning!
+  if (isLogicalMultiCam(device)) {
+    return 4;
   }
   const primary = device.physicalDevices[0];
-  if (primary === 'wide-angle-camera') return 1;
-  if (primary === 'ultra-wide-angle-camera') return 2;
-  if (primary === 'telephoto-camera') return 3;
-  return 4;
+  if (primary === 'wide-angle-camera') return 0;
+  if (primary === 'ultra-wide-angle-camera') return 1;
+  if (primary === 'telephoto-camera') return 2;
+  return 3;
+}
+
+function getHardwareSortRank(device: CameraDeviceLike): number {
+  if (!device.hardwareLevel) {
+    return 1;
+  }
+  return HARDWARE_LEVEL_RANK[device.hardwareLevel] ?? 2;
 }
 
 /**
@@ -133,7 +389,7 @@ function getLensSortRank(device: CameraDeviceLike): number {
  */
 export function formatCameraDeviceLabel(device: CameraDeviceLike): string {
   let lensLabel: string;
-  if (device.isMultiCam && device.physicalDevices.length > 1) {
+  if (isLogicalMultiCam(device)) {
     lensLabel = 'Multi-Cam';
   } else {
     const mapped: string[] = [];
@@ -177,24 +433,43 @@ export function formatCameraDeviceLabel(device: CameraDeviceLike): string {
 }
 
 /**
- * Returns a deterministically ordered list of scanner-eligible (`back` and `external`)
- * camera lenses, excluding `front` selfie cameras.
- * Priority: back lenses (Multi-Cam -> Wide -> Ultra-Wide -> Telephoto -> other) -> external.
+ * Returns a deterministically ordered list of usable scanner-eligible (`back` and `external`)
+ * camera lenses, excluding `front` selfie cameras, 0-format sensors, session-failed IDs,
+ * and auxiliary depth/IR/monochrome sensors (when normal color rear cameras exist).
+ *
+ * Priority: discrete physical back lenses (Wide -> Ultra-Wide -> Telephoto -> other)
+ * -> logical multi-cam -> external.
  */
 export function sortCameraDevicesForSelection<T extends CameraDeviceLike>(
   devices: readonly T[],
+  options?: CameraSelectionFilterOptions,
 ): T[] {
-  return devices
-    .filter((device) => isScannerCameraDevice(device))
-    .sort((a, b) => {
-      const posDiff =
-        (POSITION_SORT_ORDER[a.position] ?? 9) -
-        (POSITION_SORT_ORDER[b.position] ?? 9);
-      if (posDiff !== 0) {
-        return posDiff;
-      }
-      return getLensSortRank(a) - getLensSortRank(b);
-    });
+  const failedSet = toFailedSet(options?.failedDeviceIds);
+  const usable = devices.filter((device) =>
+    isUsableScannerCameraDevice(device, failedSet),
+  );
+
+  // Exclude auxiliary depth/IR/monochrome/bokeh sensors whenever standard rear cameras exist
+  const colorUsable = usable.filter((device) => !isAuxiliaryNonColorSensor(device));
+  const pool = colorUsable.length > 0 ? colorUsable : usable;
+
+  return [...pool].sort((a, b) => {
+    const posDiff =
+      (POSITION_SORT_ORDER[a.position] ?? 9) -
+      (POSITION_SORT_ORDER[b.position] ?? 9);
+    if (posDiff !== 0) {
+      return posDiff;
+    }
+    const lensDiff = getLensSortRank(a) - getLensSortRank(b);
+    if (lensDiff !== 0) {
+      return lensDiff;
+    }
+    const hwDiff = getHardwareSortRank(a) - getHardwareSortRank(b);
+    if (hwDiff !== 0) {
+      return hwDiff;
+    }
+    return a.id.localeCompare(b.id);
+  });
 }
 
 function getDiscreteLensMeta(
@@ -206,156 +481,124 @@ function getDiscreteLensMeta(
   }
   const lowerName = device.name?.toLowerCase() ?? '';
   if (lowerName.includes('macro')) {
-    return { shortLabel: 'Macro', description: 'Close-focus macro lens' };
+    return {
+      shortLabel: 'Macro',
+      description: 'Locked physical close-focus macro lens',
+    };
   }
-  if (device.isMultiCam && device.physicalDevices.length > 1) {
+  if (isLogicalMultiCam(device)) {
     return {
       shortLabel: hasSeparateWide ? 'Multi' : '1×',
-      description: 'Logical multi-lens rear camera',
+      description: 'Logical multi-cam (OS may auto-switch lenses)',
     };
   }
   const primary = device.physicalDevices[0];
   if (primary === 'wide-angle-camera') {
-    return { shortLabel: '1×', description: 'Main rear sensor' };
+    return {
+      shortLabel: '1×',
+      description: 'Locked physical wide lens · no auto-switch',
+    };
   }
   if (primary === 'ultra-wide-angle-camera') {
-    return { shortLabel: 'UW', description: 'Close-focus / macro lens' };
+    return {
+      shortLabel: 'UW',
+      description: 'Locked physical close-focus lens · no auto-switch',
+    };
   }
   if (primary === 'telephoto-camera') {
-    return { shortLabel: 'Tele', description: 'Telephoto zoom lens' };
+    return {
+      shortLabel: 'Tele',
+      description: 'Locked physical telephoto lens · no auto-switch',
+    };
   }
-  return { shortLabel: '1×', description: 'Rear camera sensor' };
+  return {
+    shortLabel: '1×',
+    description: 'Locked physical rear lens',
+  };
 }
 
-/**
- * Builds the unified list of rear/external lens options combining:
- * - Case A: multiple discrete rear `CameraDevice` entries (plus a synthetic Ultra-Wide zoom
- *   option if a rear device exposes `minZoom < 0.95` while no separate ultra-wide device exists).
- * - Case B: a single logical Android/iOS multi-cam rear `CameraDevice` whose physical lenses
- *   (Ultra-Wide, Wide, Telephoto) are switched via CameraX/AVFoundation `zoom` presets.
- *
- * Strictly excludes `'front'` selfie cameras.
- */
-export function buildRearLensOptions(
-  devices: readonly CameraDeviceLike[],
-): RearLensOption[] {
-  const rearDevices = sortCameraDevicesForSelection(devices);
-  if (rearDevices.length === 0) {
-    return [];
+function buildZoomPresetsForSingleDevice(device: CameraDeviceLike): RearLensOption[] {
+  const { neutral, minZoom, maxZoom, minRatio, maxRatio } = getDeviceZoomBounds(device);
+  const logical = isLogicalMultiCam(device);
+  const supportsMultiLensZoom =
+    logical || minRatio < 0.95 || maxRatio >= 1.95;
+
+  if (!supportsMultiLensZoom) {
+    return [
+      {
+        key: device.id,
+        deviceId: device.id,
+        zoom: clampZoomSafe(round2(neutral), minZoom, maxZoom),
+        label: formatCameraDeviceLabel(device),
+        shortLabel: device.position === 'external' ? 'Ext' : '1×',
+        description:
+          device.position === 'external'
+            ? 'External camera'
+            : 'Locked physical main rear lens',
+        isPhysicalLocked: !logical,
+      },
+    ];
   }
-
-  // Case B: single rear/external CameraDevice (common on Pixel, Samsung, OnePlus logical multi-cam)
-  if (rearDevices.length === 1) {
-    const device = rearDevices[0]!;
-    const { neutral, minZoom, maxZoom, minRatio, maxRatio } = getZoomBounds(device);
-    const supportsMultiLensZoom =
-      Boolean(device.isMultiCam) || minRatio < 0.95 || maxRatio >= 1.95;
-
-    if (!supportsMultiLensZoom) {
-      return [
-        {
-          key: device.id,
-          deviceId: device.id,
-          zoom: clampZoom(round2(neutral), minZoom, maxZoom),
-          label: formatCameraDeviceLabel(device),
-          shortLabel: device.position === 'external' ? 'Ext' : '1×',
-          description:
-            device.position === 'external'
-              ? 'External camera'
-              : 'Main rear sensor',
-        },
-      ];
-    }
-
-    const options: RearLensOption[] = [];
-    const hasTelephoto = device.physicalDevices.includes('telephoto-camera');
-
-    if (minZoom > 0 && minRatio < 0.95) {
-      const uwDisplay = formatZoomFactor(minRatio);
-      options.push({
-        key: `${device.id}@uw`,
-        deviceId: device.id,
-        zoom: clampZoom(round2(minZoom), minZoom, maxZoom),
-        label: `Ultra-Wide (${uwDisplay})`,
-        shortLabel: uwDisplay,
-        description: 'Close-focus / macro lens',
-      });
-    }
-
-    options.push({
-      key: `${device.id}@1x`,
-      deviceId: device.id,
-      zoom: clampZoom(round2(neutral), minZoom, maxZoom),
-      label: 'Wide (1×)',
-      shortLabel: '1×',
-      description: 'Main rear sensor',
-    });
-
-    if (maxRatio >= 1.95) {
-      options.push({
-        key: `${device.id}@2x`,
-        deviceId: device.id,
-        zoom: clampZoom(round2(Math.min(neutral * 2.0, maxZoom)), minZoom, maxZoom),
-        label: hasTelephoto ? 'Telephoto (2×)' : 'Zoom (2×)',
-        shortLabel: '2×',
-        description: hasTelephoto ? 'Optical / telephoto zoom' : '2× zoom crop',
-      });
-    }
-
-    if (maxRatio >= 2.95 && (hasTelephoto || maxRatio >= 4.5)) {
-      options.push({
-        key: `${device.id}@3x`,
-        deviceId: device.id,
-        zoom: clampZoom(round2(Math.min(neutral * 3.0, maxZoom)), minZoom, maxZoom),
-        label: hasTelephoto ? 'Telephoto (3×)' : 'Zoom (3×)',
-        shortLabel: '3×',
-        description: hasTelephoto ? 'Long telephoto lens' : '3× zoom crop',
-      });
-    }
-
-    return options;
-  }
-
-  // Case A: multiple discrete rear/external CameraDevice entries
-  const hasSeparateUltraWide = rearDevices.some(
-    (d) =>
-      !d.isMultiCam && d.physicalDevices.includes('ultra-wide-angle-camera'),
-  );
-  const hasSeparateWide = rearDevices.some(
-    (d) => !d.isMultiCam && d.physicalDevices.includes('wide-angle-camera'),
-  );
 
   const options: RearLensOption[] = [];
-  let addedVirtualUltraWide = false;
+  const hasTelephoto = device.physicalDevices.includes('telephoto-camera');
 
-  for (const device of rearDevices) {
-    const { neutral, minZoom, maxZoom, minRatio } = getZoomBounds(device);
-    if (
-      !hasSeparateUltraWide &&
-      !addedVirtualUltraWide &&
-      minZoom > 0 &&
-      minRatio < 0.95
-    ) {
-      const uwDisplay = formatZoomFactor(minRatio);
-      options.push({
-        key: `${device.id}@uw`,
-        deviceId: device.id,
-        zoom: clampZoom(round2(minZoom), minZoom, maxZoom),
-        label: `Ultra-Wide (${uwDisplay})`,
-        shortLabel: uwDisplay,
-        description: 'Close-focus / macro lens',
-      });
-      addedVirtualUltraWide = true;
-    }
-
-    const meta = getDiscreteLensMeta(device, hasSeparateWide);
+  if (minZoom > 0 && minRatio < 0.95) {
+    const uwDisplay = formatZoomFactor(minRatio);
     options.push({
-      key: device.id,
+      key: `${device.id}@uw`,
       deviceId: device.id,
-      zoom: clampZoom(round2(neutral), minZoom, maxZoom),
-      label: formatCameraDeviceLabel(device),
-      shortLabel: meta.shortLabel,
-      description: meta.description,
+      zoom: clampZoomSafe(round2(minZoom), minZoom, maxZoom),
+      label: `Ultra-Wide (${uwDisplay})`,
+      shortLabel: uwDisplay,
+      description: logical
+        ? 'Close-focus macro · avoids Auto-Macro jump'
+        : 'Close-focus / ultra-wide lens',
+      isPhysicalLocked: !logical,
+    });
+  }
+
+  options.push({
+    key: `${device.id}@1x`,
+    deviceId: device.id,
+    zoom: clampZoomSafe(round2(neutral), minZoom, maxZoom),
+    label: 'Wide (1×)',
+    shortLabel: '1×',
+    description: logical
+      ? 'Logical multi-cam (OS may auto-switch close)'
+      : 'Main rear sensor',
+    isPhysicalLocked: !logical,
+  });
+
+  if (maxRatio >= 1.95) {
+    options.push({
+      key: `${device.id}@2x`,
+      deviceId: device.id,
+      zoom: clampZoomSafe(round2(Math.min(neutral * 2.0, maxZoom)), minZoom, maxZoom),
+      label: hasTelephoto ? 'Telephoto (2×)' : 'Zoom (2×)',
+      shortLabel: '2×',
+      description: hasTelephoto
+        ? logical
+          ? 'Telephoto zoom (OS may fallback close)'
+          : 'Optical / telephoto zoom'
+        : '2× zoom crop',
+      isPhysicalLocked: !logical,
+    });
+  }
+
+  if (maxRatio >= 2.95 && (hasTelephoto || maxRatio >= 4.5)) {
+    options.push({
+      key: `${device.id}@3x`,
+      deviceId: device.id,
+      zoom: clampZoomSafe(round2(Math.min(neutral * 3.0, maxZoom)), minZoom, maxZoom),
+      label: hasTelephoto ? 'Telephoto (3×)' : 'Zoom (3×)',
+      shortLabel: '3×',
+      description: hasTelephoto
+        ? logical
+          ? 'Long telephoto (OS may fallback close)'
+          : 'Long telephoto lens'
+        : '3× zoom crop',
+      isPhysicalLocked: !logical,
     });
   }
 
@@ -363,10 +606,128 @@ export function buildRearLensOptions(
 }
 
 /**
+ * Builds the unified list of usable rear/external lens options:
+ * - Filters out front selfie cameras, 0-format sensors, depth/IR/monochrome sensors,
+ *   and session-failed device IDs.
+ * - Prefers discrete single-lens physical rear cameras (`!isMultiCam`) over logical
+ *   multi-cam whenever discrete physical sensors are exposed by the device, preventing
+ *   Android/iOS HAL automatic lens switching.
+ * - Falls back to float32-safe zoom presets on a single logical multi-cam when the
+ *   phone's Camera2 `cameraIdList` only exposes one logical back camera.
+ */
+export function buildRearLensOptions(
+  devices: readonly CameraDeviceLike[],
+  options?: CameraSelectionFilterOptions,
+): RearLensOption[] {
+  const rearDevices = sortCameraDevicesForSelection(devices, options);
+  if (rearDevices.length === 0) {
+    return [];
+  }
+
+  const discreteBack = rearDevices.filter(
+    (d) => d.position === 'back' && !isLogicalMultiCam(d),
+  );
+  const logicalBack = rearDevices.filter(
+    (d) => d.position === 'back' && isLogicalMultiCam(d),
+  );
+  const externalDevices = rearDevices.filter((d) => d.position === 'external');
+
+  // Case B: No discrete physical rear cameras (single logical multi-cam common on Pixel/Galaxy)
+  // OR a single discrete rear camera with no other rear cameras.
+  if (discreteBack.length === 0 && logicalBack.length > 0 && externalDevices.length === 0) {
+    return buildZoomPresetsForSingleDevice(logicalBack[0]!);
+  }
+  if (rearDevices.length === 1) {
+    return buildZoomPresetsForSingleDevice(rearDevices[0]!);
+  }
+
+  // Case A: Discrete physical rear cameras are exposed!
+  // If a discrete Wide physical camera exists alongside other discrete lenses,
+  // exclude logical multi-cam completely so cycling NEVER lands on an auto-switching lens.
+  const hasDiscreteWide = discreteBack.some((d) =>
+    d.physicalDevices.includes('wide-angle-camera'),
+  );
+  const hasDiscreteUltraWide = discreteBack.some((d) =>
+    d.physicalDevices.includes('ultra-wide-angle-camera'),
+  );
+
+  let selectedDevices: CameraDeviceLike[];
+  if (hasDiscreteWide && discreteBack.length >= 2) {
+    // Pure locked physical lenses (e.g. Wide + Ultra-Wide + Telephoto) -> omit logical multi-cam!
+    selectedDevices = [...discreteBack, ...externalDevices];
+  } else if (hasDiscreteWide && discreteBack.length === 1 && logicalBack.length > 0) {
+    // Only discrete Wide + logical multi-cam (no separate discrete UW/Tele):
+    // Keep discrete Wide (locked 1×) first; if discrete Wide itself can't zoom out to UW
+    // and logical multi-cam has UW/Tele, still default to locked discrete Wide.
+    selectedDevices = [...discreteBack, ...logicalBack.slice(0, 1), ...externalDevices];
+  } else if (!hasDiscreteWide && discreteBack.length > 0 && logicalBack.length > 0) {
+    // Discrete secondary lenses (e.g. physical UW / Tele) + logical multi-cam for 1× Wide:
+    // Put locked discrete lenses alongside logical 1× Wide (and do NOT add synthetic UW if physical UW exists).
+    selectedDevices = [...discreteBack, ...logicalBack.slice(0, 1), ...externalDevices];
+  } else {
+    selectedDevices = rearDevices;
+  }
+
+  // Deduplicate by device ID while preserving priority order
+  const uniqueDevices: CameraDeviceLike[] = [];
+  const seenIds = new Set<string>();
+  for (const device of selectedDevices) {
+    if (!seenIds.has(device.id)) {
+      seenIds.add(device.id);
+      uniqueDevices.push(device);
+    }
+  }
+
+  const lensOptions: RearLensOption[] = [];
+  let addedVirtualUltraWide = false;
+
+  for (const device of uniqueDevices) {
+    const logical = isLogicalMultiCam(device);
+    const { neutral, minZoom, maxZoom, minRatio } = getDeviceZoomBounds(device);
+    if (
+      !hasDiscreteUltraWide &&
+      !addedVirtualUltraWide &&
+      minZoom > 0 &&
+      minRatio < 0.95
+    ) {
+      const uwDisplay = formatZoomFactor(minRatio);
+      lensOptions.push({
+        key: `${device.id}@uw`,
+        deviceId: device.id,
+        zoom: clampZoomSafe(round2(minZoom), minZoom, maxZoom),
+        label: `Ultra-Wide (${uwDisplay})`,
+        shortLabel: uwDisplay,
+        description: logical
+          ? 'Close-focus macro · avoids Auto-Macro jump'
+          : 'Close-focus / macro lens',
+        isPhysicalLocked: !logical,
+      });
+      addedVirtualUltraWide = true;
+    }
+
+    const meta = getDiscreteLensMeta(device, hasDiscreteWide);
+    lensOptions.push({
+      key: device.id,
+      deviceId: device.id,
+      zoom: clampZoomSafe(round2(neutral), minZoom, maxZoom),
+      label: formatCameraDeviceLabel(device),
+      shortLabel: meta.shortLabel,
+      description: meta.description,
+      isPhysicalLocked: !logical,
+    });
+  }
+
+  return lensOptions;
+}
+
+/**
  * Resolves the active `RearLensOption` given a persisted `preferredCameraKey`
- * (supporting both unified keys like `"0@uw"` / `"0@2x"` and legacy raw `deviceId`
- * values like `"0"`), falling back cleanly to neutral Wide (`1×`) on `fallbackBackDevice`
- * -> first neutral `1×` option -> first rear option.
+ * (supporting both unified keys like `"0@uw"` / `"0@2x"` and raw `deviceId`
+ * values like `"0"`), falling back cleanly to:
+ * 1. Locked physical Wide (`1×`) lens (so Android HAL never auto-switches by default),
+ * 2. Neutral `1×` option on `fallbackBackDevice` (only when no locked physical `1×` exists),
+ * 3. First neutral `1×` option,
+ * 4. First available rear option.
  */
 export function resolveSelectedRearLens(
   options: readonly RearLensOption[],
@@ -392,6 +753,16 @@ export function resolveSelectedRearLens(
         byDevice[0]
       );
     }
+  }
+
+  // Always prefer a physically locked 1× Wide lens as the Auto default
+  const lockedWide = options.find(
+    (opt) =>
+      opt.isPhysicalLocked &&
+      (opt.key.endsWith('@1x') || opt.shortLabel === '1×'),
+  );
+  if (lockedWide) {
+    return lockedWide;
   }
 
   if (fallbackBackDevice && isScannerCameraDevice(fallbackBackDevice)) {
@@ -442,15 +813,16 @@ export function getNextRearLensKey(
 
 /**
  * Resolves the active rear/external camera device given a persisted `preferredCameraId`,
- * ignoring any front camera IDs and falling back cleanly to `fallbackBackDevice` ->
- * first back/external lens.
+ * ignoring any front camera IDs and falling back cleanly to discrete physical Wide ->
+ * `fallbackBackDevice` -> first usable back/external lens.
  */
 export function resolveSelectedCameraDevice<T extends CameraDeviceLike>(
   devices: readonly T[],
   preferredCameraId: string | null | undefined,
   fallbackBackDevice?: T | null,
+  options?: CameraSelectionFilterOptions,
 ): T | undefined {
-  const scannerDevices = sortCameraDevicesForSelection(devices);
+  const scannerDevices = sortCameraDevicesForSelection(devices, options);
   const trimmedId = preferredCameraId?.trim();
   if (trimmedId) {
     const exact = scannerDevices.find((d) => d.id === trimmedId);
@@ -459,7 +831,10 @@ export function resolveSelectedCameraDevice<T extends CameraDeviceLike>(
     }
   }
 
-  if (fallbackBackDevice && isScannerCameraDevice(fallbackBackDevice)) {
+  if (
+    fallbackBackDevice &&
+    scannerDevices.some((d) => d.id === fallbackBackDevice.id)
+  ) {
     return fallbackBackDevice;
   }
 
@@ -472,8 +847,9 @@ export function resolveSelectedCameraDevice<T extends CameraDeviceLike>(
 export function getNextCameraDeviceId<T extends CameraDeviceLike>(
   devices: readonly T[],
   currentDeviceId: string | null | undefined,
+  options?: CameraSelectionFilterOptions,
 ): string | null {
-  const ordered = sortCameraDevicesForSelection(devices);
+  const ordered = sortCameraDevicesForSelection(devices, options);
   if (ordered.length === 0) {
     return null;
   }
