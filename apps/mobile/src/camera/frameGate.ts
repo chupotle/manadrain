@@ -1,0 +1,297 @@
+/**
+ * Pure-TS Stage 0 Frame Gate & Card Dedup Latch (Section 6.1).
+ *
+ * - `evaluateFrameGate`: rejects rapid hand motion, severely blurred frames,
+ *   and mirror-glare hotspots before OCR/matching work runs.
+ * - `CardDedupLatch`: latches `(oracleId, collectorNorm)` once a card commits
+ *   and clears automatically on card removal/swap (~200 ms ROI delta debounce),
+ *   single-tap manual rescan, or Finish toggle (`scanSessionStore.clearDedupLatch`).
+ */
+
+export type FrameGateRejectReason = 'ok' | 'motion' | 'blur' | 'glare' | 'too_dark';
+
+export interface FrameGateConfig {
+  /** Max mean-abs luma signature diff between consecutive frames (0..1). Default: 0.11. */
+  maxMotionDelta?: number;
+  /** Min Laplacian variance sharpness proxy. Default: 18.0. */
+  minSharpness?: number;
+  /** Max fraction of saturated (>= 248 luma) pixels in card ROI. Default: 0.18. */
+  maxGlareRatio?: number;
+  /** Optional minimum mean luma (0..255) to reject pitch-black lens cover. Default: 12. */
+  minMeanLuma?: number;
+}
+
+export interface FrameGateResult {
+  pass: boolean;
+  reason: FrameGateRejectReason;
+  motionDelta: number;
+  sharpness: number;
+  glareRatio: number;
+}
+
+export const DEFAULT_FRAME_GATE_CONFIG: Required<FrameGateConfig> = {
+  maxMotionDelta: 0.11,
+  minSharpness: 18.0,
+  maxGlareRatio: 0.18,
+  minMeanLuma: 12.0,
+};
+
+/**
+ * Computes the mean absolute difference in `[0, 1]` between two downsampled
+ * luma signature vectors (typically 8x8 = 64 floats).
+ */
+export function computeSignatureDelta(
+  prevSignature: readonly number[] | null | undefined,
+  currSignature: readonly number[] | null | undefined,
+): number {
+  if (!prevSignature || !currSignature) {
+    return 0;
+  }
+  const len = Math.min(prevSignature.length, currSignature.length);
+  if (len === 0) {
+    return 0;
+  }
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    sum += Math.abs((currSignature[i] ?? 0) - (prevSignature[i] ?? 0));
+  }
+  return Math.round((sum / len) * 10000) / 10000;
+}
+
+/**
+ * Evaluates Stage 0 motion, sharpness (blur), and specular glare gates.
+ */
+export function evaluateFrameGate(
+  prevSignature: readonly number[] | null | undefined,
+  currSignature: readonly number[] | null | undefined,
+  sharpness: number,
+  glareRatio: number,
+  config: FrameGateConfig = {},
+  meanLuma?: number,
+): FrameGateResult {
+  const maxMotionDelta = config.maxMotionDelta ?? DEFAULT_FRAME_GATE_CONFIG.maxMotionDelta;
+  const minSharpness = config.minSharpness ?? DEFAULT_FRAME_GATE_CONFIG.minSharpness;
+  const maxGlareRatio = config.maxGlareRatio ?? DEFAULT_FRAME_GATE_CONFIG.maxGlareRatio;
+  const minMeanLuma = config.minMeanLuma ?? DEFAULT_FRAME_GATE_CONFIG.minMeanLuma;
+
+  const motionDelta = computeSignatureDelta(prevSignature, currSignature);
+
+  if (motionDelta > maxMotionDelta) {
+    return {
+      pass: false,
+      reason: 'motion',
+      motionDelta,
+      sharpness,
+      glareRatio,
+    };
+  }
+
+  if (meanLuma !== undefined && meanLuma < minMeanLuma) {
+    return {
+      pass: false,
+      reason: 'too_dark',
+      motionDelta,
+      sharpness,
+      glareRatio,
+    };
+  }
+
+  if (glareRatio > maxGlareRatio) {
+    return {
+      pass: false,
+      reason: 'glare',
+      motionDelta,
+      sharpness,
+      glareRatio,
+    };
+  }
+
+  if (sharpness < minSharpness) {
+    return {
+      pass: false,
+      reason: 'blur',
+      motionDelta,
+      sharpness,
+      glareRatio,
+    };
+  }
+
+  return {
+    pass: true,
+    reason: 'ok',
+    motionDelta,
+    sharpness,
+    glareRatio,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Card Dedup Latch (Section 5.3 & 6.1)
+// ---------------------------------------------------------------------------
+
+export type DedupLatchClearReason =
+  | 'card_removed'
+  | 'manual_tap'
+  | 'finish_toggle'
+  | 'session_reset';
+
+export interface CardDedupLatchOptions {
+  /** Mean abs luma signature diff vs latched card that indicates removal/swap. Default: 0.16. */
+  removalDeltaThreshold?: number;
+  /** Debounce window (ms) the ROI must remain changed before auto-clearing latch. Default: 200. */
+  removalDebounceMs?: number;
+}
+
+export interface LatchedCardSnapshot {
+  key: string;
+  oracleId: string;
+  collectorNorm: string | null;
+  lumaSignature: number[];
+  latchedAtMs: number;
+}
+
+export function makeDedupLatchKey(
+  oracleId: string,
+  collectorNorm?: string | null,
+): string {
+  const normCol = (collectorNorm ?? '').trim().toLowerCase();
+  return `${oracleId}::${normCol}`;
+}
+
+/**
+ * Stateful Stage 0 card deduplication latch.
+ *
+ * Latches `(oracleId, collectorNorm)` after a scan commits and prevents duplicate
+ * fires until:
+ * 1. ROI luma delta indicates card removal/swap sustained for `~200 ms`,
+ * 2. The user single-taps the viewfinder to scan a consecutive copy, OR
+ * 3. `scanSessionStore` signals `clearDedupLatch` (e.g., after tapping Finish to
+ *    split/mark a card Foil so the next normal copy scans cleanly).
+ */
+export class CardDedupLatch {
+  private readonly removalDeltaThreshold: number;
+  private readonly removalDebounceMs: number;
+
+  private latched: LatchedCardSnapshot | null = null;
+  private removalStartedAtMs: number | null = null;
+  private lastClearReason: DedupLatchClearReason | null = null;
+
+  constructor(options: CardDedupLatchOptions = {}) {
+    this.removalDeltaThreshold = options.removalDeltaThreshold ?? 0.16;
+    this.removalDebounceMs = options.removalDebounceMs ?? 200;
+  }
+
+  isLatched(): boolean {
+    return this.latched !== null;
+  }
+
+  getLatched(): LatchedCardSnapshot | null {
+    return this.latched;
+  }
+
+  getLastClearReason(): DedupLatchClearReason | null {
+    return this.lastClearReason;
+  }
+
+  /**
+   * Latches a committed card scan alongside its ROI luma signature.
+   */
+  latch(
+    oracleId: string,
+    collectorNorm: string | null | undefined,
+    lumaSignature: readonly number[],
+    timestampMs: number,
+  ): LatchedCardSnapshot {
+    const normCol = collectorNorm?.trim().toLowerCase() || null;
+    const snapshot: LatchedCardSnapshot = {
+      key: makeDedupLatchKey(oracleId, normCol),
+      oracleId,
+      collectorNorm: normCol,
+      lumaSignature: [...lumaSignature],
+      latchedAtMs: timestampMs,
+    };
+    this.latched = snapshot;
+    this.removalStartedAtMs = null;
+    return snapshot;
+  }
+
+  /**
+   * Checks whether an incoming matched card is blocked by the active latch.
+   */
+  isDuplicate(oracleId: string, collectorNorm?: string | null): boolean {
+    if (!this.latched) {
+      return false;
+    }
+    const incomingCol = collectorNorm?.trim().toLowerCase() || null;
+    if (this.latched.oracleId !== oracleId) {
+      return false;
+    }
+    // Same oracle card: treat as duplicate if collector numbers match or either side omitted it
+    if (
+      this.latched.collectorNorm === null ||
+      incomingCol === null ||
+      this.latched.collectorNorm === incomingCol
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Evaluates ROI luma delta against the latched card's signature.
+   * Returns `true` when sustained card removal/swap (`>= removalDebounceMs`) clears the latch.
+   */
+  updatePresence(
+    currSignature: readonly number[] | null | undefined,
+    timestampMs: number,
+  ): boolean {
+    if (!this.latched || !currSignature || currSignature.length === 0) {
+      return false;
+    }
+    if (this.latched.lumaSignature.length === 0) {
+      return false;
+    }
+
+    const delta = computeSignatureDelta(this.latched.lumaSignature, currSignature);
+    if (delta >= this.removalDeltaThreshold) {
+      if (this.removalStartedAtMs === null) {
+        this.removalStartedAtMs = timestampMs;
+        return false;
+      }
+      if (timestampMs - this.removalStartedAtMs >= this.removalDebounceMs) {
+        this.clear('card_removed');
+        return true;
+      }
+      return false;
+    }
+
+    // Card still present (brief flicker subsided) -> reset removal debounce timer
+    this.removalStartedAtMs = null;
+    return false;
+  }
+
+  /**
+   * Explicitly clears the latch (single-tap rescan, Finish toggle, or session reset).
+   */
+  clear(reason: DedupLatchClearReason): void {
+    this.latched = null;
+    this.removalStartedAtMs = null;
+    this.lastClearReason = reason;
+  }
+
+  /**
+   * Synchronizes with `scanSessionStore.machine.clearDedupLatch` (set when the user
+   * cycles Finish on the QuickActionPill). Clears the latch and acknowledges reset.
+   */
+  syncWithSessionFlag(
+    shouldClear: boolean,
+    onAcknowledged?: () => void,
+  ): boolean {
+    if (!shouldClear) {
+      return false;
+    }
+    this.clear('finish_toggle');
+    onAcknowledged?.();
+    return true;
+  }
+}

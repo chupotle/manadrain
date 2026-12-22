@@ -1,0 +1,48 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Local SQLite databases & generated catalog artifacts
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite*
+catalog-v*.sqlite*
+catalog-v*.db*
+manifest.json
+
+# Expo / React Native / Mobile native builds
+.expo/
+.expo-shared/
+apps/mobile/android/
+apps/mobile/ios/
+android/build/
+android/.gradle/
+android/app/build/
+ios/build/
+ios/Pods/
+*.apk
+*.aab
+*.ipa
+
+# Test & coverage
+coverage/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+tmp/

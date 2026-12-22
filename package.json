@@ -1,0 +1,21 @@
+{
+  "name": "manadrain",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline-first MTG bulk scanner, instant lookup, and multi-commander EDHREC triage engine.",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @manadrain/core build && pnpm -r test",
+    "build": "pnpm -r build",
+    "build:catalog": "pnpm --filter @manadrain/catalog-builder build:catalog",
+    "bench:sqlite": "pnpm --filter @manadrain/catalog-builder exec tsx ../../scripts/bench-sqlite.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

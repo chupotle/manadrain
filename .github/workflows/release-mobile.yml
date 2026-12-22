@@ -1,0 +1,453 @@
+name: Mobile Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Android build variant (release or debug)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      publish_release:
+        description: 'Publish built Android artifacts + SHA256SUMS.txt to GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+      run_ios_check:
+        description: 'Run macOS iOS Simulator compile check (includes Apple Vision OCR plugin)'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      release_tag:
+        description: 'Version tag (e.g. v0.2.0) created by Release Please'
+        required: true
+        type: string
+      run_ios_check:
+        description: 'Run macOS iOS Simulator compile check (includes Apple Vision OCR plugin)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-mobile-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
+jobs:
+  plan:
+    name: Determine Build & Release Plan
+    runs-on: ubuntu-latest
+    outputs:
+      should_build_android: ${{ steps.plan.outputs.should_build_android }}
+      should_check_ios: ${{ steps.plan.outputs.should_check_ios }}
+      build_type: ${{ steps.plan.outputs.build_type }}
+      publish_release: ${{ steps.plan.outputs.publish_release }}
+      release_mode: ${{ steps.plan.outputs.release_mode }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      artifact_version: ${{ steps.plan.outputs.artifact_version }}
+      checkout_ref: ${{ steps.plan.outputs.checkout_ref }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.release_tag || '' }}
+          fetch-depth: 0
+
+      - name: Compute build & path-filter plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          PKG_VERSION="$(node -p "require('./apps/mobile/package.json').version")"
+
+          SHOULD_BUILD_ANDROID="false"
+          SHOULD_CHECK_IOS="false"
+          BUILD_TYPE="release"
+          PUBLISH_RELEASE="false"
+          RELEASE_MODE="preview"
+          RELEASE_TAG="app-preview"
+          APP_VERSION="${PKG_VERSION}"
+          ARTIFACT_VERSION="preview"
+          CHECKOUT_REF=""
+
+          if [ "${{ github.event_name }}" = "workflow_call" ]; then
+            SHOULD_BUILD_ANDROID="true"
+            SHOULD_CHECK_IOS="${{ inputs.run_ios_check }}"
+            BUILD_TYPE="release"
+            PUBLISH_RELEASE="true"
+            RELEASE_MODE="tag"
+            RELEASE_TAG="${{ inputs.release_tag }}"
+            APP_VERSION="${RELEASE_TAG#v}"
+            ARTIFACT_VERSION="${RELEASE_TAG}"
+            CHECKOUT_REF="${RELEASE_TAG}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SHOULD_BUILD_ANDROID="true"
+            SHOULD_CHECK_IOS="${{ inputs.run_ios_check }}"
+            BUILD_TYPE="${{ inputs.build_type }}"
+            PUBLISH_RELEASE="${{ inputs.publish_release }}"
+            if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+              RELEASE_MODE="tag"
+              RELEASE_TAG="${GITHUB_REF_NAME}"
+              APP_VERSION="${GITHUB_REF_NAME#v}"
+              ARTIFACT_VERSION="${GITHUB_REF_NAME}"
+            else
+              RELEASE_MODE="preview"
+              RELEASE_TAG="app-preview"
+              APP_VERSION="${PKG_VERSION}"
+              ARTIFACT_VERSION="preview"
+            fi
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            SHOULD_BUILD_ANDROID="true"
+            SHOULD_CHECK_IOS="true"
+            BUILD_TYPE="release"
+            PUBLISH_RELEASE="true"
+            RELEASE_MODE="tag"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            APP_VERSION="${GITHUB_REF_NAME#v}"
+            ARTIFACT_VERSION="${GITHUB_REF_NAME}"
+          else
+            # Push to main: filter to mobile-relevant paths
+            # (apps/mobile/**, packages/core/**, pnpm-lock.yaml, .github/workflows/release-mobile.yml)
+            BEFORE="${{ github.event.before }}"
+            CHANGED_FILES=""
+            if [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED_FILES="$(git diff --name-only "${BEFORE}" "${GITHUB_SHA}")"
+            else
+              CHANGED_FILES="$(git diff-tree --no-commit-id --name-only -r --root "${GITHUB_SHA}")"
+            fi
+
+            echo "Changed files on push to main:"
+            echo "${CHANGED_FILES}"
+
+            if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^(apps/mobile/|packages/core/|pnpm-lock\.yaml$|\.github/workflows/release-mobile\.yml$)'; then
+              SHOULD_BUILD_ANDROID="true"
+              SHOULD_CHECK_IOS="false"
+              BUILD_TYPE="release"
+              PUBLISH_RELEASE="true"
+              RELEASE_MODE="preview"
+              RELEASE_TAG="app-preview"
+              APP_VERSION="${PKG_VERSION}"
+              ARTIFACT_VERSION="preview"
+            fi
+          fi
+
+          {
+            echo "should_build_android=${SHOULD_BUILD_ANDROID}"
+            echo "should_check_ios=${SHOULD_CHECK_IOS}"
+            echo "build_type=${BUILD_TYPE}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "release_mode=${RELEASE_MODE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "app_version=${APP_VERSION}"
+            echo "artifact_version=${ARTIFACT_VERSION}"
+            echo "checkout_ref=${CHECKOUT_REF}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Plan: android=${SHOULD_BUILD_ANDROID} ios=${SHOULD_CHECK_IOS} mode=${RELEASE_MODE} variant=${BUILD_TYPE} publish=${PUBLISH_RELEASE} tag=${RELEASE_TAG} version=${APP_VERSION} sha=${SHORT_SHA}"
+
+  build-android:
+    name: Build Android APK / AAB
+    needs: plan
+    if: ${{ needs.plan.outputs.should_build_android == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @manadrain/core
+        run: pnpm --filter @manadrain/core build
+
+      - name: Expo prebuild (Android)
+        env:
+          CI: '1'
+          MANADRAIN_APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          MANADRAIN_CATALOG_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/download/catalog-latest/manifest.json
+        run: pnpm --filter @manadrain/mobile exec expo prebuild --platform android --clean --no-install
+
+      - name: Configure Android signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          APP_DIR="apps/mobile/android/app"
+          BUILD_GRADLE="${APP_DIR}/build.gradle"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && \
+             [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && \
+             [ -n "${ANDROID_KEY_ALIAS}" ] && \
+             [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "Release keystore secrets detected; configuring production release signing."
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\n\r ' | base64 --decode > "${APP_DIR}/release.keystore"
+
+            node -e '
+              const fs = require("node:fs");
+              const file = process.argv[1];
+              let src = fs.readFileSync(file, "utf8");
+
+              const releaseSigningBlock = [
+                "",
+                "        release {",
+                "            storeFile file(\"release.keystore\")",
+                "            storePassword System.getenv(\"ANDROID_KEYSTORE_PASSWORD\")",
+                "            keyAlias System.getenv(\"ANDROID_KEY_ALIAS\")",
+                "            keyPassword System.getenv(\"ANDROID_KEY_PASSWORD\")",
+                "        }",
+              ].join("\n");
+
+              if (!src.includes("release.keystore")) {
+                const signingRe = /(signingConfigs\s*\{\s*debug\s*\{[\s\S]*?\})/;
+                if (!signingRe.test(src)) {
+                  throw new Error("Could not locate signingConfigs.debug block in build.gradle");
+                }
+                src = src.replace(signingRe, `$1${releaseSigningBlock}`);
+              }
+
+              const releaseTypeRe = /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/;
+              if (!releaseTypeRe.test(src)) {
+                throw new Error("Could not locate buildTypes.release signingConfig in build.gradle");
+              }
+              src = src.replace(releaseTypeRe, "$1signingConfig signingConfigs.release");
+
+              fs.writeFileSync(file, src, "utf8");
+            ' "${BUILD_GRADLE}"
+
+            echo "has_release_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=release-keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release keystore secrets configured; keeping debug-keystore signing for sideloadable APK."
+            if [ ! -f "${APP_DIR}/debug.keystore" ]; then
+              keytool -genkeypair -v -storetype PKCS12 \
+                -keystore "${APP_DIR}/debug.keystore" \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+
+            node -e '
+              const fs = require("node:fs");
+              const src = fs.readFileSync(process.argv[1], "utf8");
+              if (!/release\s*\{[\s\S]*?signingConfig\s+signingConfigs\.debug/.test(src)) {
+                throw new Error("Expected buildTypes.release to sign with signingConfigs.debug");
+              }
+            ' "${BUILD_GRADLE}"
+
+            echo "has_release_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=debug-keystore-fallback" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android artifacts with Gradle
+        id: gradle_build
+        working-directory: apps/mobile/android
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=768m"
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+
+          OUT_DIR="${{ github.workspace }}/release-assets"
+          mkdir -p "${OUT_DIR}"
+
+          BUILD_TYPE="${{ needs.plan.outputs.build_type }}"
+          ARTIFACT_VERSION="${{ needs.plan.outputs.artifact_version }}"
+          HAS_KEYSTORE="${{ steps.signing.outputs.has_release_keystore }}"
+          RELEASE_MODE="${{ needs.plan.outputs.release_mode }}"
+
+          if [ "${BUILD_TYPE}" = "debug" ]; then
+            ./gradlew :app:assembleDebug --no-daemon
+            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+            APK_NAME="manadrain-${ARTIFACT_VERSION}-android-debug.apk"
+            cp "${APK_SRC}" "${OUT_DIR}/${APK_NAME}"
+          else
+            ./gradlew :app:assembleRelease --no-daemon
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="manadrain-${ARTIFACT_VERSION}-android.apk"
+            cp "${APK_SRC}" "${OUT_DIR}/${APK_NAME}"
+
+            if [ "${HAS_KEYSTORE}" = "true" ] && { [ "${RELEASE_MODE}" = "tag" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; }; then
+              ./gradlew :app:bundleRelease --no-daemon
+              AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+              AAB_NAME="manadrain-${ARTIFACT_VERSION}-android.aab"
+              cp "${AAB_SRC}" "${OUT_DIR}/${AAB_NAME}"
+            fi
+          fi
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum manadrain-* > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          ls -lh "${OUT_DIR}"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: manadrain-android-${{ needs.plan.outputs.artifact_version }}-${{ needs.plan.outputs.build_type }}
+          path: release-assets/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ needs.plan.outputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          OUT_DIR="${{ github.workspace }}/release-assets"
+          RELEASE_MODE="${{ needs.plan.outputs.release_mode }}"
+          TAG="${{ needs.plan.outputs.release_tag }}"
+          SIGNING_MODE="${{ steps.signing.outputs.signing_mode }}"
+          APK_NAME="${{ steps.gradle_build.outputs.apk_name }}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          ASSETS=("${OUT_DIR}"/*)
+
+          if [ "${RELEASE_MODE}" = "preview" ]; then
+            NOTES="$(printf '%s\n' \
+              "Rolling Android preview build from \`main\` commit \`${SHORT_SHA}\`." \
+              "" \
+              "- **APK:** \`${APK_NAME}\` (sideloadable directly on Android devices)" \
+              "- **Signing:** \`${SIGNING_MODE}\`" \
+              "- **Catalog Sync URL:** \`https://github.com/${{ github.repository }}/releases/download/catalog-latest/manifest.json\`" \
+              "- **Checksums:** See attached \`SHA256SUMS.txt\`")"
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+              gh release edit "${TAG}" \
+                --prerelease \
+                --latest=false \
+                --target "${GITHUB_SHA}" \
+                --title "ManaDrain Preview (Rolling)" \
+                --notes "${NOTES}"
+            else
+              gh release create "${TAG}" "${ASSETS[@]}" \
+                --prerelease \
+                --latest=false \
+                --target "${GITHUB_SHA}" \
+                --title "ManaDrain Preview (Rolling)" \
+                --notes "${NOTES}"
+            fi
+          else
+            EXTRA_NOTES="$(printf '%s\n' \
+              "### Android Artifacts" \
+              "- **APK:** \`${APK_NAME}\` (signed via \`${SIGNING_MODE}\`, ready to sideload)" \
+              "- **Catalog Sync URL:** \`https://github.com/${{ github.repository }}/releases/download/catalog-latest/manifest.json\`" \
+              "- **Verification:** Checksums provided in \`SHA256SUMS.txt\`")"
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            else
+              gh release create "${TAG}" "${ASSETS[@]}" \
+                --latest \
+                --title "ManaDrain ${TAG}" \
+                --notes "${EXTRA_NOTES}" \
+                --generate-notes
+            fi
+          fi
+
+  ios-build-check:
+    name: Verify iOS Simulator Build (Apple Vision OCR)
+    needs: plan
+    if: ${{ needs.plan.outputs.should_check_ios == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @manadrain/core
+        run: pnpm --filter @manadrain/core build
+
+      - name: Expo prebuild (iOS)
+        env:
+          CI: '1'
+          MANADRAIN_APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          MANADRAIN_CATALOG_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/download/catalog-latest/manifest.json
+        run: |
+          pnpm --filter @manadrain/mobile exec expo prebuild --platform ios --clean --no-install
+          test -f apps/mobile/ios/ManaDrain/ManadrainOcr/ManadrainOcrFrameProcessorPlugin.swift
+          test -f apps/mobile/ios/ManaDrain/ManadrainOcr/ManadrainOcrFrameProcessorPlugin.m
+
+      - name: Install CocoaPods dependencies
+        working-directory: apps/mobile/ios
+        run: pod install
+
+      - name: Build unsigned iOS Simulator app
+        working-directory: apps/mobile/ios
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(ls -d *.xcworkspace | head -n 1)"
+          SCHEME="$(basename "${WORKSPACE}" .xcworkspace)"
+          xcodebuild \
+            -workspace "${WORKSPACE}" \
+            -scheme "${SCHEME}" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build

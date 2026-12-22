@@ -1,0 +1,823 @@
+/**
+ * Fuzzy title ranking, multi-frame temporal voting (foil/glare mitigation),
+ * and printing disambiguation / Set Lock selection.
+ *
+ * Pure TypeScript with zero native dependencies.
+ */
+
+import type {
+  OcrFrameInput,
+  OcrMatchCandidate,
+  OracleCard,
+  Printing,
+  ResolvedScanMatch,
+} from '../types/index.js';
+import { type CollectorStripResult, parseCollectorStrip } from './collectorParser.js';
+import {
+  normalizeCollectorNumber,
+  normalizeOcrTitle,
+  normalizeTitleForMatch,
+} from './ocrNormalizer.js';
+
+// ---------------------------------------------------------------------------
+// 1. OCR-Aware Bounded Levenshtein + Character Trigram Similarity
+// ---------------------------------------------------------------------------
+
+/**
+ * Symmetric low-cost substitution pairs for common visual OCR confusions.
+ * Value is the substitution cost (standard substitution is 1.0).
+ */
+const OCR_CONFUSION_COSTS: ReadonlyMap<string, number> = new Map<string, number>([
+  ['il', 0.25],
+  ['li', 0.25],
+  ['it', 0.45],
+  ['ti', 0.45],
+  ['lt', 0.45],
+  ['tl', 0.45],
+  ['ce', 0.45],
+  ['ec', 0.45],
+  ['co', 0.45],
+  ['oc', 0.45],
+  ['eo', 0.5],
+  ['oe', 0.5],
+  ['oq', 0.4],
+  ['qo', 0.4],
+  ['uv', 0.45],
+  ['vu', 0.45],
+  ['hn', 0.5],
+  ['nh', 0.5],
+  ['nr', 0.5],
+  ['rn', 0.5],
+  ['mn', 0.5],
+  ['nm', 0.5],
+  ['fp', 0.5],
+  ['pf', 0.5],
+  ['ft', 0.5],
+  ['tf', 0.5],
+  ['vy', 0.5],
+  ['yv', 0.5],
+  ['sz', 0.45],
+  ['zs', 0.45],
+  ['bd', 0.5],
+  ['db', 0.5],
+  ['gq', 0.45],
+  ['qg', 0.45],
+]);
+
+function substitutionCost(a: string, b: string): number {
+  if (a === b) return 0;
+  return OCR_CONFUSION_COSTS.get(a + b) ?? 1;
+}
+
+/**
+ * Computes bounded OCR-weighted Levenshtein distance between two already-normalized
+ * strings using O(n) memory. Returns `maxDist + 1` if distance exceeds `maxDist`.
+ */
+export function boundedOcrLevenshtein(a: string, b: string, maxDist: number): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n <= maxDist ? n : maxDist + 1;
+  if (n === 0) return m <= maxDist ? m : maxDist + 1;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+
+  const INF = maxDist + 1;
+  let prev = new Float64Array(n + 1);
+  let curr = new Float64Array(n + 1);
+
+  for (let j = 0; j <= n; j++) {
+    prev[j] = j <= maxDist ? j : INF;
+  }
+
+  for (let i = 1; i <= m; i++) {
+    curr.fill(INF);
+    const jStart = Math.max(1, i - maxDist);
+    const jEnd = Math.min(n, i + maxDist);
+
+    if (i <= maxDist) {
+      curr[0] = i;
+    }
+
+    let rowMin = curr[0]!;
+    const chA = a[i - 1]!;
+
+    for (let j = jStart; j <= jEnd; j++) {
+      const chB = b[j - 1]!;
+      const del = prev[j]! + 1;
+      const ins = curr[j - 1]! + 1;
+      const sub = prev[j - 1]! + substitutionCost(chA, chB);
+      let best = del < ins ? del : ins;
+      if (sub < best) best = sub;
+
+      // Also allow single-step Damerau transposition of adjacent characters
+      if (i > 1 && j > 1 && chA === b[j - 2] && a[i - 2] === chB) {
+        // Not tracking prevPrev to keep O(n) minimal; standard 1-edit sub/del/ins handles most cases.
+      }
+
+      curr[j] = best;
+      if (best < rowMin) rowMin = best;
+    }
+
+    if (rowMin > maxDist) {
+      return INF;
+    }
+
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[n]! <= maxDist ? prev[n]! : INF;
+}
+
+/**
+ * Computes character trigram multiset (Dice) similarity in [0, 1] between two
+ * normalized strings, padded with leading/trailing spaces so edge tokens contribute.
+ */
+export function trigramSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+
+  const padA = ` ${a} `;
+  const padB = ` ${b} `;
+
+  if (padA.length < 3 || padB.length < 3) {
+    return a === b ? 1 : 0;
+  }
+
+  const countsA = new Map<string, number>();
+  let totalA = 0;
+  for (let i = 0; i <= padA.length - 3; i++) {
+    const tri = padA.slice(i, i + 3);
+    countsA.set(tri, (countsA.get(tri) ?? 0) + 1);
+    totalA++;
+  }
+
+  let intersection = 0;
+  let totalB = 0;
+  for (let i = 0; i <= padB.length - 3; i++) {
+    const tri = padB.slice(i, i + 3);
+    totalB++;
+    const available = countsA.get(tri);
+    if (available && available > 0) {
+      intersection++;
+      countsA.set(tri, available - 1);
+    }
+  }
+
+  return (2 * intersection) / (totalA + totalB);
+}
+
+/**
+ * Computes blended OCR-tolerant title similarity in `[0, 1]`.
+ *
+ * Combines bounded OCR-weighted Levenshtein similarity with character trigram
+ * Dice similarity. Exact normalized matches always return `1.0`.
+ */
+export function computeTitleSimilarity(a: string, b: string): number {
+  const normA = normalizeOcrTitle(a);
+  const normB = normalizeOcrTitle(b);
+
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
+
+  const maxLen = Math.max(normA.length, normB.length);
+  const maxDist = Math.max(2, Math.ceil(maxLen * 0.5));
+  const dist = boundedOcrLevenshtein(normA, normB, maxDist);
+  const levSim = dist > maxDist ? 0 : Math.max(0, 1 - dist / maxLen);
+  const triSim = trigramSimilarity(normA, normB);
+
+  // Short titles (<= 5 chars like `Opt`, `Hex`, `Vex`) suffer disproportionate trigram drop on 1 typo
+  const levWeight = maxLen <= 5 ? 0.8 : 0.65;
+  const blended = levWeight * levSim + (1 - levWeight) * triSim;
+
+  return Math.max(0, Math.min(1, Math.round(blended * 10000) / 10000));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Title Candidate Ranking
+// ---------------------------------------------------------------------------
+
+const MATCH_KIND_PRIORITY: Record<OcrMatchCandidate['matchKind'], number> = {
+  exact: 3,
+  prefix: 2,
+  fuzzy: 1,
+};
+
+/**
+ * Ranks candidate `OracleCard` records against a raw OCR title string.
+ *
+ * - Exact `nameNorm`, normalized `name`, or normalized `frontName` (DFC/Adventure) -> score `1.0` (`'exact'`)
+ * - Fuzzy/prefix matches evaluated against both full name and front face name
+ * - Filters out candidates below `minScore` (default `0.78`)
+ * - Deterministic sort: `score DESC` -> `matchKind` (`exact` > `prefix` > `fuzzy`) -> `edhrecRank ASC NULLS LAST` -> `name ASC`
+ */
+export function rankTitleCandidates(
+  ocrTitle: string,
+  candidates: readonly OracleCard[],
+  minScore = 0.78,
+): OcrMatchCandidate[] {
+  const normQuery = normalizeOcrTitle(ocrTitle);
+  if (!normQuery || candidates.length === 0) {
+    return [];
+  }
+
+  const ranked: OcrMatchCandidate[] = [];
+
+  for (const card of candidates) {
+    const dbNorm = card.nameNorm.trim().toLowerCase();
+    const fullNorm = normalizeTitleForMatch(card.name);
+    const frontNorm = card.frontName ? normalizeTitleForMatch(card.frontName) : '';
+
+    let score = 0;
+    let matchKind: OcrMatchCandidate['matchKind'] = 'fuzzy';
+
+    if (
+      normQuery === dbNorm ||
+      normQuery === fullNorm ||
+      (frontNorm.length > 0 && normQuery === frontNorm)
+    ) {
+      score = 1;
+      matchKind = 'exact';
+    } else {
+      const fullScore = computeTitleSimilarity(normQuery, fullNorm);
+      const frontScore =
+        frontNorm && frontNorm !== fullNorm
+          ? computeTitleSimilarity(normQuery, frontNorm)
+          : 0;
+      const dbScore =
+        dbNorm && dbNorm !== fullNorm && dbNorm !== frontNorm
+          ? computeTitleSimilarity(normQuery, dbNorm)
+          : 0;
+
+      score = Math.max(fullScore, frontScore, dbScore);
+
+      if (
+        normQuery.length >= 3 &&
+        (fullNorm.startsWith(normQuery) ||
+          (frontNorm.length > 0 && frontNorm.startsWith(normQuery)))
+      ) {
+        matchKind = 'prefix';
+      }
+    }
+
+    if (score >= minScore) {
+      ranked.push({
+        oracleId: card.oracleId,
+        name: card.name,
+        frontName: card.frontName,
+        nameNorm: card.nameNorm,
+        canonicalScryfallId: card.canonicalScryfallId,
+        edhrecRank: card.edhrecRank,
+        score,
+        matchKind,
+      });
+    }
+  }
+
+  ranked.sort((a, b) => {
+    const scoreDiff = b.score - a.score;
+    if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
+
+    const kindDiff = MATCH_KIND_PRIORITY[b.matchKind] - MATCH_KIND_PRIORITY[a.matchKind];
+    if (kindDiff !== 0) return kindDiff;
+
+    const rankA = a.edhrecRank ?? Number.POSITIVE_INFINITY;
+    const rankB = b.edhrecRank ?? Number.POSITIVE_INFINITY;
+    if (rankA !== rankB) return rankA - rankB;
+
+    return a.name.localeCompare(b.name);
+  });
+
+  return ranked;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Multi-Frame Temporal Voter (Foil & Glare Mitigation)
+// ---------------------------------------------------------------------------
+
+export interface MultiFrameVoterOptions {
+  /** Quick Mode commits immediately on frame 1 when confidence >= fastCommitThreshold and collector matches. Default: true. */
+  quickMode?: boolean;
+  /** Minimum confidence for frame-1 fast commit in Quick Mode. Default: 0.92. */
+  fastCommitThreshold?: number;
+  /** Maximum frames to aggregate in one voting window. Default: 3. */
+  maxFrames?: number;
+  /** Maximum elapsed voting window in milliseconds. Default: 250. */
+  windowMs?: number;
+  /** Minimum title similarity score to accept a frame candidate. Default: 0.78. */
+  minScore?: number;
+  /** Minimum agreeing frame votes for early consensus commit. Default: 2. */
+  consensusVotes?: number;
+}
+
+export interface MultiFrameVoteDecision {
+  status: 'pending' | 'committed' | 'rejected';
+  reason:
+    | 'fast_commit'
+    | 'consensus'
+    | 'window_timeout'
+    | 'max_frames'
+    | 'awaiting_frames'
+    | 'no_match';
+  framesSeen: number;
+  winner: OcrMatchCandidate | null;
+  parsedCollector: CollectorStripResult | null;
+  confidence: number;
+  voteCount: number;
+}
+
+interface InternalFrameRecord {
+  timestampMs: number;
+  topCandidate: OcrMatchCandidate | null;
+  effectiveConfidence: number;
+  parsedCollector: CollectorStripResult | null;
+}
+
+/**
+ * Aggregates 1–3 OCR frame reads over ~250ms to mitigate foil glare and sleeve reflections.
+ *
+ * - In Quick Mode, immediately commits frame 1 if effective title confidence `>= 0.92`
+ *   AND a valid collector strip (`setCode` + `collectorNorm` or high-confidence strip) is parsed.
+ * - Otherwise collects up to `maxFrames` (default 3) frames or until `windowMs` (default 250ms),
+ *   committing once consensus (`consensusVotes` matching `oracleId`) is reached or choosing
+ *   the highest-weighted candidate when the window closes.
+ */
+export class MultiFrameVoter {
+  private readonly quickMode: boolean;
+  private readonly fastCommitThreshold: number;
+  private readonly maxFrames: number;
+  private readonly windowMs: number;
+  private readonly minScore: number;
+  private readonly consensusVotes: number;
+
+  private frames: InternalFrameRecord[] = [];
+  private firstTimestampMs: number | null = null;
+
+  constructor(options: MultiFrameVoterOptions = {}) {
+    this.quickMode = options.quickMode ?? true;
+    this.fastCommitThreshold = options.fastCommitThreshold ?? 0.92;
+    this.maxFrames = Math.max(1, options.maxFrames ?? 3);
+    this.windowMs = Math.max(1, options.windowMs ?? 250);
+    this.minScore = options.minScore ?? 0.78;
+    this.consensusVotes = Math.max(1, Math.min(options.consensusVotes ?? 2, this.maxFrames));
+  }
+
+  /** Resets voter state for the next card scan. */
+  reset(): void {
+    this.frames = [];
+    this.firstTimestampMs = null;
+  }
+
+  /** Number of frames currently buffered in the active window. */
+  get frameCount(): number {
+    return this.frames.length;
+  }
+
+  /**
+   * Feeds a new OCR frame and candidate list into the temporal voter and returns
+   * the current decision (`pending`, `committed`, or `rejected`).
+   */
+  addFrame(frame: OcrFrameInput, candidates: readonly OracleCard[]): MultiFrameVoteDecision {
+    const ranked = rankTitleCandidates(frame.titleText, candidates, this.minScore);
+    const topCandidate = ranked[0] ?? null;
+    const parsedCollector = frame.bottomStripText
+      ? parseCollectorStrip(frame.bottomStripText)
+      : null;
+
+    const timestampMs = frame.timestampMs ?? (this.firstTimestampMs ?? 0) + this.frames.length * 80;
+    if (this.firstTimestampMs === null) {
+      this.firstTimestampMs = timestampMs;
+    }
+
+    // Effective confidence combines title match score with native OCR confidence if provided
+    let effectiveConfidence = 0;
+    if (topCandidate) {
+      effectiveConfidence =
+        frame.titleConfidence !== undefined
+          ? Math.min(topCandidate.score, Math.max(0, Math.min(1, frame.titleConfidence)))
+          : topCandidate.score;
+    }
+
+    this.frames.push({
+      timestampMs,
+      topCandidate,
+      effectiveConfidence,
+      parsedCollector,
+    });
+
+    const framesSeen = this.frames.length;
+
+    // 1. Frame-1 Quick Mode Fast Commit
+    const hasCollectorMatch =
+      parsedCollector !== null &&
+      parsedCollector.collectorNorm !== null &&
+      (parsedCollector.setCode !== null || parsedCollector.confidence >= 0.85) &&
+      (frame.bottomConfidence === undefined || frame.bottomConfidence >= 0.7);
+
+    if (
+      this.quickMode &&
+      framesSeen === 1 &&
+      topCandidate !== null &&
+      effectiveConfidence >= this.fastCommitThreshold &&
+      hasCollectorMatch
+    ) {
+      return {
+        status: 'committed',
+        reason: 'fast_commit',
+        framesSeen,
+        winner: topCandidate,
+        parsedCollector,
+        confidence: Math.round(effectiveConfidence * 10000) / 10000,
+        voteCount: 1,
+      };
+    }
+
+    // 2. Tally votes across all frames seen so far
+    const tally = this.computeTally();
+    const bestCollector = this.selectBestCollector();
+    const elapsedMs = timestampMs - this.firstTimestampMs;
+
+    // Early consensus commit once `consensusVotes` frames agree on the same oracleId
+    if (tally && tally.voteCount >= this.consensusVotes) {
+      return {
+        status: 'committed',
+        reason: 'consensus',
+        framesSeen,
+        winner: tally.bestCandidate,
+        parsedCollector: bestCollector,
+        confidence: tally.avgConfidence,
+        voteCount: tally.voteCount,
+      };
+    }
+
+    // Window expired or maxFrames reached -> finalize decision
+    const hitMaxFrames = framesSeen >= this.maxFrames;
+    const hitTimeout = elapsedMs >= this.windowMs;
+
+    if (hitMaxFrames || hitTimeout) {
+      if (!tally) {
+        return {
+          status: 'rejected',
+          reason: 'no_match',
+          framesSeen,
+          winner: null,
+          parsedCollector: bestCollector,
+          confidence: 0,
+          voteCount: 0,
+        };
+      }
+
+      return {
+        status: 'committed',
+        reason: hitMaxFrames ? 'max_frames' : 'window_timeout',
+        framesSeen,
+        winner: tally.bestCandidate,
+        parsedCollector: bestCollector,
+        confidence: tally.avgConfidence,
+        voteCount: tally.voteCount,
+      };
+    }
+
+    // Still collecting frames within the voting window
+    return {
+      status: 'pending',
+      reason: 'awaiting_frames',
+      framesSeen,
+      winner: tally?.bestCandidate ?? null,
+      parsedCollector: bestCollector,
+      confidence: tally?.avgConfidence ?? 0,
+      voteCount: tally?.voteCount ?? 0,
+    };
+  }
+
+  private computeTally(): {
+    bestCandidate: OcrMatchCandidate;
+    voteCount: number;
+    weightedSum: number;
+    avgConfidence: number;
+  } | null {
+    const groups = new Map<
+      string,
+      {
+        bestCandidate: OcrMatchCandidate;
+        bestScore: number;
+        voteCount: number;
+        weightedSum: number;
+      }
+    >();
+
+    for (const rec of this.frames) {
+      if (!rec.topCandidate) continue;
+      const key = rec.topCandidate.oracleId;
+      const existing = groups.get(key);
+      if (!existing) {
+        groups.set(key, {
+          bestCandidate: rec.topCandidate,
+          bestScore: rec.effectiveConfidence,
+          voteCount: 1,
+          weightedSum: rec.effectiveConfidence,
+        });
+      } else {
+        existing.voteCount += 1;
+        existing.weightedSum += rec.effectiveConfidence;
+        if (rec.effectiveConfidence > existing.bestScore) {
+          existing.bestScore = rec.effectiveConfidence;
+          existing.bestCandidate = rec.topCandidate;
+        }
+      }
+    }
+
+    if (groups.size === 0) return null;
+
+    let winner: {
+      bestCandidate: OcrMatchCandidate;
+      bestScore: number;
+      voteCount: number;
+      weightedSum: number;
+    } | null = null;
+
+    for (const group of groups.values()) {
+      if (!winner) {
+        winner = group;
+        continue;
+      }
+      if (group.voteCount > winner.voteCount) {
+        winner = group;
+      } else if (group.voteCount === winner.voteCount && group.weightedSum > winner.weightedSum) {
+        winner = group;
+      }
+    }
+
+    if (!winner) return null;
+    return {
+      bestCandidate: winner.bestCandidate,
+      voteCount: winner.voteCount,
+      weightedSum: winner.weightedSum,
+      avgConfidence: Math.round((winner.weightedSum / winner.voteCount) * 10000) / 10000,
+    };
+  }
+
+  private selectBestCollector(): CollectorStripResult | null {
+    const counts = new Map<string, { votes: number; best: CollectorStripResult }>();
+
+    for (const rec of this.frames) {
+      const parsed = rec.parsedCollector;
+      if (!parsed) continue;
+      const key = `${parsed.setCode ?? ''}|${parsed.collectorNorm ?? ''}`;
+      const existing = counts.get(key);
+      if (!existing) {
+        counts.set(key, { votes: 1, best: parsed });
+      } else {
+        existing.votes += 1;
+        if (parsed.confidence > existing.best.confidence) {
+          existing.best = parsed;
+        }
+      }
+    }
+
+    let bestEntry: { votes: number; best: CollectorStripResult } | null = null;
+    for (const entry of counts.values()) {
+      if (!bestEntry) {
+        bestEntry = entry;
+        continue;
+      }
+      // Prefer strips that have BOTH setCode and collectorNorm
+      const entryComplete = entry.best.setCode !== null && entry.best.collectorNorm !== null;
+      const bestComplete = bestEntry.best.setCode !== null && bestEntry.best.collectorNorm !== null;
+      if (entryComplete !== bestComplete) {
+        if (entryComplete) bestEntry = entry;
+        continue;
+      }
+      if (
+        entry.votes > bestEntry.votes ||
+        (entry.votes === bestEntry.votes && entry.best.confidence > bestEntry.best.confidence)
+      ) {
+        bestEntry = entry;
+      }
+    }
+
+    return bestEntry?.best ?? null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Printing Selection & Set Lock Disambiguation
+// ---------------------------------------------------------------------------
+
+export interface SelectPrintingOptions {
+  setCode?: string | null;
+  collectorNorm?: string | null;
+  setLockCodes?: readonly string[] | null;
+  canonicalScryfallId?: string | null;
+  /** When true (default), falls back to canonical or most-recent printing instead of flagging disambiguation. */
+  quickMode?: boolean;
+}
+
+export interface SelectPrintingResult {
+  printing: Printing | null;
+  matchSource: ResolvedScanMatch['matchSource'];
+  needsDisambiguation: boolean;
+  candidatePrintings: Printing[];
+}
+
+function sortByReleasedAtDesc(printings: readonly Printing[]): Printing[] {
+  return [...printings].sort((a, b) => {
+    const dateDiff = b.releasedAt.localeCompare(a.releasedAt);
+    if (dateDiff !== 0) return dateDiff;
+    return a.scryfallId.localeCompare(b.scryfallId);
+  });
+}
+
+function pickPreferred(
+  sortedPrintings: readonly Printing[],
+  canonicalScryfallId?: string | null,
+): Printing | null {
+  if (sortedPrintings.length === 0) return null;
+  if (canonicalScryfallId) {
+    const canonical = sortedPrintings.find((p) => p.scryfallId === canonicalScryfallId);
+    if (canonical) return canonical;
+  }
+  return sortedPrintings[0] ?? null;
+}
+
+/**
+ * Selects the best matching `Printing` for a matched `OracleCard`.
+ *
+ * Resolution cascade:
+ * 1. Exact `(setCode, collectorNorm)` match
+ * 2. Partial `(setCode)` or `(collectorNorm)` match (combined with Set Lock if active)
+ * 3. Active **Set Lock** (`setLockCodes`) filter
+ * 4. Single-printing shortcut
+ * 5. Fallback: `canonicalScryfallId` or most recent (`releasedAt DESC`) in **Quick Mode**,
+ *    or `needsDisambiguation: true` (`matchSource: 'ambiguous'`) in **Strict Mode**.
+ */
+export function selectPrinting(
+  printings: readonly Printing[],
+  opts: SelectPrintingOptions = {},
+): SelectPrintingResult {
+  if (printings.length === 0) {
+    return {
+      printing: null,
+      matchSource: 'ambiguous',
+      needsDisambiguation: false,
+      candidatePrintings: [],
+    };
+  }
+
+  const quickMode = opts.quickMode ?? true;
+  const targetSet = opts.setCode?.trim().toLowerCase() || null;
+  const targetCol = opts.collectorNorm ? normalizeCollectorNumber(opts.collectorNorm) || null : null;
+  const setLockSet = new Set(
+    (opts.setLockCodes ?? []).map((code) => code.trim().toLowerCase()).filter(Boolean),
+  );
+
+  // 1. Exact (setCode, collectorNorm) match
+  if (targetSet && targetCol) {
+    const exact = sortByReleasedAtDesc(
+      printings.filter(
+        (p) =>
+          p.setCode.toLowerCase() === targetSet &&
+          normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
+      ),
+    );
+    if (exact.length === 1) {
+      return {
+        printing: exact[0]!,
+        matchSource: 'exact_printing',
+        needsDisambiguation: false,
+        candidatePrintings: exact,
+      };
+    }
+    if (exact.length > 1) {
+      const picked = pickPreferred(exact, opts.canonicalScryfallId);
+      return {
+        printing: picked,
+        matchSource: quickMode ? 'exact_printing' : 'ambiguous',
+        needsDisambiguation: !quickMode,
+        candidatePrintings: exact,
+      };
+    }
+  }
+
+  // 2. Partial collector strip matches (setCode only OR collectorNorm only)
+  if (targetSet && !targetCol) {
+    const bySet = sortByReleasedAtDesc(
+      printings.filter((p) => p.setCode.toLowerCase() === targetSet),
+    );
+    if (bySet.length === 1) {
+      return {
+        printing: bySet[0]!,
+        matchSource: 'exact_printing',
+        needsDisambiguation: false,
+        candidatePrintings: bySet,
+      };
+    }
+    if (bySet.length > 1) {
+      const picked = pickPreferred(bySet, opts.canonicalScryfallId);
+      return {
+        printing: picked,
+        matchSource: quickMode ? 'exact_printing' : 'ambiguous',
+        needsDisambiguation: !quickMode,
+        candidatePrintings: bySet,
+      };
+    }
+  }
+
+  if (!targetSet && targetCol) {
+    // Prefer intersection with active Set Lock first
+    if (setLockSet.size > 0) {
+      const lockedByCol = sortByReleasedAtDesc(
+        printings.filter(
+          (p) =>
+            setLockSet.has(p.setCode.toLowerCase()) &&
+            normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
+        ),
+      );
+      if (lockedByCol.length === 1) {
+        return {
+          printing: lockedByCol[0]!,
+          matchSource: 'set_lock_fallback',
+          needsDisambiguation: false,
+          candidatePrintings: lockedByCol,
+        };
+      }
+      if (lockedByCol.length > 1) {
+        const picked = pickPreferred(lockedByCol, opts.canonicalScryfallId);
+        return {
+          printing: picked,
+          matchSource: quickMode ? 'set_lock_fallback' : 'ambiguous',
+          needsDisambiguation: !quickMode,
+          candidatePrintings: lockedByCol,
+        };
+      }
+    }
+
+    const byCol = sortByReleasedAtDesc(
+      printings.filter(
+        (p) => normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
+      ),
+    );
+    if (byCol.length === 1) {
+      return {
+        printing: byCol[0]!,
+        matchSource: 'exact_printing',
+        needsDisambiguation: false,
+        candidatePrintings: byCol,
+      };
+    }
+  }
+
+  // 3. Active Set Lock filter
+  if (setLockSet.size > 0) {
+    const locked = sortByReleasedAtDesc(
+      printings.filter((p) => setLockSet.has(p.setCode.toLowerCase())),
+    );
+    if (locked.length === 1) {
+      return {
+        printing: locked[0]!,
+        matchSource: 'set_lock_fallback',
+        needsDisambiguation: false,
+        candidatePrintings: locked,
+      };
+    }
+    if (locked.length > 1) {
+      const picked = pickPreferred(locked, opts.canonicalScryfallId);
+      return {
+        printing: picked,
+        matchSource: quickMode ? 'set_lock_fallback' : 'ambiguous',
+        needsDisambiguation: !quickMode,
+        candidatePrintings: locked,
+      };
+    }
+  }
+
+  // 4. Single printing shortcut (no ambiguity possible)
+  if (printings.length === 1) {
+    return {
+      printing: printings[0]!,
+      matchSource: 'canonical_fallback',
+      needsDisambiguation: false,
+      candidatePrintings: [printings[0]!],
+    };
+  }
+
+  // 5. Fallback: canonicalScryfallId or most recent (releasedAt DESC)
+  const sortedAll = sortByReleasedAtDesc(printings);
+  const picked = pickPreferred(sortedAll, opts.canonicalScryfallId);
+
+  if (quickMode) {
+    return {
+      printing: picked,
+      matchSource: 'canonical_fallback',
+      needsDisambiguation: false,
+      candidatePrintings: sortedAll,
+    };
+  }
+
+  return {
+    printing: picked,
+    matchSource: 'ambiguous',
+    needsDisambiguation: true,
+    candidatePrintings: sortedAll,
+  };
+}
