@@ -8,9 +8,16 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import type { CommanderHit } from '@manadrain/core';
-import React, { useMemo, useState } from 'react';
+import type {
+  CardPrice,
+  CommanderHit,
+  Currency,
+  PricingProvider,
+  ScryfallLiveCard,
+} from '@manadrain/core';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   FlatList,
   Image,
   Pressable,
@@ -37,7 +44,10 @@ import type { CardSearchResult } from '../../src/db/catalogQueries';
 import type { OwnershipSummary } from '../../src/db/userRepository';
 import { useCollectionStore } from '../../src/store/collectionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
-import { useSettingsStore } from '../../src/store/settingsStore';
+import {
+  shouldUseLiveLookup,
+  useSettingsStore,
+} from '../../src/store/settingsStore';
 import { useWatchlistStore } from '../../src/store/watchlistStore';
 import { colors, radius, spacing, typography } from '../../src/theme';
 
@@ -50,10 +60,13 @@ const QUICK_SEARCH_SAMPLES = [
   'Smothering Tithe',
 ] as const;
 
+const LIVE_SEARCH_DEBOUNCE_MS = 300;
+
 interface EnrichedSearchRow {
   result: CardSearchResult;
   commanderHits: CommanderHit[];
   ownership: OwnershipSummary;
+  liveCard?: ScryfallLiveCard;
 }
 
 const EMPTY_OWNERSHIP: OwnershipSummary = {
@@ -69,7 +82,44 @@ function nowMs(): number {
   return Date.now();
 }
 
+function pickLiveDisplayPrice(
+  prices: readonly CardPrice[],
+  provider: PricingProvider,
+): { cents: number | null; currency: Currency } {
+  const preferred =
+    prices.find((p) => p.provider === provider && p.finish === 'nonfoil') ??
+    prices.find((p) => p.provider === provider) ??
+    prices.find((p) => p.provider === 'tcgplayer' && p.finish === 'nonfoil') ??
+    prices.find((p) => p.provider === 'tcgplayer') ??
+    prices.find((p) => p.provider === 'cardmarket' && p.finish === 'nonfoil') ??
+    prices[0] ??
+    null;
+
+  return {
+    cents: preferred?.marketCents ?? null,
+    currency: preferred?.currency ?? (provider === 'cardmarket' ? 'EUR' : 'USD'),
+  };
+}
+
+function liveCardToSearchResult(
+  live: ScryfallLiveCard,
+  provider: PricingProvider,
+): CardSearchResult {
+  const { cents, currency } = pickLiveDisplayPrice(live.prices, provider);
+  return {
+    card: live.oracleCard,
+    canonicalSetCode: live.printing.setCode,
+    canonicalCollectorNumber: live.printing.collectorNumber,
+    canonicalImageSmall: live.printing.imageSmall,
+    canonicalFinishesMask: live.printing.finishesMask,
+    priceCurrency: currency,
+    minCents: cents,
+    canonicalCents: cents,
+  };
+}
+
 export default function SearchScreen() {
+  const lookupMode = useSettingsStore((s) => s.lookupMode);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const catalogVersion = useSettingsStore((s) => s.catalogVersion);
@@ -85,14 +135,68 @@ export default function SearchScreen() {
 
   const [query, setQuery] = useState('');
   const [selectedOracleId, setSelectedOracleId] = useState<string | null>(null);
+  const [selectedLiveCard, setSelectedLiveCard] = useState<ScryfallLiveCard | null>(null);
 
-  // Debounce-free synchronous FTS5 typeahead + RAM watchlist + batched ownership
+  const [liveCards, setLiveCards] = useState<ScryfallLiveCard[]>([]);
+  const [liveElapsedMs, setLiveElapsedMs] = useState<number | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const liveRequestSeqRef = useRef(0);
+
+  const useLive = shouldUseLiveLookup(lookupMode, catalogAttached);
+
+  // Debounced (300 ms) Live Scryfall search when in Live mode or automatic offline fallback
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!useLive || !trimmed || !hasAppServices()) {
+      liveRequestSeqRef.current += 1;
+      setLiveCards([]);
+      setLiveElapsedMs(null);
+      setLiveLoading(false);
+      setLiveError(null);
+      return;
+    }
+
+    const requestSeq = liveRequestSeqRef.current + 1;
+    liveRequestSeqRef.current = requestSeq;
+    setLiveLoading(true);
+    setLiveError(null);
+
+    const timer = setTimeout(() => {
+      const t0 = nowMs();
+      void getAppServices()
+        .scryfallClient.searchCards(trimmed, 25)
+        .then((results) => {
+          if (liveRequestSeqRef.current !== requestSeq) {
+            return;
+          }
+          setLiveCards(results);
+          setLiveElapsedMs(Math.max(0, nowMs() - t0));
+          setLiveLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (liveRequestSeqRef.current !== requestSeq) {
+            return;
+          }
+          setLiveCards([]);
+          setLiveElapsedMs(null);
+          setLiveError(err instanceof Error ? err.message : String(err));
+          setLiveLoading(false);
+        });
+    }, LIVE_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [query, useLive]);
+
+  // Debounce-free synchronous FTS5 typeahead (offline) OR live Scryfall enrichment
   const { rows, elapsedMs } = useMemo<{
     rows: EnrichedSearchRow[];
     elapsedMs: number | null;
   }>(() => {
     const trimmed = query.trim();
-    if (!trimmed || !catalogAttached || !hasAppServices()) {
+    if (!trimmed || !hasAppServices()) {
       return { rows: [], elapsedMs: null };
     }
 
@@ -101,6 +205,33 @@ export default function SearchScreen() {
     void entriesByContainer;
 
     const services = getAppServices();
+
+    if (useLive) {
+      if (liveCards.length === 0) {
+        return { rows: [], elapsedMs: liveElapsedMs };
+      }
+      const oracleIds = liveCards.map((c) => c.oracleCard.oracleId);
+      const ownershipMap =
+        oracleIds.length > 0
+          ? services.userRepo.getOwnershipSummaryBatch(oracleIds)
+          : {};
+
+      const enriched: EnrichedSearchRow[] = liveCards.map((live) => ({
+        result: liveCardToSearchResult(live, pricingProvider),
+        commanderHits: services.ramCache.lookup(
+          live.oracleCard.oracleId,
+          live.oracleCard.edhrecSlug,
+        ),
+        ownership: ownershipMap[live.oracleCard.oracleId] ?? EMPTY_OWNERSHIP,
+        liveCard: live,
+      }));
+      return { rows: enriched, elapsedMs: liveElapsedMs };
+    }
+
+    if (!catalogAttached) {
+      return { rows: [], elapsedMs: null };
+    }
+
     const t0 = nowMs();
     const hits = services.catalogQueries.searchCardsTypeahead(
       trimmed,
@@ -124,17 +255,29 @@ export default function SearchScreen() {
 
     const elapsed = Math.max(0, nowMs() - t0);
     return { rows: enriched, elapsedMs: elapsed };
-  }, [query, pricingProvider, catalogAttached, ramStats, entriesByContainer]);
+  }, [
+    query,
+    useLive,
+    liveCards,
+    liveElapsedMs,
+    pricingProvider,
+    catalogAttached,
+    ramStats,
+    entriesByContainer,
+  ]);
 
   const renderCardRow = ({ item }: { item: EnrichedSearchRow }) => {
-    const { result, commanderHits, ownership } = item;
+    const { result, commanderHits, ownership, liveCard } = item;
     const { card } = result;
     const displayPriceCents = result.canonicalCents ?? result.minCents;
 
     return (
       <Pressable
         style={({ pressed }) => [styles.cardRow, pressed && styles.cardRowPressed]}
-        onPress={() => setSelectedOracleId(card.oracleId)}
+        onPress={() => {
+          setSelectedLiveCard(liveCard ?? null);
+          setSelectedOracleId(card.oracleId);
+        }}
       >
         {result.canonicalImageSmall ? (
           <Image
@@ -196,14 +339,16 @@ export default function SearchScreen() {
 
   return (
     <View style={styles.container}>
-      {/* Catalog Readiness Banner (when no offline snapshot is loaded yet) */}
-      {!catalogAttached ? (
+      {/* Catalog Readiness Banner (only in Offline mode while snapshot is not yet loaded) */}
+      {lookupMode === 'offline' && !catalogAttached ? (
         <View style={styles.readinessBanner}>
           <View style={styles.readinessLeft}>
             <Ionicons name="cloud-offline-outline" size={20} color={colors.warning} />
             <View style={styles.readinessTextWrap}>
               <Text style={styles.readinessTitle}>
-                {isCatalogSyncing ? 'Downloading Offline Catalog' : 'Offline Catalog Not Loaded'}
+                {isCatalogSyncing
+                  ? 'Downloading Offline Catalog · Live Fallback Active'
+                  : 'Using Live Scryfall Fallback'}
               </Text>
               <Text style={styles.readinessDesc}>
                 {isCatalogSyncing
@@ -213,7 +358,7 @@ export default function SearchScreen() {
                       catalogTotalBytes,
                       catalogDownloadProgress,
                     )
-                  : 'Download the daily SQLite snapshot for instant <16 ms offline search.'}
+                  : 'Search works immediately via Scryfall. Download catalog for <1 ms offline search & 4 stores.'}
               </Text>
             </View>
           </View>
@@ -235,7 +380,7 @@ export default function SearchScreen() {
         </View>
       ) : null}
 
-      {/* Debounce-Free Instant Search Input */}
+      {/* Search Input */}
       <View style={styles.searchBarContainer}>
         <View style={styles.searchInputBox}>
           <Ionicons name="search" size={18} color={colors.accent} />
@@ -243,14 +388,20 @@ export default function SearchScreen() {
             style={styles.searchInput}
             value={query}
             onChangeText={setQuery}
-            placeholder="Instant offline search (e.g. Rhystic Study, Lim-Dûl)..."
+            placeholder={
+              useLive
+                ? 'Live Scryfall search (e.g. Rhystic Study, Sol Ring)...'
+                : 'Instant offline search (e.g. Rhystic Study, Lim-Dûl)...'
+            }
             placeholderTextColor={colors.textMuted}
             autoCorrect={false}
             autoCapitalize="none"
             returnKeyType="search"
             clearButtonMode="while-editing"
           />
-          {query.length > 0 ? (
+          {liveLoading ? (
+            <ActivityIndicator size="small" color={colors.pillCyan} />
+          ) : query.length > 0 ? (
             <Pressable
               onPress={() => setQuery('')}
               hitSlop={8}
@@ -261,9 +412,14 @@ export default function SearchScreen() {
           ) : null}
         </View>
 
-        {/* Status strip: Marketplace + RAM Watchlist + Live Query Latency */}
+        {/* Status strip: Live/Offline mode + Marketplace + RAM Watchlist + Query Latency */}
         <View style={styles.metaStrip}>
           <View style={styles.metaLeft}>
+            {useLive ? (
+              <Text style={styles.liveBadge}>
+                {lookupMode === 'live' ? 'Live' : 'Live Fallback'}
+              </Text>
+            ) : null}
             <Text style={styles.metaChip}>
               {PROVIDER_SHORT_LABELS[pricingProvider]}
             </Text>
@@ -276,12 +432,14 @@ export default function SearchScreen() {
             </Text>
           </View>
 
-          {elapsedMs !== null ? (
-            <Text style={styles.latencyText}>
+          {liveLoading ? (
+            <Text style={styles.liveLatencyText}>Searching Scryfall…</Text>
+          ) : elapsedMs !== null ? (
+            <Text style={useLive ? styles.liveLatencyText : styles.latencyText}>
               {rows.length} {rows.length === 1 ? 'card' : 'cards'} ·{' '}
-              {elapsedMs.toFixed(1)} ms
+              {useLive ? `${Math.round(elapsedMs)} ms` : `${elapsedMs.toFixed(1)} ms`}
             </Text>
-          ) : catalogAttached ? (
+          ) : catalogAttached && !useLive ? (
             <Text style={styles.metaText}>Catalog v{catalogVersion}</Text>
           ) : null}
         </View>
@@ -290,33 +448,37 @@ export default function SearchScreen() {
       {/* Results List or Idle Prompt */}
       {query.trim().length === 0 ? (
         <View style={styles.idleContainer}>
-          <Ionicons name="flash-outline" size={34} color={colors.accent} />
-          <Text style={typography.heading}>Zero-Network Instant Lookup</Text>
+          <Ionicons
+            name={useLive ? 'globe-outline' : 'flash-outline'}
+            size={34}
+            color={useLive ? colors.pillCyan : colors.accent}
+          />
+          <Text style={typography.heading}>
+            {useLive ? 'Live Scryfall Lookup' : 'Zero-Network Instant Lookup'}
+          </Text>
           <Text style={styles.idleSubtitle}>
-            Type any card name for synchronous local FTS5 search with{' '}
-            {PROVIDER_DISPLAY_NAMES[pricingProvider]} prices, global EDHREC stats,
-            and live Watchlist synergy badges.
+            {useLive
+              ? 'Type any card name for live Scryfall search enriched with local Watchlist commander synergy and your collection counts.'
+              : `Type any card name for synchronous local FTS5 search with ${PROVIDER_DISPLAY_NAMES[pricingProvider]} prices, global EDHREC stats, and live Watchlist synergy badges.`}
           </Text>
 
-          {catalogAttached ? (
-            <View style={styles.samplesWrap}>
-              <Text style={styles.samplesHeading}>Quick Lookup</Text>
-              <View style={styles.sampleChips}>
-                {QUICK_SEARCH_SAMPLES.map((sample) => (
-                  <Pressable
-                    key={sample}
-                    style={({ pressed }) => [
-                      styles.sampleChip,
-                      pressed && styles.btnPressed,
-                    ]}
-                    onPress={() => setQuery(sample)}
-                  >
-                    <Text style={styles.sampleChipText}>{sample}</Text>
-                  </Pressable>
-                ))}
-              </View>
+          <View style={styles.samplesWrap}>
+            <Text style={styles.samplesHeading}>Quick Lookup</Text>
+            <View style={styles.sampleChips}>
+              {QUICK_SEARCH_SAMPLES.map((sample) => (
+                <Pressable
+                  key={sample}
+                  style={({ pressed }) => [
+                    styles.sampleChip,
+                    pressed && styles.btnPressed,
+                  ]}
+                  onPress={() => setQuery(sample)}
+                >
+                  <Text style={styles.sampleChipText}>{sample}</Text>
+                </Pressable>
+              ))}
             </View>
-          ) : null}
+          </View>
         </View>
       ) : (
         <FlatList
@@ -328,17 +490,30 @@ export default function SearchScreen() {
           keyboardDismissMode="on-drag"
           ListEmptyComponent={
             <View style={styles.emptyResults}>
-              <Ionicons name="search-outline" size={28} color={colors.textMuted} />
-              <Text style={typography.body}>
-                {catalogAttached
-                  ? `No cards matching "${query.trim()}"`
-                  : 'Download a catalog snapshot to search offline.'}
-              </Text>
-              {catalogAttached ? (
-                <Text style={typography.caption}>
-                  Try searching by front-face name or partial words.
-                </Text>
-              ) : null}
+              {liveLoading ? (
+                <>
+                  <ActivityIndicator size="small" color={colors.pillCyan} />
+                  <Text style={typography.caption}>
+                    Searching Scryfall for "{query.trim()}"...
+                  </Text>
+                </>
+              ) : liveError ? (
+                <>
+                  <Ionicons name="warning-outline" size={28} color={colors.danger} />
+                  <Text style={typography.body}>Live Scryfall lookup failed</Text>
+                  <Text style={typography.caption}>{liveError}</Text>
+                </>
+              ) : (
+                <>
+                  <Ionicons name="search-outline" size={28} color={colors.textMuted} />
+                  <Text style={typography.body}>
+                    No cards matching "{query.trim()}"
+                  </Text>
+                  <Text style={typography.caption}>
+                    Try searching by front-face name or partial words.
+                  </Text>
+                </>
+              )}
             </View>
           }
         />
@@ -348,7 +523,11 @@ export default function SearchScreen() {
       <CardDetailSheet
         visible={selectedOracleId !== null}
         oracleId={selectedOracleId}
-        onClose={() => setSelectedOracleId(null)}
+        liveCardData={selectedLiveCard}
+        onClose={() => {
+          setSelectedOracleId(null);
+          setSelectedLiveCard(null);
+        }}
       />
     </View>
   );
@@ -449,6 +628,16 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     overflow: 'hidden',
   },
+  liveBadge: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: colors.pillCyan,
+    backgroundColor: colors.pillCyanBg,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+    overflow: 'hidden',
+  },
   metaText: {
     fontSize: 11,
     color: colors.textMuted,
@@ -458,6 +647,12 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
     fontSize: 11,
     color: colors.pillGreen,
+  },
+  liveLatencyText: {
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    fontSize: 11,
+    color: colors.pillCyan,
   },
   listContent: {
     padding: spacing.md,

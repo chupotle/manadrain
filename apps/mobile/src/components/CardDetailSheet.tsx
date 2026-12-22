@@ -21,9 +21,11 @@ import {
   type FlagSignals,
   type PricingProvider,
   type Printing,
+  type ScryfallLiveCard,
 } from '@manadrain/core';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Image,
   Modal,
   Pressable,
@@ -34,9 +36,10 @@ import {
   View,
 } from 'react-native';
 import type { CardDetailResult } from '../db/catalogQueries';
+import type { OwnershipSummary } from '../db/userRepository';
 import { useCollectionStore } from '../store/collectionStore';
 import { getAppServices, hasAppServices } from '../store/serviceRegistry';
-import { useSettingsStore } from '../store/settingsStore';
+import { shouldUseLiveLookup, useSettingsStore } from '../store/settingsStore';
 import { useWatchlistStore } from '../store/watchlistStore';
 import { colors, radius, spacing, typography } from '../theme';
 import { PrintingPicker } from './PrintingPicker';
@@ -61,9 +64,17 @@ export interface CardDetailSheetProps {
   oracleId: string | null;
   initialScryfallId?: string | null;
   initialFinish?: Finish;
+  /** Optional pre-fetched Live Scryfall card data (renders immediately before printings load). */
+  liveCardData?: ScryfallLiveCard | null;
   onClose: () => void;
   onPrintingChanged?: (printing: Printing, finish: Finish) => void;
 }
+
+const EMPTY_OWNERSHIP: OwnershipSummary = {
+  ownedQty: 0,
+  wishlistQty: 0,
+  deckCount: 0,
+};
 
 const ALL_PROVIDERS: readonly PricingProvider[] = [
   'tcgplayer',
@@ -96,9 +107,12 @@ export function CardDetailSheet({
   oracleId,
   initialScryfallId,
   initialFinish,
+  liveCardData,
   onClose,
   onPrintingChanged,
 }: CardDetailSheetProps) {
+  const lookupMode = useSettingsStore((s) => s.lookupMode);
+  const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const priceMetric = useSettingsStore((s) => s.priceMetric);
   const activePresetId = useSettingsStore((s) => s.activePresetId);
@@ -122,28 +136,122 @@ export function CardDetailSheet({
   const [selectedBinderId, setSelectedBinderId] = useState<number | null>(null);
   const [selectedListId, setSelectedListId] = useState<number | null>(null);
   const [actionToast, setActionToast] = useState<string | null>(null);
+  const [livePrintings, setLivePrintings] = useState<ScryfallLiveCard[]>([]);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+
+  const preferLive = shouldUseLiveLookup(lookupMode, catalogAttached);
 
   // Sync initial selection when opening a new card
   useEffect(() => {
     if (!visible) {
       setPrintingPickerOpen(false);
       setActionToast(null);
+      setLivePrintings([]);
+      setLiveLoading(false);
+      setLiveError(null);
       return;
     }
-    setSelectedScryfallId(initialScryfallId ?? null);
+    setSelectedScryfallId(initialScryfallId ?? liveCardData?.printing.scryfallId ?? null);
     setSelectedFinish(initialFinish ?? 'nonfoil');
     setActionToast(null);
-  }, [visible, oracleId, initialScryfallId, initialFinish]);
+  }, [visible, oracleId, initialScryfallId, initialFinish, liveCardData?.printing.scryfallId]);
 
-  // Synchronous offline SQLite detail fetch
-  const detail: CardDetailResult | null = useMemo(() => {
-    if (!visible || !oracleId || !hasAppServices()) {
+  // Synchronous offline SQLite detail fetch (used when offline catalog is active)
+  const offlineDetail: CardDetailResult | null = useMemo(() => {
+    if (!visible || !oracleId || !hasAppServices() || preferLive) {
       return null;
     }
     // Reference `entriesByContainer` so ownership summary refreshes immediately after adds
     void entriesByContainer;
     return getAppServices().catalogQueries.getCardDetail(oracleId, pricingProvider);
-  }, [visible, oracleId, pricingProvider, entriesByContainer]);
+  }, [visible, oracleId, pricingProvider, entriesByContainer, preferLive]);
+
+  // Fetch all printings from Live Scryfall when card isn't in local SQLite (or in Live mode)
+  useEffect(() => {
+    if (!visible || !oracleId || offlineDetail || !hasAppServices()) {
+      setLivePrintings([]);
+      setLiveLoading(false);
+      setLiveError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setLiveLoading(true);
+    setLiveError(null);
+
+    void getAppServices()
+      .scryfallClient.getPrintingsByOracleId(oracleId)
+      .then((results) => {
+        if (!cancelled) {
+          setLivePrintings(results);
+          setLiveLoading(false);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setLiveError(err instanceof Error ? err.message : String(err));
+          setLiveLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, oracleId, offlineDetail]);
+
+  const isLiveDetail = !offlineDetail && (livePrintings.length > 0 || Boolean(liveCardData));
+
+  const detail: CardDetailResult | null = useMemo(() => {
+    if (offlineDetail) {
+      return offlineDetail;
+    }
+    if (!visible || !oracleId) {
+      return null;
+    }
+    // Reference `entriesByContainer` so local Binder/Wishlist adds update immediately
+    void entriesByContainer;
+
+    const merged: ScryfallLiveCard[] = [];
+    const seen = new Set<string>();
+    if (liveCardData && liveCardData.oracleCard.oracleId === oracleId) {
+      merged.push(liveCardData);
+      seen.add(liveCardData.printing.scryfallId);
+    }
+    for (const item of livePrintings) {
+      if (!seen.has(item.printing.scryfallId)) {
+        merged.push(item);
+        seen.add(item.printing.scryfallId);
+      }
+    }
+
+    if (merged.length === 0) {
+      return null;
+    }
+
+    const primary = merged[0]!;
+    const printings = merged.map((m) => m.printing);
+    const pricesByScryfallId: Record<string, CardPrice[]> = {};
+    const providerPricesByScryfallId: Record<string, CardPrice[]> = {};
+    for (const item of merged) {
+      pricesByScryfallId[item.printing.scryfallId] = item.prices;
+      providerPricesByScryfallId[item.printing.scryfallId] = item.prices.filter(
+        (p) => p.provider === pricingProvider,
+      );
+    }
+
+    const ownership = hasAppServices()
+      ? getAppServices().userRepo.getOwnershipSummary(oracleId)
+      : EMPTY_OWNERSHIP;
+
+    return {
+      card: primary.oracleCard,
+      printings,
+      pricesByScryfallId,
+      providerPricesByScryfallId,
+      ownership,
+    };
+  }, [offlineDetail, visible, oracleId, liveCardData, livePrintings, pricingProvider, entriesByContainer]);
 
   // Resolve active printing
   const activePrinting: Printing | null = useMemo(() => {
@@ -345,6 +453,11 @@ export function CardDetailSheet({
                     compact
                   />
                 ) : null}
+                {isLiveDetail ? (
+                  <View style={styles.liveChip}>
+                    <Text style={styles.liveChipText}>LIVE</Text>
+                  </View>
+                ) : null}
               </View>
             ) : null}
           </View>
@@ -359,11 +472,23 @@ export function CardDetailSheet({
 
         {!detail ? (
           <View style={styles.emptyState}>
-            <Ionicons name="alert-circle-outline" size={32} color={colors.textMuted} />
-            <Text style={typography.body}>Card details unavailable offline.</Text>
-            <Text style={typography.caption}>
-              Ensure a catalog snapshot is downloaded in Settings.
-            </Text>
+            {liveLoading ? (
+              <>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text style={typography.body}>Loading card from Scryfall...</Text>
+              </>
+            ) : (
+              <>
+                <Ionicons name="alert-circle-outline" size={32} color={colors.textMuted} />
+                <Text style={typography.body}>
+                  {liveError ? 'Could not load live card details.' : 'Card details unavailable.'}
+                </Text>
+                <Text style={typography.caption}>
+                  {liveError ??
+                    'Ensure you have a connection or download the offline catalog in Settings.'}
+                </Text>
+              </>
+            )}
           </View>
         ) : (
           <ScrollView
@@ -1367,5 +1492,19 @@ const styles = StyleSheet.create({
   },
   synergyNeg: {
     color: colors.danger,
+  },
+  liveChip: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radius.pill,
+    backgroundColor: colors.pillCyanBg,
+    borderWidth: 1,
+    borderColor: colors.pillCyan,
+  },
+  liveChipText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: colors.pillCyan,
+    letterSpacing: 0.4,
   },
 });

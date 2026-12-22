@@ -16,11 +16,14 @@ import {
   getScanItems,
   groupScanItemsByBucket,
   scanStateReducer,
+  type CardPrice,
   type Finish,
   type FlagSignals,
   type ManaBoxExportRow,
   type MoxfieldExportRow,
+  type OracleCard,
   type PricingProvider,
+  type Printing,
   type ScanSessionState,
   type ScanStateItem,
   type SessionTotalSummary,
@@ -40,12 +43,20 @@ export interface StartSessionOptions {
   setLockCodes?: string[];
 }
 
+export interface LiveScanMatch {
+  oracleCard: OracleCard;
+  printing: Printing;
+  prices: CardPrice[];
+}
+
 export interface ScanCardInput {
   scryfallId?: string;
   oracleId?: string;
   finish?: Finish;
   language?: string;
   scannedAt?: string;
+  /** Pre-resolved live Scryfall card data (used in Live mode or offline-catalog fallback). */
+  liveMatch?: LiveScanMatch;
 }
 
 export interface ScanSessionStoreState {
@@ -89,6 +100,34 @@ const EMPTY_TOTAL: SessionTotalSummary = {
   excludedCents: 0,
 };
 
+/**
+ * In-memory cache of live Scryfall matches scanned in the current session so
+ * finish toggles (`cycleFinish`), printing switches, and CSV exports work
+ * seamlessly even when `catalog.db` is not attached.
+ */
+const liveMatchesByScryfallId = new Map<string, LiveScanMatch>();
+const liveOraclesByOracleId = new Map<string, OracleCard>();
+
+function resolveLivePrice(
+  prices: readonly CardPrice[],
+  provider: PricingProvider,
+  finish: Finish,
+): CardPrice | null {
+  const exact = prices.find((p) => p.provider === provider && p.finish === finish);
+  if (exact) {
+    return exact;
+  }
+  if (provider !== 'tcgplayer') {
+    const tcgFallback = prices.find(
+      (p) => p.provider === 'tcgplayer' && p.finish === finish,
+    );
+    if (tcgFallback) {
+      return tcgFallback;
+    }
+  }
+  return null;
+}
+
 function computeTotalForMachine(machine: ScanSessionState): SessionTotalSummary {
   const settings = useSettingsStore.getState();
   return computeSessionTotal(getScanItems(machine), {
@@ -102,10 +141,19 @@ function buildSignalsForPrinting(
   oracleId: string,
   finish: Finish,
   provider: PricingProvider,
+  liveMatch?: LiveScanMatch,
 ): FlagSignals {
   const { catalogQueries, ramCache, userRepo } = getAppServices();
-  const oracle = catalogQueries.findOracleById(oracleId);
-  const price = catalogQueries.getPriceForPrinting(scryfallId, provider, finish);
+  const resolvedLive = liveMatch ?? liveMatchesByScryfallId.get(scryfallId);
+  const oracle =
+    resolvedLive?.oracleCard ??
+    catalogQueries.findOracleById(oracleId) ??
+    liveOraclesByOracleId.get(oracleId) ??
+    null;
+  const price = resolvedLive
+    ? (resolveLivePrice(resolvedLive.prices, provider, finish) ??
+      catalogQueries.getPriceForPrinting(scryfallId, provider, finish))
+    : catalogQueries.getPriceForPrinting(scryfallId, provider, finish);
   const commanderHits = ramCache.lookup(oracleId, oracle?.edhrecSlug);
   const ownership = userRepo.getOwnershipSummary(oracleId);
 
@@ -201,6 +249,8 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
 
     // Hydrate active watchlist commanders into RAM at scan-session start (Section 4.3)
     ramCache.hydrateFromRepository(userRepo);
+    liveMatchesByScryfallId.clear();
+    liveOraclesByOracleId.clear();
 
     const presetId = options.presetId ?? settings.activePresetId;
     const provider = options.provider ?? settings.pricingProvider;
@@ -252,28 +302,50 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       session = get().startSession();
     }
 
-    // Resolve printing & oracle card
-    let printing = input.scryfallId
-      ? catalogQueries.findPrintingByScryfallId(input.scryfallId)
-      : null;
-    let oracle = input.oracleId
-      ? catalogQueries.findOracleById(input.oracleId)
-      : printing
-        ? catalogQueries.findOracleById(printing.oracleId)
-        : null;
+    // Resolve printing & oracle card (preferring pre-resolved liveMatch when supplied)
+    let printing: Printing | null = null;
+    let oracle: OracleCard | null = null;
 
-    if (!printing && oracle) {
-      // Honor Set Lock if active, else canonical printing, else newest printing
-      const allPrintings = catalogQueries.findPrintingsForOracle(oracle.oracleId);
-      const setLocks = get().setLockCodes;
-      if (setLocks.length > 0) {
-        printing = allPrintings.find((p) => setLocks.includes(p.setCode)) ?? null;
-      }
-      if (!printing) {
-        printing =
-          allPrintings.find((p) => p.scryfallId === oracle!.canonicalScryfallId) ??
-          allPrintings[0] ??
-          null;
+    if (input.liveMatch) {
+      liveMatchesByScryfallId.set(
+        input.liveMatch.printing.scryfallId,
+        input.liveMatch,
+      );
+      liveOraclesByOracleId.set(
+        input.liveMatch.oracleCard.oracleId,
+        input.liveMatch.oracleCard,
+      );
+      printing = input.liveMatch.printing;
+      oracle = input.liveMatch.oracleCard;
+    } else {
+      printing = input.scryfallId
+        ? (catalogQueries.findPrintingByScryfallId(input.scryfallId) ??
+          liveMatchesByScryfallId.get(input.scryfallId)?.printing ??
+          null)
+        : null;
+      oracle = input.oracleId
+        ? (catalogQueries.findOracleById(input.oracleId) ??
+          liveOraclesByOracleId.get(input.oracleId) ??
+          null)
+        : printing
+          ? (catalogQueries.findOracleById(printing.oracleId) ??
+            liveOraclesByOracleId.get(printing.oracleId) ??
+            null)
+          : null;
+
+      if (!printing && oracle) {
+        // Honor Set Lock if active, else canonical printing, else newest printing
+        const allPrintings = catalogQueries.findPrintingsForOracle(oracle.oracleId);
+        const setLocks = get().setLockCodes;
+        if (setLocks.length > 0) {
+          printing = allPrintings.find((p) => setLocks.includes(p.setCode)) ?? null;
+        }
+        if (!printing) {
+          printing =
+            allPrintings.find((p) => p.scryfallId === oracle!.canonicalScryfallId) ??
+            allPrintings[0] ??
+            null;
+        }
       }
     }
 
@@ -294,6 +366,7 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       oracle.oracleId,
       effectiveFinish,
       provider,
+      input.liveMatch,
     );
 
     const preset = settings.getActivePreset();
@@ -427,7 +500,10 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     if (!existing) return null;
 
     const { catalogQueries, userRepo } = getAppServices();
-    const printing = catalogQueries.findPrintingByScryfallId(scryfallId);
+    const printing =
+      catalogQueries.findPrintingByScryfallId(scryfallId) ??
+      liveMatchesByScryfallId.get(scryfallId)?.printing ??
+      null;
     if (!printing) return null;
 
     const validFinishes = getAvailableFinishes(printing.finishesMask);
@@ -634,7 +710,10 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     }
 
     const rows: ManaBoxExportRow[] = items.map((item) => {
-      const printing = catalogQueries.findPrintingByScryfallId(item.scryfallId);
+      const printing =
+        catalogQueries.findPrintingByScryfallId(item.scryfallId) ??
+        liveMatchesByScryfallId.get(item.scryfallId)?.printing ??
+        null;
       return {
         containerName: `Scan - ${bucket}`,
         containerType: 'binder',
@@ -653,5 +732,9 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     return exportManaBoxCsv(rows);
   },
 
-  reset: () => set({ ...INITIAL_DATA, machine: createInitialScanState() }),
+  reset: () => {
+    liveMatchesByScryfallId.clear();
+    liveOraclesByOracleId.clear();
+    set({ ...INITIAL_DATA, machine: createInitialScanState() });
+  },
 }));

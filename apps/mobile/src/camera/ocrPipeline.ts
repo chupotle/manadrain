@@ -8,6 +8,7 @@
 
 import {
   MultiFrameVoter,
+  ScryfallRateLimitError,
   normalizeOcrTitle,
   parseCollectorStrip,
   selectPrinting,
@@ -18,6 +19,8 @@ import {
   type Printing,
   type ResolvedScanMatch,
   type ScanStateItem,
+  type ScryfallLiveCard,
+  type ScryfallLiveClient,
 } from '@manadrain/core';
 import type { CatalogQueries } from '../db/catalogQueries';
 import {
@@ -46,6 +49,8 @@ export interface ScanCardDispatchInput {
   oracleId: string;
   language?: string;
   scannedAt?: string;
+  /** Pre-resolved Live Scryfall card payload when scanning without local `catalog.db`. */
+  liveMatch?: ScryfallLiveCard;
 }
 
 export interface OcrPipelineDeps {
@@ -59,6 +64,10 @@ export interface OcrPipelineDeps {
   >;
   /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
   scanCard: (input: ScanCardDispatchInput) => ScanStateItem | null;
+  /** Optional Live Scryfall client for Live mode / automatic fallback scanning. */
+  scryfallClient?: Pick<ScryfallLiveClient, 'lookupSetCollector' | 'lookupNamed'>;
+  /** Minimum interval in ms between live Scryfall OCR lookups (defaults to 500 ms = 2 req/s). */
+  liveMinIntervalMs?: number;
   /** Active Set Lock codes (lowercase set codes), or empty array if unlocked. */
   getSetLockCodes?: () => readonly string[];
   /** Quick Mode (`true`, default) vs Strict Mode (`false`). */
@@ -76,6 +85,9 @@ export interface OcrPipelineState {
   voter: MultiFrameVoter;
   dedupLatch: CardDedupLatch;
   gateConfig: FrameGateConfig;
+  lastLiveLookupAtMs?: number;
+  liveInFlight?: boolean;
+  lastLiveDedupKey?: string | null;
 }
 
 export type OcrFrameOutcomeStatus =
@@ -101,6 +113,8 @@ export interface OcrFrameOutcome {
   candidatePrintings: Printing[];
   scannedItem: ScanStateItem | null;
   elapsedMs: number;
+  /** Optional error message when a Live Scryfall lookup fails or is rate-limited. */
+  liveError?: string | null;
 }
 
 /**
@@ -422,6 +436,313 @@ export function processOcrFrame(
   };
 }
 
+const DEFAULT_LIVE_OCR_INTERVAL_MS = 500;
+
+/**
+ * Async Live Scryfall OCR frame processor for Live Online mode and automatic
+ * offline-catalog fallback (works with zero `catalog.db` attached).
+ *
+ * - Runs the exact same Stage 0 gate & dedup latch presence tracking as `processOcrFrame`.
+ * - Throttles outbound lookups cleanly (default 500 ms = 2 req/s) and drops overlapping
+ *   in-flight frames so rapid camera ticks never queue a storm of API calls.
+ * - Prefers `/cards/:set/:collector` (`lookupSetCollector`) whenever the bottom collector
+ *   strip parses cleanly, falling back to `/cards/named?fuzzy=...` (`lookupNamed`).
+ * - Dispatches matched scans with `liveMatch` so `useScanSessionStore` runs full
+ *   `evaluateCardFlags`, RAM Watchlist Commander hits, audio/haptics, and Foil finish toggles!
+ */
+export async function processOcrFrameLive(
+  frameResult: NativeOcrFrameResult,
+  deps: OcrPipelineDeps,
+  state: OcrPipelineState,
+): Promise<OcrFrameOutcome> {
+  const startMs = Date.now();
+  const timestampMs = frameResult.timestampMs ?? startMs;
+
+  // 1. Honor Finish-toggle dedup latch clear signal from scanSessionStore
+  let latchCleared = false;
+  if (deps.getClearDedupLatchFlag?.()) {
+    latchCleared = state.dedupLatch.syncWithSessionFlag(
+      true,
+      deps.acknowledgeDedupLatchReset,
+    );
+    if (latchCleared) {
+      state.voter.reset();
+      state.lastLiveDedupKey = null;
+    }
+  }
+
+  // 2. Track card removal/swap (~200 ms ROI delta debounce) when latched
+  if (state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
+    const autoCleared = state.dedupLatch.updatePresence(
+      frameResult.lumaSignature,
+      timestampMs,
+    );
+    if (autoCleared) {
+      latchCleared = true;
+      state.voter.reset();
+      state.lastLiveDedupKey = null;
+    }
+  }
+
+  // 3. Stage 0 Frame Gate (motion / blur / glare / dark)
+  const gate = evaluateFrameGate(
+    state.prevSignature,
+    frameResult.lumaSignature,
+    frameResult.sharpness,
+    frameResult.glareRatio,
+    state.gateConfig,
+    frameResult.meanLuma,
+  );
+  if (frameResult.lumaSignature.length > 0) {
+    state.prevSignature = [...frameResult.lumaSignature];
+  }
+
+  if (!gate.pass) {
+    if (gate.reason === 'motion') {
+      state.voter.reset();
+    }
+    return {
+      status: 'gated',
+      gate,
+      latchCleared,
+      normalizedTitle: '',
+      parsedCollector: null,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // 4. Empty OCR check
+  const rawTitle = frameResult.titleText.trim();
+  const rawBottom = frameResult.bottomText.trim();
+  if (frameResult.ocrSkipped || (!rawTitle && !rawBottom)) {
+    return {
+      status: 'empty_ocr',
+      gate,
+      latchCleared,
+      normalizedTitle: '',
+      parsedCollector: null,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  const normalizedTitle = normalizeOcrTitle(rawTitle);
+  const parsedCollector = rawBottom ? parseCollectorStrip(rawBottom) : null;
+
+  if (!deps.scryfallClient) {
+    return {
+      status: 'no_match',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+      liveError: 'Live Scryfall client unavailable',
+    };
+  }
+
+  const hasSetCollector = Boolean(
+    parsedCollector?.setCode && parsedCollector?.collectorNorm,
+  );
+  const dedupKey = hasSetCollector
+    ? `set:${parsedCollector!.setCode}:${parsedCollector!.collectorNorm}`
+    : `title:${normalizedTitle || rawTitle.toLowerCase()}`;
+
+  // Fast-path dedup before hitting network when holding the same card steady
+  if (state.dedupLatch.isLatched() && state.lastLiveDedupKey === dedupKey) {
+    return {
+      status: 'deduped',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // Throttle outbound live lookups to respect 2 req/s pacing and avoid concurrent storms
+  const minIntervalMs = deps.liveMinIntervalMs ?? DEFAULT_LIVE_OCR_INTERVAL_MS;
+  const lastLookupAt = state.lastLiveLookupAtMs ?? -Infinity;
+  if (state.liveInFlight || timestampMs - lastLookupAt < minIntervalMs) {
+    return {
+      status: 'voting',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  state.liveInFlight = true;
+  state.lastLiveLookupAtMs = timestampMs;
+
+  let liveCard: ScryfallLiveCard | null = null;
+  let usedExactPrinting = false;
+  let liveError: string | null = null;
+
+  try {
+    // Prefer exact `/cards/:set/:collector` (10 req/s bucket) when bottom strip parsed
+    if (hasSetCollector && parsedCollector?.setCode && parsedCollector?.collectorNorm) {
+      liveCard = await deps.scryfallClient.lookupSetCollector(
+        parsedCollector.setCode,
+        parsedCollector.collectorNumber ?? parsedCollector.collectorNorm,
+      );
+      if (liveCard) {
+        usedExactPrinting = true;
+      }
+    }
+
+    // Fall back to `/cards/named?fuzzy=...` if collector strip was absent or didn't match
+    if (!liveCard && (normalizedTitle || rawTitle)) {
+      const setLockCodes = deps.getSetLockCodes?.() ?? [];
+      const setHint =
+        parsedCollector?.setCode ??
+        (setLockCodes.length === 1 ? setLockCodes[0] : undefined);
+      liveCard = await deps.scryfallClient.lookupNamed(
+        normalizedTitle || rawTitle,
+        setHint,
+      );
+    }
+  } catch (err) {
+    liveError =
+      err instanceof ScryfallRateLimitError
+        ? err.message
+        : err instanceof Error
+          ? err.message
+          : String(err);
+  } finally {
+    state.liveInFlight = false;
+  }
+
+  if (!liveCard) {
+    return {
+      status: 'no_match',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+      liveError,
+    };
+  }
+
+  // Stage 0 Dedup Latch check against resolved oracle + collector
+  if (
+    state.dedupLatch.isDuplicate(
+      liveCard.oracleCard.oracleId,
+      liveCard.printing.collectorNorm,
+    )
+  ) {
+    state.lastLiveDedupKey = dedupKey;
+    return {
+      status: 'deduped',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector,
+      voteDecision: null,
+      oracleId: liveCard.oracleCard.oracleId,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+    };
+  }
+
+  // Latch card and dispatch into scanSessionStore with full liveMatch payload
+  state.dedupLatch.latch(
+    liveCard.oracleCard.oracleId,
+    liveCard.printing.collectorNorm,
+    frameResult.lumaSignature,
+    timestampMs,
+  );
+  state.lastLiveDedupKey = dedupKey;
+  state.voter.reset();
+
+  const scannedItem = deps.scanCard({
+    scryfallId: liveCard.printing.scryfallId,
+    oracleId: liveCard.oracleCard.oracleId,
+    language: parsedCollector?.language ?? 'en',
+    scannedAt: new Date(timestampMs).toISOString(),
+    liveMatch: liveCard,
+  });
+
+  const setLockCodes = deps.getSetLockCodes?.() ?? [];
+  const matchSource: ResolvedScanMatch['matchSource'] = usedExactPrinting
+    ? 'exact_printing'
+    : setLockCodes.includes(liveCard.printing.setCode)
+      ? 'set_lock_fallback'
+      : 'canonical_fallback';
+
+  return {
+    status: 'matched',
+    gate,
+    latchCleared,
+    normalizedTitle,
+    parsedCollector,
+    voteDecision: null,
+    oracleId: liveCard.oracleCard.oracleId,
+    scryfallId: liveCard.printing.scryfallId,
+    printing: liveCard.printing,
+    matchSource,
+    needsDisambiguation: false,
+    candidatePrintings: [liveCard.printing],
+    scannedItem,
+    elapsedMs: Date.now() - startMs,
+  };
+}
+
 export interface CardOcrPipelineOptions {
   voterOptions?: MultiFrameVoterOptions;
   gateConfig?: FrameGateConfig;
@@ -454,6 +775,9 @@ export class CardOcrPipeline {
         removalDebounceMs: options.removalDebounceMs,
       }),
       gateConfig: options.gateConfig ?? {},
+      lastLiveLookupAtMs: -Infinity,
+      liveInFlight: false,
+      lastLiveDedupKey: null,
     };
   }
 
@@ -470,10 +794,16 @@ export class CardOcrPipeline {
     return processOcrFrame(frameResult, this.deps, this.state);
   }
 
+  /** Async Live Scryfall OCR lookup path (for Live mode or automatic offline fallback). */
+  processFrameLive(frameResult: NativeOcrFrameResult): Promise<OcrFrameOutcome> {
+    return processOcrFrameLive(frameResult, this.deps, this.state);
+  }
+
   /** Clears the dedup latch & voter (e.g. single-tap rescan or Finish toggle). */
   clearLatch(reason: DedupLatchClearReason = 'manual_tap'): void {
     this.state.dedupLatch.clear(reason);
     this.state.voter.reset();
+    this.state.lastLiveDedupKey = null;
   }
 
   /** Resets all pipeline state (called when starting a fresh session). */
@@ -481,6 +811,9 @@ export class CardOcrPipeline {
     this.state.prevSignature = null;
     this.state.dedupLatch.clear('session_reset');
     this.state.voter.reset();
+    this.state.lastLiveLookupAtMs = -Infinity;
+    this.state.liveInFlight = false;
+    this.state.lastLiveDedupKey = null;
   }
 
   isLatched(): boolean {

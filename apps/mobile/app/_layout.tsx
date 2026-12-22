@@ -8,12 +8,11 @@ import {
   CatalogSyncBanner,
   resolveCatalogManifestUrl,
 } from '../src/components/CatalogSyncBanner';
+import { runRootBackgroundSync } from '../src/services/backgroundSync';
 import {
   hasAppServices,
   initializeAppContext,
 } from '../src/store/appContext';
-import { useSettingsStore } from '../src/store/settingsStore';
-import { useWatchlistStore } from '../src/store/watchlistStore';
 import { colors, spacing, typography } from '../src/theme';
 
 export default function RootLayout() {
@@ -48,34 +47,12 @@ export default function RootLayout() {
       }
       syncInFlightRef.current = true;
 
-      void (async () => {
-        try {
-          const manifestUrl = resolveCatalogManifestUrl();
-          const settingsState = useSettingsStore.getState();
-          if (
-            manifestUrl &&
-            settingsState.catalogSyncStage === 'idle' &&
-            !settingsState.sessionSkippedCatalog
-          ) {
-            await settingsState
-              .syncCatalog(manifestUrl, { force: false, manual: false })
-              .catch(() => undefined);
-          }
-
-          if (cancelled) {
-            return;
-          }
-
-          const watchlistState = useWatchlistStore.getState();
-          if (!watchlistState.isSyncing && watchlistState.commanders.length > 0) {
-            await watchlistState.refreshStale({ force: false }).catch(() => undefined);
-          }
-        } catch {
-          // Swallow offline/background network errors silently
-        } finally {
-          syncInFlightRef.current = false;
-        }
-      })();
+      void runRootBackgroundSync({
+        manifestUrl: resolveCatalogManifestUrl(),
+        isCancelled: () => cancelled,
+      }).finally(() => {
+        syncInFlightRef.current = false;
+      });
     };
 
     // Initial non-blocking background sync on startup

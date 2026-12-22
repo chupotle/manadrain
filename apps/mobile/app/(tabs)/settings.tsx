@@ -4,7 +4,12 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import type { FlagPreset, PriceMetric, PricingProvider } from '@manadrain/core';
+import type {
+  FlagPreset,
+  LookupMode,
+  PriceMetric,
+  PricingProvider,
+} from '@manadrain/core';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -31,8 +36,19 @@ import {
 } from '../../src/components/SignalBadges';
 import { CATALOG_ALIAS } from '../../src/db/databaseManager';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
-import { useSettingsStore } from '../../src/store/settingsStore';
+import {
+  shouldUseLiveLookup,
+  useSettingsStore,
+} from '../../src/store/settingsStore';
 import { colors, radius, spacing } from '../../src/theme';
+
+const LOOKUP_MODE_OPTIONS: readonly {
+  mode: LookupMode;
+  label: string;
+}[] = [
+  { mode: 'offline', label: 'Offline Catalog (Recommended)' },
+  { mode: 'live', label: 'Live Online' },
+];
 
 interface MarketplaceOption {
   provider: PricingProvider;
@@ -149,6 +165,7 @@ function formatIsoShort(iso: string | null | undefined): string {
 }
 
 export default function SettingsScreen() {
+  const lookupMode = useSettingsStore((s) => s.lookupMode);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const priceMetric = useSettingsStore((s) => s.priceMetric);
   const activePresetId = useSettingsStore((s) => s.activePresetId);
@@ -168,6 +185,7 @@ export default function SettingsScreen() {
   const skippedCatalogVersion = useSettingsStore((s) => s.skippedCatalogVersion);
   const lastCatalogSyncedAt = useSettingsStore((s) => s.lastCatalogSyncedAt);
 
+  const setLookupMode = useSettingsStore((s) => s.setLookupMode);
   const setPricingProvider = useSettingsStore((s) => s.setPricingProvider);
   const setPriceMetric = useSettingsStore((s) => s.setPriceMetric);
   const setActivePreset = useSettingsStore((s) => s.setActivePreset);
@@ -192,6 +210,15 @@ export default function SettingsScreen() {
   const activeCurrency = PROVIDER_DEFAULT_CURRENCY[pricingProvider];
   const currencySymbol = activeCurrency === 'EUR' ? '€' : '$';
   const isCatalogSyncing = catalogSyncStage !== 'idle';
+  const usingLiveNow = shouldUseLiveLookup(lookupMode, catalogAttached);
+
+  const handleSelectLookupMode = (nextMode: LookupMode) => {
+    const switchingLiveToOffline = lookupMode === 'live' && nextMode === 'offline';
+    setLookupMode(nextMode);
+    if (switchingLiveToOffline && !catalogAttached && !isCatalogSyncing) {
+      void syncCatalog(resolveCatalogManifestUrl(), { force: false });
+    }
+  };
 
   const catalogStats = useMemo<CatalogSnapshotStats | null>(() => {
     // Re-read whenever catalog version or attach status changes
@@ -243,6 +270,69 @@ export default function SettingsScreen() {
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
+      {/* 0. Lookup Mode: Offline Catalog (Recommended) | Live Online */}
+      <View style={styles.sectionCard}>
+        <View style={styles.sectionHeader}>
+          <View style={styles.sectionTitleRow}>
+            <Ionicons
+              name={usingLiveNow ? 'globe-outline' : 'flash-outline'}
+              size={18}
+              color={usingLiveNow ? colors.pillCyan : colors.accent}
+            />
+            <Text style={styles.sectionTitle}>Lookup Mode</Text>
+          </View>
+          <Text
+            style={[
+              styles.activeTag,
+              usingLiveNow && {
+                color: colors.pillCyan,
+                backgroundColor: colors.pillCyanBg,
+              },
+            ]}
+          >
+            {lookupMode === 'live'
+              ? 'LIVE ONLINE'
+              : catalogAttached
+                ? 'OFFLINE'
+                : 'LIVE FALLBACK'}
+          </Text>
+        </View>
+
+        <View style={styles.segmentedRow}>
+          {LOOKUP_MODE_OPTIONS.map((opt) => {
+            const selected = opt.mode === lookupMode;
+            return (
+              <Pressable
+                key={opt.mode}
+                style={[
+                  styles.segmentBtn,
+                  selected && styles.segmentBtnSelected,
+                ]}
+                onPress={() => handleSelectLookupMode(opt.mode)}
+              >
+                <Text
+                  style={[
+                    styles.segmentText,
+                    selected && styles.segmentTextSelected,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {opt.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={styles.helperCaption}>
+          {lookupMode === 'offline'
+            ? catalogAttached
+              ? 'Offline (<1 ms): 4 stores + CK buylist, global EDHREC %, works offline.'
+              : 'Offline (<1 ms, 4 stores + CK buylist, global EDHREC %, works offline). Live Scryfall fallback is active until download finishes.'
+            : 'Live Online: Zero download via Scryfall API (2 req/s, TCGplayer USD & Cardmarket EUR). Offline auto-downloads stay paused.'}
+        </Text>
+      </View>
+
       {/* 1. Pricing Marketplace Switcher + Metric Selector */}
       <View style={styles.sectionCard}>
         <View style={styles.sectionHeader}>

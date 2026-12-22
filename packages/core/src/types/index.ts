@@ -22,6 +22,8 @@ export type Currency = 'USD' | 'EUR';
 
 export type TriageBucket = 'sell' | 'commander' | 'staple' | 'bulk';
 
+export type LookupMode = 'offline' | 'live';
+
 export type PairRole =
   | 'none'
   | 'partner'
