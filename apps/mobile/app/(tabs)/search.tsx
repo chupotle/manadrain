@@ -471,7 +471,7 @@ export default function SearchScreen() {
             disabled={isCatalogSyncing}
             onPress={() => {
               void syncCatalog(resolveCatalogManifestUrl(), {
-                force: true,
+                force: false,
                 manual: true,
               });
             }}

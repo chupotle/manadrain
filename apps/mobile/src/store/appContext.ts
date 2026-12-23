@@ -14,7 +14,11 @@ import {
 } from '@manadrain/core';
 import { CatalogQueries } from '../db/catalogQueries';
 import { DatabaseManager, type FileRemover } from '../db/databaseManager';
-import { openExpoSqliteDriver, type SqlDriver } from '../db/driver';
+import {
+  normalizeFsPathForSqlite,
+  openExpoSqliteDriver,
+  type SqlDriver,
+} from '../db/driver';
 import { UserRepository } from '../db/userRepository';
 import {
   AudioHapticsService,
@@ -131,15 +135,48 @@ export function initializeAppContext(
   const ramCache = new WatchlistRamCache();
 
   // If no explicit catalog was supplied, attempt to re-attach previously persisted catalog_file_path
+  // (plus relocated-container fallbacks in `catalogDirectory` so updates never trigger a redownload).
   if (!dbManager.hasCatalog()) {
-    const savedPath = userRepo.getSetting('catalog_file_path');
+    const savedPath = userRepo.getSetting('catalog_file_path')?.trim() || null;
     const savedVersionRaw = userRepo.getSetting('catalog_version');
-    const savedVersion = savedVersionRaw ? Number.parseInt(savedVersionRaw, 10) : 0;
-    if (savedPath && Number.isFinite(savedVersion) && savedVersion > 0) {
+    const parsedVersion = savedVersionRaw ? Number.parseInt(savedVersionRaw, 10) : 0;
+    const savedVersion = Number.isFinite(parsedVersion) && parsedVersion > 0 ? parsedVersion : 0;
+    const explicitVersion = savedVersion > 0 ? savedVersion : null;
+
+    const cleanCatalogDir = catalogDirectory.replace(/\/+$/, '');
+    const candidatePaths: string[] = [];
+    const seenNormalized = new Set<string>();
+    const addCandidate = (candidate: string | null) => {
+      if (!candidate) {
+        return;
+      }
+      const norm = normalizeFsPathForSqlite(candidate);
+      if (!norm || seenNormalized.has(norm)) {
+        return;
+      }
+      seenNormalized.add(norm);
+      candidatePaths.push(candidate);
+    };
+
+    addCandidate(savedPath);
+    if (savedPath && cleanCatalogDir) {
+      const normalizedSaved = normalizeFsPathForSqlite(savedPath).replace(/[\\/]+$/, '');
+      const sepIdx = Math.max(normalizedSaved.lastIndexOf('/'), normalizedSaved.lastIndexOf('\\'));
+      const baseName = sepIdx >= 0 ? normalizedSaved.slice(sepIdx + 1) : normalizedSaved;
+      if (baseName) {
+        addCandidate(`${cleanCatalogDir}/${baseName}`);
+      }
+    }
+    if (savedVersion > 0 && cleanCatalogDir) {
+      addCandidate(`${cleanCatalogDir}/catalog-v${savedVersion}.db`);
+    }
+
+    for (const candidate of candidatePaths) {
       try {
-        dbManager.attachCatalog(savedPath, savedVersion);
+        dbManager.attachCatalog(candidate, explicitVersion);
+        break;
       } catch {
-        // File no longer exists or failed quick_check; user can re-download catalog
+        // File missing or failed quick_check; try next candidate
       }
     }
   }

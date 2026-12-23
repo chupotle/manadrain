@@ -129,7 +129,10 @@ export function CatalogSyncBanner() {
       ? catalogSyncStage
       : null;
   const isActive = activeStage !== null;
-  const showActive = activeStage !== null && !catalogBannerDismissed;
+  const isSilentBackgroundCheck =
+    activeStage === 'checking' && catalogAttached && !catalogSyncManual;
+  const showActive =
+    activeStage !== null && !isSilentBackgroundCheck && !catalogBannerDismissed;
   const showError =
     !isActive &&
     Boolean(catalogSyncError) &&

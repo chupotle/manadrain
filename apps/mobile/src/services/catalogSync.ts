@@ -15,13 +15,19 @@
 
 import { CATALOG_SCHEMA_VERSION, type CatalogManifest } from '@manadrain/core';
 import { gunzipSync } from 'fflate';
-import type { DatabaseManager } from '../db/databaseManager';
+import { CATALOG_ALIAS, type DatabaseManager } from '../db/databaseManager';
+import { normalizeFsPathForSqlite } from '../db/driver';
 import type { UserRepository } from '../db/userRepository';
 
 export const DEFAULT_CATALOG_MANIFEST_URL =
   'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json';
 
 export const SKIPPED_CATALOG_VERSION_KEY = 'skipped_catalog_version';
+export const CATALOG_SHA256_KEY = 'catalog_sha256';
+export const CATALOG_UNCOMPRESSED_SHA256_KEY = 'catalog_uncompressed_sha256';
+export const CATALOG_IDENTITY_VERSION_KEY = 'catalog_identity_version';
+export const CATALOG_IDENTITY_FILE_KEY = 'catalog_identity_file';
+export const CATALOG_IDENTITY_BUILT_AT_KEY = 'catalog_identity_built_at';
 
 export type CatalogSyncStage =
   | 'checking'
@@ -41,6 +47,8 @@ export interface CatalogDownloadProgress {
 export interface VerifyAndGunzipResult {
   ok: boolean;
   bytesWritten: number;
+  gzSha256?: string;
+  uncompressedSha256?: string;
 }
 
 export type CatalogSyncResult =
@@ -107,6 +115,8 @@ export interface CatalogSyncDependencies {
 
 export interface CatalogSyncOptions {
   force?: boolean;
+  /** Clears/ignores persisted skip markers without bypassing the up-to-date check. */
+  ignoreSkip?: boolean;
   signal?: AbortSignal;
   onStageChange?: (stage: CatalogSyncStage) => void;
   onProgress?: (progress: CatalogDownloadProgress) => void;
@@ -405,6 +415,37 @@ function joinCatalogFilePath(directory: string, version: number): string {
   return `${cleanDir}/catalog-v${version}.db`;
 }
 
+function getFileBasename(filePath: string): string {
+  const normalized = normalizeFsPathForSqlite(filePath).replace(/[\\/]+$/, '');
+  const idx = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function resolveTargetCatalogPath(
+  directory: string,
+  version: number,
+  sha256: string,
+  currentAttachedPath: string | null,
+): string {
+  const cleanDir = directory.replace(/\/+$/, '');
+  const defaultPath = joinCatalogFilePath(cleanDir, version);
+  const normalizedCurrent = currentAttachedPath
+    ? normalizeFsPathForSqlite(currentAttachedPath)
+    : null;
+  if (!normalizedCurrent || normalizeFsPathForSqlite(defaultPath) !== normalizedCurrent) {
+    return defaultPath;
+  }
+
+  const normalizedSha = sha256.trim().toLowerCase().replace(/[^a-f0-9]/g, '');
+  const shortSha = normalizedSha.slice(0, 8) || 'rebuild';
+  const suffixedPath = `${cleanDir}/catalog-v${version}-${shortSha}.db`;
+  if (normalizeFsPathForSqlite(suffixedPath) !== normalizedCurrent) {
+    return suffixedPath;
+  }
+
+  return `${cleanDir}/catalog-v${version}-${shortSha}-${Date.now()}.db`;
+}
+
 /**
  * Resolves a manifest `downloadUrl` (either absolute HTTPS URL or relative
  * asset filename like `catalog-v20261222.sqlite.gz`) against `manifestUrl`.
@@ -474,6 +515,141 @@ export class CatalogSyncService {
     }
     const parsed = Number.parseInt(stored, 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  private readAttachedCatalogMetaBuiltAt(): string | null {
+    if (!this.dbManager.hasCatalog()) {
+      return null;
+    }
+    try {
+      const row = this.dbManager.withCatalogRead((driver) =>
+        driver.queryFirst<{ value: string }>(
+          `SELECT value FROM ${CATALOG_ALIAS}.catalog_meta WHERE key = 'built_at'`,
+        ),
+      );
+      const val = row?.value?.trim();
+      return val && val.length > 0 ? val : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isLocalCatalogUpToDate(manifest: CatalogManifest, localVersion: number): boolean {
+    if (!this.dbManager.hasCatalog()) {
+      return false;
+    }
+
+    const remoteGzSha = manifest.sha256.trim().toLowerCase();
+    const remoteUncompressedSha = manifest.uncompressedSha256?.trim().toLowerCase() || null;
+    const remoteBuiltAt =
+      typeof manifest.builtAt === 'string' && manifest.builtAt.trim().length > 0
+        ? manifest.builtAt.trim()
+        : null;
+
+    const catalogState = this.dbManager.getCatalogState();
+    const attachedMetaBuiltAt = this.readAttachedCatalogMetaBuiltAt();
+    const currentFileName = catalogState.filePath ? getFileBasename(catalogState.filePath) : null;
+
+    const storedIdentityVersionRaw = this.userRepo.getSetting(CATALOG_IDENTITY_VERSION_KEY);
+    const storedIdentityVersionParsed = storedIdentityVersionRaw
+      ? Number.parseInt(storedIdentityVersionRaw, 10)
+      : Number.NaN;
+    const storedIdentityVersion = Number.isFinite(storedIdentityVersionParsed)
+      ? storedIdentityVersionParsed
+      : null;
+    const storedIdentityFile = this.userRepo.getSetting(CATALOG_IDENTITY_FILE_KEY)?.trim() || null;
+    const storedIdentityBuiltAt =
+      this.userRepo.getSetting(CATALOG_IDENTITY_BUILT_AT_KEY)?.trim() || null;
+
+    const identityMatchesAttached =
+      storedIdentityVersion !== null &&
+      storedIdentityVersion === localVersion &&
+      (!storedIdentityFile || !currentFileName || storedIdentityFile === currentFileName) &&
+      (!storedIdentityBuiltAt ||
+        !attachedMetaBuiltAt ||
+        storedIdentityBuiltAt === attachedMetaBuiltAt);
+
+    const localGzSha = identityMatchesAttached
+      ? this.userRepo.getSetting(CATALOG_SHA256_KEY)?.trim().toLowerCase() || null
+      : null;
+    const localUncompressedSha = identityMatchesAttached
+      ? this.userRepo.getSetting(CATALOG_UNCOMPRESSED_SHA256_KEY)?.trim().toLowerCase() || null
+      : null;
+
+    // 1. Exact cryptographic match (handles identical content even if version changed)
+    if (
+      (localGzSha && remoteGzSha && localGzSha === remoteGzSha) ||
+      (localUncompressedSha &&
+        remoteUncompressedSha &&
+        localUncompressedSha === remoteUncompressedSha)
+    ) {
+      return true;
+    }
+
+    // 2. Older remote version: never downgrade
+    if (manifest.catalogVersion < localVersion) {
+      return true;
+    }
+
+    // 3. Newer remote version
+    if (manifest.catalogVersion > localVersion) {
+      return false;
+    }
+
+    // 4. Same catalogVersion
+    const localBuiltMs = attachedMetaBuiltAt ? Date.parse(attachedMetaBuiltAt) : Number.NaN;
+    const remoteBuiltMs = remoteBuiltAt ? Date.parse(remoteBuiltAt) : Number.NaN;
+
+    const hasComparableLocalHash = Boolean(
+      localGzSha || (localUncompressedSha && remoteUncompressedSha),
+    );
+    if (hasComparableLocalHash) {
+      if (
+        Number.isFinite(localBuiltMs) &&
+        Number.isFinite(remoteBuiltMs) &&
+        remoteBuiltMs < localBuiltMs
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    // Legacy local catalog without persisted SHA-256 identity yet
+    if (Number.isFinite(localBuiltMs) && Number.isFinite(remoteBuiltMs)) {
+      return remoteBuiltMs <= localBuiltMs;
+    }
+    return true;
+  }
+
+  private persistCatalogIdentity(
+    filePath: string,
+    version: number,
+    gzSha256: string,
+    uncompressedSha256: string | null,
+  ): void {
+    const normalizedGz = gzSha256.trim().toLowerCase();
+    if (normalizedGz) {
+      this.userRepo.setSetting(CATALOG_SHA256_KEY, normalizedGz);
+    } else {
+      this.userRepo.deleteSetting(CATALOG_SHA256_KEY);
+    }
+
+    const normalizedUncompressed = uncompressedSha256?.trim().toLowerCase() || null;
+    if (normalizedUncompressed) {
+      this.userRepo.setSetting(CATALOG_UNCOMPRESSED_SHA256_KEY, normalizedUncompressed);
+    } else {
+      this.userRepo.deleteSetting(CATALOG_UNCOMPRESSED_SHA256_KEY);
+    }
+
+    this.userRepo.setSetting(CATALOG_IDENTITY_VERSION_KEY, String(version));
+    this.userRepo.setSetting(CATALOG_IDENTITY_FILE_KEY, getFileBasename(filePath));
+
+    const attachedMetaBuiltAt = this.readAttachedCatalogMetaBuiltAt();
+    if (attachedMetaBuiltAt) {
+      this.userRepo.setSetting(CATALOG_IDENTITY_BUILT_AT_KEY, attachedMetaBuiltAt);
+    } else {
+      this.userRepo.deleteSetting(CATALOG_IDENTITY_BUILT_AT_KEY);
+    }
   }
 
   /**
@@ -562,12 +738,13 @@ export class CatalogSyncService {
         };
       }
 
-      if (options.force) {
+      const bypassSkip = Boolean(options.force || options.ignoreSkip);
+      if (bypassSkip) {
         this.userRepo.deleteSetting(SKIPPED_CATALOG_VERSION_KEY);
       }
 
       const localVersion = this.getLocalCatalogVersion();
-      if (!options.force && this.dbManager.hasCatalog() && manifest.catalogVersion <= localVersion) {
+      if (!options.force && this.isLocalCatalogUpToDate(manifest, localVersion)) {
         notify('complete');
         return {
           status: 'up_to_date',
@@ -577,7 +754,7 @@ export class CatalogSyncService {
       }
 
       // Respect persisted update skip when user already has a working local catalog
-      if (!options.force && this.dbManager.hasCatalog()) {
+      if (!bypassSkip && this.dbManager.hasCatalog()) {
         const skippedVersion = this.getSkippedCatalogVersion();
         if (skippedVersion !== null && manifest.catalogVersion <= skippedVersion) {
           return {
@@ -593,11 +770,18 @@ export class CatalogSyncService {
       assertNotAborted();
 
       const resolvedDownloadUrl = resolveCatalogDownloadUrl(manifest.downloadUrl, manifestUrl);
-      const targetPath = joinCatalogFilePath(this.catalogDirectory, manifest.catalogVersion);
       const expectedSha256 = manifest.sha256.trim().toLowerCase();
       const expectedUncompressedSha256 = manifest.uncompressedSha256
         ? manifest.uncompressedSha256.trim().toLowerCase()
         : null;
+      let verifiedUncompressedSha256 = expectedUncompressedSha256;
+      const currentAttachedPath = this.dbManager.getCatalogState().filePath;
+      const targetPath = resolveTargetCatalogPath(
+        this.catalogDirectory,
+        manifest.catalogVersion,
+        expectedSha256,
+        currentAttachedPath,
+      );
 
       if (this.shouldUseStreamingPipeline()) {
         const downloadToFile = this.downloadToFileOverride ?? defaultDownloadToFile;
@@ -648,6 +832,9 @@ export class CatalogSyncService {
           );
           if (!nativeResult.ok) {
             throw new Error('Catalog verification and decompression failed');
+          }
+          if (nativeResult.uncompressedSha256?.trim()) {
+            verifiedUncompressedSha256 = nativeResult.uncompressedSha256.trim().toLowerCase();
           }
 
           assertNotAborted();
@@ -717,6 +904,13 @@ export class CatalogSyncService {
         await this.safeRemoveFile(targetPath);
         throw swapErr;
       }
+
+      this.persistCatalogIdentity(
+        targetPath,
+        manifest.catalogVersion,
+        expectedSha256,
+        verifiedUncompressedSha256,
+      );
 
       // Clear any skipped version marker once an update has been applied
       this.userRepo.deleteSetting(SKIPPED_CATALOG_VERSION_KEY);
