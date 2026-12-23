@@ -65,6 +65,13 @@ describe('Material Design 3 theme tokens & schemes', () => {
     expect(darkScheme.signals.commander).toEqual({ fg: '#78D9EC', bg: '#122D35' });
     expect(darkScheme.badgeTones.gold.border).toBe('transparent');
 
+    for (const provider of ['tcgplayer', 'cardkingdom', 'cardmarket', 'manapool'] as const) {
+      expect(darkScheme.marketplaces[provider].fg).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(darkScheme.marketplaces[provider].bg).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(lightScheme.marketplaces[provider].fg).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(lightScheme.marketplaces[provider].bg).toMatch(/^#[0-9A-Fa-f]{6}$/);
+    }
+
     expect(lightScheme.surface).toBe('#F8F9FB');
     expect(lightScheme.primary).toBe('#1A73E8');
     expect(lightScheme.signals.gold).toEqual({ fg: '#8A5A00', bg: '#FEF0D1' });
@@ -132,8 +139,9 @@ describe('Material Design 3 theme tokens & schemes', () => {
     expect(dynDark.scheme.surface).toBe('#141218');
     expect(dynDark.scheme.primary).toBe('#D0BCFF');
     expect(dynDark.scheme.primaryContainer).toBe('#4F378B');
-    // MTG signal colors and frosted dark camera scrim remain intact
+    // MTG signal colors, marketplace tokens, and frosted dark camera scrim remain intact
     expect(dynDark.scheme.signals.gold).toEqual(darkScheme.signals.gold);
+    expect(dynDark.scheme.marketplaces).toEqual(darkScheme.marketplaces);
     expect(dynDark.scheme.scrimSurface).toBe(darkScheme.scrimSurface);
 
     const dynLight = resolveThemeScheme('material_you', 'light', dynamicPalette);
@@ -143,6 +151,7 @@ describe('Material Design 3 theme tokens & schemes', () => {
     expect(dynLight.scheme.surface).toBe('#FEF7FF');
     expect(dynLight.scheme.primary).toBe('#6750A4');
     expect(dynLight.scheme.signals.green).toEqual(lightScheme.signals.green);
+    expect(dynLight.scheme.marketplaces).toEqual(lightScheme.marketplaces);
   });
 
   it('gracefully falls back to System Material Dark/Light when material_you is unsupported', () => {

@@ -2,7 +2,11 @@ import type { CommanderHit, OracleCard } from '@manadrain/core';
 import { useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
-import { formatCompactCount, formatSignedSynergy } from '../../utils';
+import {
+  formatCompactCount,
+  formatEdhrecCategory,
+  formatSignedSynergy,
+} from '../../utils';
 import { ColorIdentityPips, EdhrecPill } from '../common/SignalBadges';
 
 export interface CardEdhrecSectionsProps {
@@ -46,7 +50,7 @@ export function CardEdhrecSections({
           </View>
           <View style={styles.edhrecMetric}>
             <Text style={styles.metricLabel}>Decks</Text>
-            <Text style={styles.metricValue}>
+            <Text style={styles.metricValue} numberOfLines={1}>
               {card.globalNumDecks !== null
                 ? `${formatCompactCount(card.globalNumDecks)}${
                     card.globalPotentialDecks
@@ -85,6 +89,7 @@ export function CardEdhrecSections({
           <View style={styles.commanderList}>
             {commanderHits.map((hit) => {
               const synPct = Math.round(hit.synergy * 100);
+              const categoryLabel = formatEdhrecCategory(hit.category);
               return (
                 <View
                   key={`${hit.commanderId}-${hit.cardSlug}`}
@@ -97,15 +102,17 @@ export function CardEdhrecSections({
                         {hit.commanderName}
                       </Text>
                     </View>
-                    <Text style={styles.commanderCategory}>
-                      {hit.category} · {formatCompactCount(hit.numDecks)} /{' '}
+                    <Text style={styles.commanderCategory} numberOfLines={1}>
+                      {categoryLabel} · {formatCompactCount(hit.numDecks)} /{' '}
                       {formatCompactCount(hit.potentialDecks)} decks
                     </Text>
                   </View>
                   <View style={styles.commanderHitStats}>
-                    <Text style={styles.inclusionVal}>
-                      {Math.round(hit.inclusionPct)}%
-                    </Text>
+                    <View style={styles.inclusionBadge}>
+                      <Text style={styles.inclusionVal}>
+                        {Math.round(hit.inclusionPct)}%
+                      </Text>
+                    </View>
                     <Text
                       style={[
                         styles.synergyVal,
@@ -164,46 +171,46 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     },
     edhrecMetric: {
       flex: 1,
-      backgroundColor: scheme.surface,
-      borderRadius: tokens.corner.sm,
-      borderWidth: 1,
-      borderColor: scheme.outlineVariant,
-      padding: tokens.space.sm,
-      gap: 2,
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: tokens.space.sm + 2,
+      gap: 3,
     },
     metricLabel: {
-      fontSize: 11,
+      fontSize: 10,
+      fontWeight: '700',
+      textTransform: 'uppercase',
+      letterSpacing: 0.4,
       color: scheme.onSurfaceVariant,
     },
     metricValue: {
       fontVariant: ['tabular-nums'],
-      fontSize: 14,
+      fontSize: 15,
       fontWeight: '700',
       color: scheme.onSurface,
     },
     commanderList: {
-      gap: tokens.space.xs,
+      gap: tokens.space.xs + 2,
     },
     commanderHitRow: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      backgroundColor: scheme.surface,
-      borderRadius: tokens.corner.sm,
-      borderWidth: 1,
-      borderColor: scheme.outlineVariant,
-      paddingHorizontal: tokens.space.sm,
-      paddingVertical: tokens.space.sm,
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.sm + 2,
+      paddingVertical: tokens.space.sm + 2,
       gap: tokens.space.sm,
     },
     commanderHitLeft: {
       flex: 1,
-      gap: 3,
+      gap: 4,
     },
     commanderNameLine: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: tokens.space.xs,
+      gap: tokens.space.xs + 2,
     },
     commanderName: {
       flex: 1,
@@ -217,11 +224,17 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     },
     commanderHitStats: {
       alignItems: 'flex-end',
-      gap: 2,
+      gap: 3,
+    },
+    inclusionBadge: {
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.commander.bg,
     },
     inclusionVal: {
       fontVariant: ['tabular-nums'],
-      fontSize: 14,
+      fontSize: 13,
       fontWeight: '800',
       color: scheme.signals.commander.fg,
     },

@@ -16,9 +16,9 @@ export const PROVIDER_DISPLAY_NAMES: Record<PricingProvider, string> = {
 
 export const PROVIDER_SUBTITLES: Record<PricingProvider, string> = {
   tcgplayer: 'USD Market',
-  cardkingdom: 'USD Retail + Live Buylist',
+  cardkingdom: 'USD Retail + Buylist',
   cardmarket: 'EUR Trend',
-  manapool: 'USD (Fee-Stripped)',
+  manapool: 'USD · Fee-Stripped',
 };
 
 export const PROVIDER_DEFAULT_CURRENCY: Record<PricingProvider, Currency> = {

@@ -2068,12 +2068,18 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
       'class MainApplication : Application() {',
       '  val packages = PackageList(this).packages.apply {',
       '  }',
+      '',
+      '  override fun onCreate() {',
+      '    super.onCreate()',
+      '  }',
       '}',
     ].join('\n');
 
     const onceApp = plugin.registerPackageInMainApplication(sampleMainApp, 'kt');
     expect(onceApp).toContain('import com.manadrain.ocr.ManadrainOcrFrameProcessorPluginPackage');
     expect(onceApp).toContain('add(ManadrainOcrFrameProcessorPluginPackage())');
+    expect(onceApp).toContain('import com.manadrain.ocr.ManadrainHttpClientSetup');
+    expect(onceApp).toContain('ManadrainHttpClientSetup.installDefaultUserAgent(this)');
     const twiceApp = plugin.registerPackageInMainApplication(onceApp, 'kt');
     expect(twiceApp).toBe(onceApp);
   });
