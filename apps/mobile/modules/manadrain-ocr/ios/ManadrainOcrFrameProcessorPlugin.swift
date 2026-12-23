@@ -222,7 +222,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let wakeOcrDelta = readDouble(arguments, "wakeOcrDelta", 0.07)
     let pendingRefine = readBool(arguments, "pendingRefine", false)
     let forceWakeOcr = readBool(arguments, "forceWakeOcr", false)
-    let latchedSignature = readDoubleArray(arguments, "latchedSignature")
+    let latchedSignature =
+      parseDoubleCsv(arguments, "latchedSignatureCsv") ?? readDoubleArray(arguments, "latchedSignature")
 
     let levelParam = (arguments?["recognitionLevel"] as? String)?.lowercased()
     let recognitionLevel: VNRequestTextRecognitionLevel = {
@@ -1333,6 +1334,21 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private func readBool(_ dict: [AnyHashable: Any]?, _ key: String, _ fallback: Bool) -> Bool {
     return (dict?[key] as? NSNumber)?.boolValue ?? fallback
+  }
+
+  private func parseDoubleCsv(_ dict: [AnyHashable: Any]?, _ key: String) -> [Double]? {
+    guard let raw = dict?[key] as? String, !raw.isEmpty else {
+      return nil
+    }
+    var out: [Double] = []
+    out.reserveCapacity(64)
+    for part in raw.split(separator: ",") {
+      let trimmed = part.trimmingCharacters(in: .whitespaces)
+      if let val = Double(trimmed), val.isFinite {
+        out.append(val)
+      }
+    }
+    return out.isEmpty ? nil : out
   }
 
   private func readDoubleArray(_ dict: [AnyHashable: Any]?, _ key: String) -> [Double]? {

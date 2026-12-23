@@ -92,6 +92,17 @@ export interface NativeOcrCallOptions {
   recognitionLevel?: 'fast' | 'accurate';
   ocrTimeoutMs?: number;
   isLatched?: boolean;
+  /**
+   * Compact comma-separated luma signature serialized on the JS thread and stored
+   * in a primitive `ISharedValue<string>` so the VisionCamera worklet thread never
+   * touches a `react-native-worklets-core` `JsiArrayWrapper` (which can SIGABRT
+   * with `FORTIFY: pthread_mutex_lock called on a destroyed mutex` under concurrent reassignment).
+   */
+  latchedSignatureCsv?: string;
+  /**
+   * @deprecated Legacy/unit-test fallback only. Worklets MUST pass primitive
+   * `latchedSignatureCsv` instead of an array SharedValue.
+   */
   latchedSignature?: readonly number[] | null;
   wakeOcrDelta?: number;
   /** Keep native OCR awake briefly while latched to refine a canonical_fallback commit via collector strip. */
@@ -271,6 +282,48 @@ export function coerceNativeOcrResult(
 }
 
 /**
+ * Serializes a numeric luma signature into a compact comma-separated string so it
+ * can be stored in a primitive `ISharedValue<string>` without creating a
+ * `react-native-worklets-core` `JsiArrayWrapper`.
+ */
+export function serializeLumaSignatureCsv(
+  signature: readonly number[] | null | undefined,
+): string {
+  'worklet';
+  if (!signature || signature.length === 0) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < signature.length; i++) {
+    const n = Number(signature[i]);
+    parts.push((Number.isFinite(n) ? n : 0).toFixed(4));
+  }
+  return parts.join(',');
+}
+
+/**
+ * Parses a comma-separated luma signature string back into a finite number array.
+ */
+export function parseLumaSignatureCsv(csv: string | null | undefined): number[] {
+  if (!csv || typeof csv !== 'string') {
+    return [];
+  }
+  const tokens = csv.split(',');
+  const out: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const trimmed = tokens[i]!.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) {
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+/**
  * Invokes the native `"scanCardRois"` plugin inside a VisionCamera Frame Processor worklet.
  */
 export function callNativeScanCardRois(
@@ -285,7 +338,7 @@ export function callNativeScanCardRois(
   const rect = options.cardRect ?? DEFAULT_CARD_GUIDE_RECT;
   const callArgs: Record<
     string,
-    string | number | boolean | undefined | number[] | Record<string, number>
+    string | number | boolean | undefined | Record<string, number>
   > = {
     cardRect: {
       x: rect.x,
@@ -316,16 +369,20 @@ export function callNativeScanCardRois(
     forceWakeOcr: Boolean(options.forceWakeOcr),
   };
 
-  // Copy into a plain JS array so react-native-worklets-core SharedValue C++ Proxy
-  // HostObjects are never handed directly to VisionCamera's JSI->JNI/ObjC converter.
-  const rawLatchedSig = options.latchedSignature;
-  if (rawLatchedSig && rawLatchedSig.length > 0) {
-    const plainSig: number[] = [];
-    for (let i = 0; i < rawLatchedSig.length; i++) {
-      const n = Number(rawLatchedSig[i]);
-      plainSig.push(Number.isFinite(n) ? n : 0);
+  // Pass primitive CSV string directly to native Kotlin/Swift — zero array iteration
+  // or JsiArrayWrapper access on the VisionCamera worklet thread.
+  const rawLatchedSigCsv = options.latchedSignatureCsv;
+  if (typeof rawLatchedSigCsv === 'string' && rawLatchedSigCsv.length > 0) {
+    callArgs.latchedSignatureCsv = rawLatchedSigCsv;
+  } else {
+    // Legacy/unit-test fallback only (worklets always pass `latchedSignatureCsv`).
+    const rawLatchedSig = options.latchedSignature;
+    if (rawLatchedSig && rawLatchedSig.length > 0) {
+      const csv = serializeLumaSignatureCsv(rawLatchedSig);
+      if (csv.length > 0) {
+        callArgs.latchedSignatureCsv = csv;
+      }
     }
-    callArgs.latchedSignature = plainSig;
   }
 
   try {

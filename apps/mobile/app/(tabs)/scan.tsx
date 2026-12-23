@@ -53,6 +53,7 @@ import {
   resolveSelectedRearLens,
   selectSafeCameraFormat,
   selectSafeCameraFps,
+  serializeLumaSignatureCsv,
   sortCameraDevicesForSelection,
   type NativeOcrFrameResult,
   type NormalizedCardRect,
@@ -112,7 +113,7 @@ export default function ScanScreen() {
   const simIndexRef = useRef<number>(0);
   const simTickRef = useRef<number>(1000);
   const lastSyncedLatchedRef = useRef<boolean>(false);
-  const lastSyncedSigRef = useRef<number[] | null>(null);
+  const lastSyncedSigCsvRef = useRef<string>('');
   const lastSyncedPendingRefineRef = useRef<boolean>(false);
   const lastSyncedVotingRef = useRef<boolean>(false);
   const detectedRectRef = useRef<NormalizedCardRect | null>(null);
@@ -230,14 +231,15 @@ export default function ScanScreen() {
   const [flashTrigger, setFlashTrigger] = useState(0);
   const [detectedCardRect, setDetectedCardRect] = useState<NormalizedCardRect | null>(null);
 
-  // Shared worklet values so native OCR plugin skips ML Kit / Vision in <1 ms while holding
-  // a latched card OR while switching physical camera devices (avoiding closed-Image JNI races).
+  // Shared worklet values (ALL primitives: boolean | string — NEVER arrays/objects, because
+  // react-native-worklets-core JsiArrayWrapper destroys element mutexes on reassignment and
+  // triggers FORTIFY SIGABRT under concurrent VisionCamera.video reads).
   const isLatchedShared = useMemo(
     () => Worklets.createSharedValue<boolean>(false),
     [],
   );
-  const latchedSigShared = useMemo(
-    () => Worklets.createSharedValue<number[]>([]),
+  const latchedSigCsvShared = useMemo(
+    () => Worklets.createSharedValue<string>(''),
     [],
   );
   const pendingRefineShared = useMemo(
@@ -318,9 +320,13 @@ export default function ScanScreen() {
         lastSyncedLatchedRef.current = nextLatched;
         isLatchedShared.value = nextLatched;
       }
-      if (nextSig !== lastSyncedSigRef.current) {
-        lastSyncedSigRef.current = nextSig;
-        latchedSigShared.value = nextSig ? [...nextSig] : [];
+      const nextSigCsv =
+        nextLatched && nextSig && nextSig.length > 0
+          ? serializeLumaSignatureCsv(nextSig)
+          : '';
+      if (nextSigCsv !== lastSyncedSigCsvRef.current) {
+        lastSyncedSigCsvRef.current = nextSigCsv;
+        latchedSigCsvShared.value = nextSigCsv;
       }
       if (nextPendingRefine !== lastSyncedPendingRefineRef.current) {
         lastSyncedPendingRefineRef.current = nextPendingRefine;
@@ -332,7 +338,7 @@ export default function ScanScreen() {
       }
       setIsLatched((prev) => (prev === nextLatched ? prev : nextLatched));
     },
-    [isLatchedShared, latchedSigShared, pendingRefineShared, isVotingShared],
+    [isLatchedShared, latchedSigCsvShared, pendingRefineShared, isVotingShared],
   );
 
   const syncDetectedCardRect = useCallback((nextRect?: NormalizedCardRect | null) => {
@@ -531,7 +537,7 @@ export default function ScanScreen() {
           return;
         }
         const latched = isLatchedShared.value;
-        const latchedSig = latched ? latchedSigShared.value : undefined;
+        const latchedSigCsv = latched ? latchedSigCsvShared.value : '';
         const pendingRefine = latched && pendingRefineShared.value;
         const forceWakeOcr = isVotingShared.value || pendingRefine;
         const result = callNativeScanCardRois(nativeOcrPlugin, frame, {
@@ -540,7 +546,7 @@ export default function ScanScreen() {
           enhanceContrast: true,
           recognitionLevel: 'fast',
           isLatched: latched,
-          latchedSignature: latchedSig,
+          latchedSignatureCsv: latchedSigCsv,
           wakeOcrDelta: DEFAULT_WAKE_OCR_DELTA,
           pendingRefine,
           forceWakeOcr,
@@ -554,7 +560,7 @@ export default function ScanScreen() {
       nativeOcrPlugin,
       dispatchFrameToJs,
       isLatchedShared,
-      latchedSigShared,
+      latchedSigCsvShared,
       pendingRefineShared,
       isVotingShared,
       isSwitchingCameraShared,

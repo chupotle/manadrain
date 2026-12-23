@@ -299,7 +299,8 @@ class ManadrainOcrFrameProcessorPlugin(
     val wakeOcrDelta = readDouble(params, "wakeOcrDelta", 0.07)
     val pendingRefine = readBoolean(params, "pendingRefine", false)
     val forceWakeOcr = readBoolean(params, "forceWakeOcr", false)
-    val latchedSignature = readDoubleList(params, "latchedSignature")
+    val latchedSignature =
+      parseDoubleCsv(params, "latchedSignatureCsv") ?: readDoubleList(params, "latchedSignature")
 
     // 2. Stage 0: Full-frame (`0.05..0.95`) Y-plane stats with 4x4 top-quartile tile sharpness
     val stats = computeYPlaneStats(
@@ -1047,6 +1048,27 @@ class ManadrainOcrFrameProcessorPlugin(
       return (1.0 - corr).coerceIn(0.0, 1.0)
     }
     return min(1.0, l1Sum / len.toDouble())
+  }
+
+  private fun parseDoubleCsv(params: Map<String, Any>?, key: String): List<Double>? {
+    val raw = params?.get(key) as? String ?: return null
+    if (raw.isEmpty()) return null
+    val out = ArrayList<Double>(64)
+    var start = 0
+    val len = raw.length
+    while (start < len) {
+      val commaIdx = raw.indexOf(',', start)
+      val end = if (commaIdx == -1) len else commaIdx
+      if (end > start) {
+        val value = raw.substring(start, end).trim().toDoubleOrNull()
+        if (value != null && value.isFinite()) {
+          out.add(value)
+        }
+      }
+      if (commaIdx == -1) break
+      start = commaIdx + 1
+    }
+    return if (out.isEmpty()) null else out
   }
 
   private fun readDoubleList(params: Map<String, Any>?, key: String): List<Double>? {
