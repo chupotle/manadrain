@@ -105,6 +105,12 @@ export const CATALOG_DDL_STATEMENTS: readonly string[] = [
   hash BLOB NOT NULL
 );`,
 
+  `CREATE TABLE IF NOT EXISTS full_card_hashes (
+  printing_row_id INTEGER PRIMARY KEY,
+  oracle_row_id INTEGER NOT NULL,
+  hash BLOB NOT NULL
+);`,
+
   `CREATE TABLE IF NOT EXISTS prices (
   scryfall_id TEXT NOT NULL,
   provider TEXT NOT NULL,

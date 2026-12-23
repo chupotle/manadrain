@@ -127,19 +127,26 @@ export interface NativeOcrCallOptions {
   forceWakeOcr?: boolean;
 }
 
+export type NativeArtHashMatchKind = 'full_card' | 'art_crop';
+export type NativeCardBoundsSource = 'light_bg' | 'edge_quad' | 'guide';
+
 export interface NativeArtHashMatch {
   artId: number;
   oracleRowId: number;
   distance: number;
   margin: number;
   tier: 'A' | 'B';
-  orientation: 0 | 180;
+  orientation: 0 | 90 | 180 | 270;
   hashDurationMs: number;
+  matchKind?: NativeArtHashMatchKind;
+  printingRowId?: number;
 }
 
 export interface NativeArtHashDebug {
   loadedCount: number;
+  fullCount?: number;
   usedBounds: boolean;
+  boundsSource?: NativeCardBoundsSource;
   bestDist: number;
   margin: number;
   rect?: NormalizedCardRect;
@@ -334,18 +341,29 @@ export function coerceNativeOcrResult(
     const distance = Number(a.distance);
     const margin = Number(a.margin);
     const tier = a.tier === 'A' ? 'A' : a.tier === 'B' ? 'B' : null;
-    const orientation = Number(a.orientation) === 180 ? 180 : 0;
+    const rawOri = Number(a.orientation);
+    const orientation: 0 | 90 | 180 | 270 =
+      rawOri === 90 ? 90 : rawOri === 180 ? 180 : rawOri === 270 ? 270 : 0;
     const hashDurationMs = Number(a.hashDurationMs);
+    const matchKind: NativeArtHashMatchKind | undefined =
+      a.matchKind === 'full_card'
+        ? 'full_card'
+        : a.matchKind === 'art_crop'
+          ? 'art_crop'
+          : undefined;
+    const printingRowId = Number(a.printingRowId);
+    const hasValidId =
+      (matchKind === 'full_card' && Number.isFinite(printingRowId) && printingRowId > 0) ||
+      (Number.isFinite(artId) && artId > 0);
     if (
-      Number.isFinite(artId) &&
-      artId > 0 &&
+      hasValidId &&
       Number.isFinite(oracleRowId) &&
       Number.isFinite(distance) &&
       Number.isFinite(margin) &&
       tier !== null
     ) {
-      result.artMatch = {
-        artId: Math.trunc(artId),
+      const coercedMatch: NativeArtHashMatch = {
+        artId: Number.isFinite(artId) && artId > 0 ? Math.trunc(artId) : 0,
         oracleRowId: Math.trunc(oracleRowId),
         distance: Math.trunc(distance),
         margin: Math.trunc(margin),
@@ -353,6 +371,13 @@ export function coerceNativeOcrResult(
         orientation,
         hashDurationMs: Number.isFinite(hashDurationMs) && hashDurationMs >= 0 ? hashDurationMs : 0,
       };
+      if (matchKind !== undefined) {
+        coercedMatch.matchKind = matchKind;
+      }
+      if (Number.isFinite(printingRowId) && printingRowId > 0) {
+        coercedMatch.printingRowId = Math.trunc(printingRowId);
+      }
+      result.artMatch = coercedMatch;
     }
   }
 
@@ -373,6 +398,17 @@ export function coerceNativeOcrResult(
         bestDist: Math.trunc(bestDist),
         margin: Math.trunc(margin),
       };
+      const fullCount = Number(d.fullCount);
+      if (d.fullCount !== undefined && Number.isFinite(fullCount) && fullCount >= 0) {
+        debugInfo.fullCount = Math.trunc(fullCount);
+      }
+      if (
+        d.boundsSource === 'light_bg' ||
+        d.boundsSource === 'edge_quad' ||
+        d.boundsSource === 'guide'
+      ) {
+        debugInfo.boundsSource = d.boundsSource;
+      }
       const rawDebugRect = d.rect;
       if (rawDebugRect && typeof rawDebugRect === 'object') {
         const dr = rawDebugRect as Record<string, unknown>;

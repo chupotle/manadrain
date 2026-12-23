@@ -3,13 +3,22 @@ name: Seed Perceptual Art-Hash Cache
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'Which hash cache(s) to seed (default: both)'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - art_only
+          - full_only
       concurrency:
-        description: 'Concurrent Scryfall art_crop downloads (default: 16)'
+        description: 'Concurrent Scryfall image downloads (default: 16)'
         required: false
         default: '16'
         type: string
       max_new:
-        description: 'Optional cap on newly hashed illustrations in this run (leave blank for all)'
+        description: 'Optional cap on newly hashed items per cache in this run (leave blank for all)'
         required: false
         default: ''
         type: string
@@ -23,9 +32,9 @@ concurrency:
 
 jobs:
   seed-art-hashes:
-    name: Seed & Publish art-hashes-cache.sqlite.gz
+    name: Seed & Publish Perceptual Hash Caches
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -46,24 +55,39 @@ jobs:
       - name: Build workspace packages
         run: pnpm build
 
-      - name: Download existing art-hashes-cache.sqlite.gz from catalog-latest (if present)
+      - name: Download existing hash caches from catalog-latest (if present)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CACHE_DIR="${{ github.workspace }}/art-hash-cache"
+          MODE="${{ inputs.mode || 'both' }}"
           mkdir -p "${CACHE_DIR}"
-          if gh release download "catalog-latest" \
-            -p "art-hashes-cache.sqlite.gz" \
-            -D "${CACHE_DIR}" --clobber 2>/dev/null; then
-            gunzip -f "${CACHE_DIR}/art-hashes-cache.sqlite.gz"
-            echo "Restored existing art-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/art-hashes-cache.sqlite") bytes)"
-          else
-            echo "No existing art-hashes-cache.sqlite.gz on catalog-latest; creating new cache."
+          if [ "${MODE}" != "full_only" ]; then
+            if gh release download "catalog-latest" \
+              -p "art-hashes-cache.sqlite.gz" \
+              -D "${CACHE_DIR}" --clobber 2>/dev/null; then
+              gunzip -f "${CACHE_DIR}/art-hashes-cache.sqlite.gz"
+              echo "Restored existing art-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/art-hashes-cache.sqlite") bytes)"
+            else
+              echo "No existing art-hashes-cache.sqlite.gz on catalog-latest; creating new cache."
+            fi
+          fi
+          if [ "${MODE}" != "art_only" ]; then
+            if gh release download "catalog-latest" \
+              -p "full-card-hashes-cache.sqlite.gz" \
+              -D "${CACHE_DIR}" --clobber 2>/dev/null; then
+              gunzip -f "${CACHE_DIR}/full-card-hashes-cache.sqlite.gz"
+              echo "Restored existing full-card-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/full-card-hashes-cache.sqlite") bytes)"
+            else
+              echo "No existing full-card-hashes-cache.sqlite.gz on catalog-latest; creating new cache."
+            fi
           fi
 
-      - name: Run resumable Scryfall art-hash seeder
+      - name: Run resumable Scryfall hash seeder
         run: |
           CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
+          FULL_CACHE_FILE="${{ github.workspace }}/art-hash-cache/full-card-hashes-cache.sqlite"
+          MODE="${{ inputs.mode || 'both' }}"
           CONCURRENCY="${{ inputs.concurrency || '16' }}"
           EXTRA_ARGS=""
           if [ -n "${{ inputs.max_new }}" ]; then
@@ -71,26 +95,47 @@ jobs:
           fi
 
           pnpm --filter @manadrain/catalog-builder seed:art-hashes -- \
+            --mode "${MODE}" \
             --cache "${CACHE_FILE}" \
+            --full-cache "${FULL_CACHE_FILE}" \
             --concurrency "${CONCURRENCY}" \
             ${EXTRA_ARGS}
 
-      - name: Compress and publish art-hashes-cache.sqlite.gz to catalog-latest
+      - name: Compress and publish hash cache(s) to catalog-latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
           CACHE_GZ="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite.gz"
-          gzip -9 -c "${CACHE_FILE}" > "${CACHE_GZ}"
-          BYTES=$(stat -c%s "${CACHE_GZ}")
-          MB=$(awk "BEGIN { printf \"%.2f\", ${BYTES} / 1048576 }")
-          echo "Compressed art-hashes-cache.sqlite.gz: ${MB} MB (${BYTES} bytes)"
+          FULL_CACHE_FILE="${{ github.workspace }}/art-hash-cache/full-card-hashes-cache.sqlite"
+          FULL_CACHE_GZ="${{ github.workspace }}/art-hash-cache/full-card-hashes-cache.sqlite.gz"
+
+          UPLOAD_ASSETS=()
+          if [ -f "${CACHE_FILE}" ]; then
+            gzip -9 -c "${CACHE_FILE}" > "${CACHE_GZ}"
+            BYTES=$(stat -c%s "${CACHE_GZ}")
+            MB=$(awk "BEGIN { printf \"%.2f\", ${BYTES} / 1048576 }")
+            echo "Compressed art-hashes-cache.sqlite.gz: ${MB} MB (${BYTES} bytes)"
+            UPLOAD_ASSETS+=("${CACHE_GZ}")
+          fi
+          if [ -f "${FULL_CACHE_FILE}" ]; then
+            gzip -9 -c "${FULL_CACHE_FILE}" > "${FULL_CACHE_GZ}"
+            BYTES=$(stat -c%s "${FULL_CACHE_GZ}")
+            MB=$(awk "BEGIN { printf \"%.2f\", ${BYTES} / 1048576 }")
+            echo "Compressed full-card-hashes-cache.sqlite.gz: ${MB} MB (${BYTES} bytes)"
+            UPLOAD_ASSETS+=("${FULL_CACHE_GZ}")
+          fi
+
+          if [ "${#UPLOAD_ASSETS[@]}" -eq 0 ]; then
+            echo "No cache files generated to upload."
+            exit 0
+          fi
 
           if gh release view "catalog-latest" >/dev/null 2>&1; then
-            gh release upload "catalog-latest" "${CACHE_GZ}" --clobber
+            gh release upload "catalog-latest" "${UPLOAD_ASSETS[@]}" --clobber
           else
-            gh release create "catalog-latest" "${CACHE_GZ}" \
+            gh release create "catalog-latest" "${UPLOAD_ASSETS[@]}" \
               --latest=false \
               --title "Catalog Snapshot (Latest)" \
-              --notes "Rolling latest ManaDrain catalog snapshot and perceptual art-hash cache."
+              --notes "Rolling latest ManaDrain catalog snapshot and perceptual hash caches."
           fi

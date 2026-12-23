@@ -18,7 +18,7 @@ import {
   type NativeOcrFrameResult,
   type OcrPipelineDeps,
 } from '../src/camera';
-import type { ArtIdPrintingMatch } from '../src/db/catalogQueries';
+import { CatalogQueries, type ArtIdPrintingMatch } from '../src/db/catalogQueries';
 import { DatabaseManager } from '../src/db/databaseManager';
 import { BetterSqliteTestDriver, buildTestCatalogFile } from './betterSqliteTestDriver';
 
@@ -714,6 +714,223 @@ describe('DatabaseManager auto-loads native art-hash index on attach and hot-swa
     await manager.swapCatalog(catV2, 2);
     expect(loadedPaths).toEqual([catV1, catV2]);
     expect(manager.getCatalogState().version).toBe(2);
+
+    manager.close();
+  });
+
+  it('commits full_card Tier A match on Frame 1 with exact printing and zero collector-strip hold', () => {
+    const scanned: Array<{ scryfallId: string; oracleId: string }> = [];
+    const refined: Array<{ scryfallId: string; oracleId: string }> = [];
+    const card: OracleCard = {
+      id: 99,
+      oracleId: 'orc-cryo',
+      canonicalScryfallId: 'sf-cryo-38',
+      name: 'Seasoned Cryomancer',
+      frontName: 'Seasoned Cryomancer',
+      nameNorm: 'seasoned cryomancer',
+      layout: 'normal',
+      edhrecSlug: 'seasoned-cryomancer',
+      edhrecRank: 1200,
+      globalNumDecks: null,
+      globalPotentialDecks: null,
+      globalPlayratePct: null,
+      salt: null,
+      colorIdentity: 'U',
+      typeLine: 'Creature — Human Wizard',
+      manaCost: '{1}{U}',
+      isLegalCommander: false,
+      pairRole: 'none',
+    };
+    const regularPrinting: Printing = {
+      scryfallId: 'sf-cryo-38',
+      oracleId: 'orc-cryo',
+      setCode: 'fra',
+      setName: 'Foundations',
+      collectorNumber: '38',
+      collectorNorm: '38',
+      releasedAt: '2026-01-01',
+      rarity: 'rare',
+      finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+      tcgplayerId: null,
+      tcgplayerEtchedId: null,
+      cardmarketId: null,
+      imageSmall: null,
+      imageNormal: null,
+      artId: 500,
+    };
+    const borderlessPrinting: Printing = {
+      ...regularPrinting,
+      scryfallId: 'sf-cryo-0324',
+      collectorNumber: '0324',
+      collectorNorm: '324',
+      borderColor: 'borderless',
+      frameEffects: ['showcase'],
+    };
+
+    const deps: OcrPipelineDeps = {
+      catalogQueries: {
+        findByNameNorm: () => null,
+        findOracleCandidatesByFts: () => [],
+        findPrintingsForOracle: () => [regularPrinting, borderlessPrinting],
+        findPrintingBySetAndCollector: () => null,
+        findOracleById: () => card,
+        getPrintingsByArtId: () => [
+          { printing: regularPrinting, card },
+          { printing: borderlessPrinting, card },
+        ],
+        getPrintingByRowId: (rowId: number): ArtIdPrintingMatch | null =>
+          rowId === 42 ? { printing: borderlessPrinting, card } : null,
+      },
+      scanCard: (input) => {
+        scanned.push({ scryfallId: input.scryfallId, oracleId: input.oracleId });
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          cardName: card.name,
+          setCode: borderlessPrinting.setCode,
+          collectorNumber: borderlessPrinting.collectorNumber,
+          finish: 'nonfoil',
+          language: 'en',
+          quantity: 1,
+          priceCents: 1200,
+          currency: 'USD',
+          triageBucket: 'high_value',
+          winningRuleId: null,
+          signals: [],
+          scannedAt: input.scannedAt ?? new Date().toISOString(),
+        } as unknown as ScanStateItem;
+      },
+      refinePrinting: (input) => {
+        refined.push({ scryfallId: input.scryfallId, oracleId: input.oracleId });
+        return null;
+      },
+    };
+
+    const pipeline = new CardOcrPipeline(deps);
+    // Sideways (90°) full_card Tier A match resolves borderless #0324 immediately on Frame 1!
+    const outcome = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        artMatch: {
+          artId: 0,
+          oracleRowId: 99,
+          distance: 18,
+          margin: 28,
+          tier: 'A',
+          orientation: 90,
+          hashDurationMs: 1.4,
+          matchKind: 'full_card',
+          printingRowId: 42,
+        },
+      }),
+    );
+
+    expect(outcome.status).toBe('matched');
+    expect(outcome.scryfallId).toBe('sf-cryo-0324');
+    expect(outcome.matchSource).toBe('art_hash');
+    expect(outcome.needsDisambiguation).toBe(false);
+    expect(scanned).toEqual([{ scryfallId: 'sf-cryo-0324', oracleId: 'orc-cryo' }]);
+    expect(refined).toHaveLength(0);
+    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(false);
+  });
+
+  it('coerces full_card matchKind, printingRowId, 90/270 orientation, fullCount, and edge_quad boundsSource', () => {
+    const coerced = coerceNativeOcrResult({
+      titleText: '',
+      bottomText: '',
+      titleConfidence: 0,
+      bottomConfidence: 0,
+      meanLuma: 95,
+      sharpness: 55,
+      glareRatio: 0.01,
+      lumaSignature: [0.1, 0.2],
+      ocrSkipped: false,
+      nativeMs: 1.8,
+      artMatch: {
+        artId: 0,
+        oracleRowId: 12,
+        distance: 22,
+        margin: 25,
+        tier: 'A',
+        orientation: 270,
+        hashDurationMs: 1.5,
+        matchKind: 'full_card',
+        printingRowId: 777,
+      },
+      artHashDebug: {
+        loadedCount: 55000,
+        fullCount: 114000,
+        usedBounds: true,
+        boundsSource: 'edge_quad',
+        bestDist: 22,
+        margin: 25,
+        rect: { x: 0.1234, y: 0.2345, width: 0.7123, height: 0.5123 },
+      },
+    });
+
+    expect(coerced?.artMatch).toEqual({
+      artId: 0,
+      oracleRowId: 12,
+      distance: 22,
+      margin: 25,
+      tier: 'A',
+      orientation: 270,
+      hashDurationMs: 1.5,
+      matchKind: 'full_card',
+      printingRowId: 777,
+    });
+    expect(coerced?.artHashDebug).toEqual({
+      loadedCount: 55000,
+      fullCount: 114000,
+      usedBounds: true,
+      boundsSource: 'edge_quad',
+      bestDist: 22,
+      margin: 25,
+      rect: { x: 0.123, y: 0.235, width: 0.712, height: 0.512 },
+    });
+  });
+
+  it('resolves getPrintingByRowId and returns 0 gracefully on legacy catalogs without full_card_hashes', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manadrain-fullhash-legacy-'));
+    tempDirs.push(tmpDir);
+
+    const catPath = path.join(tmpDir, 'catalog-v1.db');
+    buildTestCatalogFile(catPath, { catalogVersion: 1 });
+
+    // Seed a card & printing and drop full_card_hashes to simulate a legacy catalog
+    const seedDriver = new BetterSqliteTestDriver(catPath);
+    seedDriver.exec(
+      `INSERT INTO oracle_cards (id, oracle_id, canonical_scryfall_id, name, front_name, name_norm, layout, edhrec_slug, color_identity, type_line, is_legal_commander, pair_role)
+       VALUES (999, 'orc-hide-seek', 'sf-hide-seek', 'Hide // Seek', 'Hide', 'hide // seek', 'split', 'hide-seek', 'BWR', 'Instant // Instant', 0, 'none');
+       INSERT INTO printings (scryfall_id, oracle_id, set_code, set_name, collector_number, collector_norm, released_at, rarity, finishes_mask, border_color)
+       VALUES ('sf-hide-seek', 'orc-hide-seek', 'dis', 'Dissension', '151', '151', '2006-05-05', 'rare', 3, 'black');
+       DROP TABLE IF EXISTS full_card_hashes;`,
+    );
+    const insertedRow = seedDriver.queryFirst<{ rid: number }>(
+      `SELECT rowid AS rid FROM printings WHERE scryfall_id = 'sf-hide-seek'`,
+    );
+    seedDriver.close();
+
+    const driver = new BetterSqliteTestDriver(':memory:');
+    const manager = new DatabaseManager({
+      driver,
+      initialCatalogPath: catPath,
+      initialCatalogVersion: 1,
+    });
+    manager.initialize();
+    const queries = new CatalogQueries(manager);
+
+    // Legacy catalog without full_card_hashes returns 0 gracefully
+    expect(queries.getFullCardHashCount()).toBe(0);
+    // getPrintingByRowId still resolves printings.rowid cleanly
+    const rowMatch = queries.getPrintingByRowId(insertedRow!.rid);
+    expect(rowMatch?.printing.scryfallId).toBe('sf-hide-seek');
+    expect(rowMatch?.card.name).toBe('Hide // Seek');
+    expect(queries.getPrintingByRowId(999999)).toBeNull();
 
     manager.close();
   });

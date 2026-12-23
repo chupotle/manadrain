@@ -10,6 +10,9 @@ import {
   ART_HASH_TIER_B_MAX_DIST,
   ART_HASH_TIER_B_MIN_MARGIN,
   ART_HASH_VERSION,
+  CATALOG_DDL_STATEMENTS,
+  FULL_CARD_HASH_INSET_RATIO,
+  FULL_CARD_HASH_VERSION,
   artHashFromHex,
   artHashToHex,
   classifyArtHashMatch,
@@ -234,5 +237,44 @@ describe('Perceptual 256-bit YCbCr Art-Hash (@manadrain/core)', () => {
     ).toThrow(RangeError);
     expect(() => hammingDistance256(new Uint8Array(16), new Uint8Array(32))).toThrow(RangeError);
     expect(() => artHashFromHex('deadbeef')).toThrow(RangeError);
+  });
+
+  it('exports full-card hash constants, strips 3% outer border variance, and defines full_card_hashes DDL', () => {
+    expect(FULL_CARD_HASH_VERSION).toBe(1);
+    expect(FULL_CARD_HASH_INSET_RATIO).toBe(0.03);
+
+    const hasFullCardDdl = CATALOG_DDL_STATEMENTS.some(
+      (sql) =>
+        sql.includes('CREATE TABLE IF NOT EXISTS full_card_hashes') &&
+        sql.includes('printing_row_id INTEGER PRIMARY KEY') &&
+        sql.includes('oracle_row_id INTEGER NOT NULL') &&
+        sql.includes('hash BLOB NOT NULL'),
+    );
+    expect(hasFullCardDdl).toBe(true);
+
+    // Two 100x100 images identical inside the 3% inset but with completely different 2px outer borders
+    const w = 100;
+    const h = 100;
+    const imgA = new Uint8Array(w * h * 4);
+    const imgB = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const p = (y * w + x) * 4;
+        const isOuterBorder = x < 3 || x >= w - 3 || y < 3 || y >= h - 3;
+        imgA[p] = isOuterBorder ? 0 : (x * 2 + y) & 0xff;
+        imgA[p + 1] = isOuterBorder ? 0 : (x + y * 2) & 0xff;
+        imgA[p + 2] = isOuterBorder ? 0 : ((x ^ y) * 3) & 0xff;
+        imgA[p + 3] = 255;
+
+        imgB[p] = isOuterBorder ? 255 : imgA[p]!;
+        imgB[p + 1] = isOuterBorder ? 255 : imgA[p + 1]!;
+        imgB[p + 2] = isOuterBorder ? 255 : imgA[p + 2]!;
+        imgB[p + 3] = 255;
+      }
+    }
+
+    const hashA = computeArtHash256FromRgba(imgA, w, h, FULL_CARD_HASH_INSET_RATIO);
+    const hashB = computeArtHash256FromRgba(imgB, w, h, FULL_CARD_HASH_INSET_RATIO);
+    expect(hammingDistance256(hashA, hashB)).toBe(0);
   });
 });

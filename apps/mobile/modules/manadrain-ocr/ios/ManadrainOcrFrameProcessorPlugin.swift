@@ -423,11 +423,13 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         }
 
         if collectorOnlyPass {
-          let detectedCardRect = ArtHashIndex.shared.detectCardBoundsOnLightBg(
+          let detectedBounds = ArtHashIndex.shared.detectCardBounds(
             uprightWidth: uprightWidth,
             uprightHeight: uprightHeight,
             sampleLuma: sampleUprightLuma
           )
+          let detectedCardRect: CGRect? =
+            (detectedBounds != nil && !detectedBounds!.isLandscape) ? detectedBounds!.rect : nil
           let collectorRoi = resolveCollectorRoi(
             cardRect: detectedCardRect,
             uprightWidth: uprightWidth,
@@ -1691,12 +1693,16 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         "tier": match.tier,
         "orientation": match.orientation,
         "hashDurationMs": match.hashDurationMs,
+        "matchKind": match.matchKind,
+        "printingRowId": match.printingRowId,
       ]
     }
     if let dbg = artHashDebug {
       var debugDict: [String: Any] = [
         "loadedCount": dbg.loadedCount,
+        "fullCount": dbg.fullCount,
         "usedBounds": dbg.usedBounds,
+        "boundsSource": dbg.boundsSource,
         "bestDist": dbg.bestDist,
         "margin": dbg.margin,
       ]

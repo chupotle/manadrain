@@ -104,7 +104,12 @@ export interface OcrPipelineDeps {
     | 'findPrintingBySetAndCollector'
     | 'findOracleById'
   > &
-    Partial<Pick<CatalogQueries, 'getPrintingPricesForOracle' | 'getPrintingsByArtId'>>;
+    Partial<
+      Pick<
+        CatalogQueries,
+        'getPrintingPricesForOracle' | 'getPrintingsByArtId' | 'getPrintingByRowId'
+      >
+    >;
   /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
   scanCard: (input: ScanCardDispatchInput) => ScanStateItem | null;
   /**
@@ -545,12 +550,150 @@ export function processOcrFrame(
     };
   }
 
-  // 3.5. Stage 0.5 Native 256-bit YCbCr Perceptual Art-Hash Hybrid Path:
-  //      - Tier A: 1-frame instant commit (<5 ms) for unique-art cards
-  //      - Tier B: fed into MultiFrameVoter (confirms in 2 frames, ~41 ms)
-  //      - Shared-art reprint (>1 printing): holds briefly (up to 2 collector passes / 350 ms)
-  //        so the collector strip resolves the exact variant on the FIRST HUD display!
-  if (frameResult.artMatch && deps.catalogQueries.getPrintingsByArtId) {
+  // 3.5. Stage 0.5 Native 256-bit YCbCr Perceptual Hash Hybrid Path:
+  //      - Full-Card (`matchKind === 'full_card'`): resolves exact printing by `printingRowId`
+  //        and commits immediately on Frame 1 (Tier A) or Frame 2 (Tier B) with ZERO collector-strip
+  //        delay and ZERO wrong-printing flash!
+  //      - Art-Crop (`matchKind === 'art_crop'`):
+  //        - Tier A: 1-frame instant commit (<5 ms) for unique-art cards
+  //        - Tier B: fed into MultiFrameVoter (confirms in 2 frames, ~41 ms)
+  //        - Shared-art reprint (>1 printing): holds briefly (up to 3 collector passes / 900 ms)
+  //          so the collector strip resolves the exact variant on the FIRST HUD display!
+  if (
+    frameResult.artMatch &&
+    frameResult.artMatch.matchKind === 'full_card' &&
+    frameResult.artMatch.printingRowId &&
+    frameResult.artMatch.printingRowId > 0 &&
+    deps.catalogQueries.getPrintingByRowId
+  ) {
+    const fullMatch = frameResult.artMatch;
+    const exactMatch = deps.catalogQueries.getPrintingByRowId(fullMatch.printingRowId!);
+    if (exactMatch) {
+      const { card, printing } = exactMatch;
+      const fullNormTitle = normalizeOcrTitle(card.name);
+      const hashDurationMs = fullMatch.hashDurationMs;
+
+      let fullVoteDecision: MultiFrameVoteDecision | null = null;
+      if (fullMatch.tier === 'B') {
+        fullVoteDecision = state.voter.addFrame(
+          {
+            titleText: card.name,
+            titleConfidence: 0.85,
+            timestampMs,
+          },
+          [card],
+        );
+
+        if (fullVoteDecision.status === 'pending') {
+          return {
+            status: 'voting',
+            gate,
+            latchCleared,
+            normalizedTitle: fullNormTitle,
+            parsedCollector: null,
+            voteDecision: fullVoteDecision,
+            oracleId: card.oracleId,
+            scryfallId: null,
+            printing: null,
+            matchSource: null,
+            needsDisambiguation: false,
+            candidatePrintings: [],
+            scannedItem: null,
+            elapsedMs: Date.now() - startMs,
+            hashDurationMs,
+            detectedCardRect,
+          };
+        }
+
+        if (fullVoteDecision.status === 'rejected' || !fullVoteDecision.winner) {
+          state.voter.reset();
+          return {
+            status: 'no_match',
+            gate,
+            latchCleared,
+            normalizedTitle: fullNormTitle,
+            parsedCollector: null,
+            voteDecision: fullVoteDecision,
+            oracleId: null,
+            scryfallId: null,
+            printing: null,
+            matchSource: null,
+            needsDisambiguation: false,
+            candidatePrintings: [],
+            scannedItem: null,
+            elapsedMs: Date.now() - startMs,
+            hashDurationMs,
+            detectedCardRect,
+          };
+        }
+      }
+
+      if (state.dedupLatch.isDuplicate(card.oracleId, printing.collectorNorm, timestampMs)) {
+        state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+        state.voter.reset();
+        return {
+          status: 'deduped',
+          gate,
+          latchCleared,
+          normalizedTitle: fullNormTitle,
+          parsedCollector: null,
+          voteDecision: fullVoteDecision,
+          oracleId: card.oracleId,
+          scryfallId: null,
+          printing: null,
+          matchSource: null,
+          needsDisambiguation: false,
+          candidatePrintings: [],
+          scannedItem: null,
+          elapsedMs: Date.now() - startMs,
+          hashDurationMs,
+          detectedCardRect,
+        };
+      }
+
+      state.dedupLatch.latch(
+        card.oracleId,
+        printing.collectorNorm,
+        frameResult.lumaSignature,
+        timestampMs,
+      );
+      state.voter.reset();
+      state.pendingPrintingHold = null;
+      state.pendingCollectorRefine = null;
+
+      const scannedItem = deps.scanCard({
+        scryfallId: printing.scryfallId,
+        oracleId: card.oracleId,
+        language: 'en',
+        scannedAt: new Date(timestampMs).toISOString(),
+      });
+
+      return {
+        status: 'matched',
+        gate,
+        latchCleared,
+        normalizedTitle: fullNormTitle,
+        parsedCollector: null,
+        voteDecision: fullVoteDecision,
+        oracleId: card.oracleId,
+        scryfallId: printing.scryfallId,
+        printing,
+        matchSource: 'art_hash',
+        needsDisambiguation: false,
+        candidatePrintings: [printing],
+        scannedItem,
+        elapsedMs: Date.now() - startMs,
+        hashDurationMs,
+        detectedCardRect,
+      };
+    }
+  }
+
+  if (
+    frameResult.artMatch &&
+    frameResult.artMatch.matchKind !== 'full_card' &&
+    deps.catalogQueries.getPrintingsByArtId
+  ) {
     const artMatch = frameResult.artMatch;
     const artMatches = deps.catalogQueries.getPrintingsByArtId(artMatch.artId);
     if (artMatches.length > 0) {

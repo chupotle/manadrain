@@ -7,12 +7,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ART_HASH_BYTE_LENGTH,
   ART_HASH_VERSION,
+  FULL_CARD_HASH_INSET_RATIO,
+  FULL_CARD_HASH_VERSION,
   artHashToHex,
   computeArtHash256FromRgba,
 } from '@manadrain/core';
 import {
   buildArtHashes,
   buildCatalogFromSources,
+  buildFullCardHashes,
   decodeImageBufferToRgba,
   parseCliArgs,
   parseScryfallCard,
@@ -313,7 +316,7 @@ describe('Perceptual Art-Hash Builder & Catalog Integration', () => {
     }
   });
 
-  it('parses new art-hash CLI flags for build:catalog and seed:art-hashes', () => {
+  it('parses new art-hash and full-card-hash CLI flags for build:catalog and seed:art-hashes', () => {
     const buildArgs = parseCliArgs([
       '--art-hash-cache',
       '/tmp/cache.sqlite',
@@ -321,20 +324,162 @@ describe('Perceptual Art-Hash Builder & Catalog Integration', () => {
       '--max-new-art-hashes',
       '250',
       '--skip-art-hashes',
+      '--full-card-hash-cache',
+      '/tmp/full-cache.sqlite',
+      '--full-card-hash-concurrency=8',
+      '--max-new-full-card-hashes=500',
+      '--skip-full-card-hashes',
     ]);
     expect(buildArgs.artHashCachePath).toBe(path.resolve('/tmp/cache.sqlite'));
     expect(buildArgs.artHashConcurrency).toBe(12);
     expect(buildArgs.maxNewArtHashes).toBe(250);
     expect(buildArgs.skipArtHashes).toBe(true);
+    expect(buildArgs.fullCardHashCachePath).toBe(path.resolve('/tmp/full-cache.sqlite'));
+    expect(buildArgs.fullCardHashConcurrency).toBe(8);
+    expect(buildArgs.maxNewFullCardHashes).toBe(500);
+    expect(buildArgs.skipFullCardHashes).toBe(true);
 
     const seedArgs = parseSeedArtHashesArgs([
+      '--mode=both',
       '--cache=/tmp/seed.sqlite',
+      '--full-cache',
+      '/tmp/seed-full.sqlite',
       '--concurrency',
       '16',
       '--max-new=5000',
     ]);
+    expect(seedArgs.mode).toBe('both');
     expect(seedArgs.cachePath).toBe(path.resolve('/tmp/seed.sqlite'));
+    expect(seedArgs.fullCachePath).toBe(path.resolve('/tmp/seed-full.sqlite'));
     expect(seedArgs.concurrency).toBe(16);
     expect(seedArgs.maxNewHashes).toBe(5000);
+
+    const fullOnlyArgs = parseSeedArtHashesArgs(['--mode', 'full_only']);
+    expect(fullOnlyArgs.mode).toBe('full_only');
+  });
+
+  it('builds incremental full-card hashes (3% inset) and populates full_card_hashes matching printings.rowid after VACUUM', async () => {
+    const cacheDbPath = path.join(tmpDir, 'full-card-hashes-cache.sqlite');
+    const rgbaA = new Uint8Array(64 * 88 * 4);
+    const rgbaB = new Uint8Array(64 * 88 * 4);
+    for (let i = 0; i < 64 * 88; i += 1) {
+      rgbaA[i * 4] = (i * 7) & 0xff;
+      rgbaA[i * 4 + 1] = (i * 3) & 0xff;
+      rgbaA[i * 4 + 2] = (i * 11) & 0xff;
+      rgbaA[i * 4 + 3] = 255;
+
+      rgbaB[i * 4] = (i * 13 + 40) & 0xff;
+      rgbaB[i * 4 + 1] = (i * 5 + 90) & 0xff;
+      rgbaB[i * 4 + 2] = (i * 17 + 10) & 0xff;
+      rgbaB[i * 4 + 3] = 255;
+    }
+    const pngA = await sharp(rgbaA, { raw: { width: 64, height: 88, channels: 4 } }).png().toBuffer();
+    const pngB = await sharp(rgbaB, { raw: { width: 64, height: 88, channels: 4 } }).png().toBuffer();
+    const expectedA = computeArtHash256FromRgba(rgbaA, 64, 88, FULL_CARD_HASH_INSET_RATIO);
+    const expectedB = computeArtHash256FromRgba(rgbaB, 64, 88, FULL_CARD_HASH_INSET_RATIO);
+
+    let fetchCount = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      fetchCount += 1;
+      const url = String(input);
+      const body = url.includes('regular') ? pngA : pngB;
+      return new Response(new Uint8Array(body), { status: 200 });
+    };
+
+    const cards = [
+      parseScryfallCard({
+        id: 'sf-cryo-regular',
+        oracle_id: 'orc-cryo',
+        illustration_id: 'illu-cryo-1',
+        name: 'Seasoned Cryomancer',
+        set: 'fra',
+        collector_number: '38',
+        released_at: '2026-01-01',
+        image_uris: { small: 'https://example.test/regular.jpg' },
+        prices: { usd: '0.50' },
+      })!,
+      parseScryfallCard({
+        id: 'sf-cryo-borderless',
+        oracle_id: 'orc-cryo',
+        illustration_id: 'illu-cryo-1',
+        name: 'Seasoned Cryomancer',
+        set: 'fra',
+        collector_number: '0324',
+        released_at: '2026-01-01',
+        image_uris: { small: 'https://example.test/borderless.jpg' },
+        prices: { usd: '12.00' },
+      })!,
+    ];
+
+    expect(cards[0]!.smallImageUrl).toBe('https://example.test/regular.jpg');
+    expect(cards[1]!.smallImageUrl).toBe('https://example.test/borderless.jpg');
+
+    // Run 1: compute & cache
+    const first = await buildFullCardHashes(
+      cards.map((c) => ({ scryfallId: c.scryfallId, smallImageUrl: c.smallImageUrl! })),
+      { cacheDbPath, fetchFn: mockFetch, checkpointInterval: 1, logger: () => {} },
+    );
+    expect(fetchCount).toBe(2);
+    expect(first.newlyComputed).toBe(2);
+    expect(first.cacheHits).toBe(0);
+    expect(artHashToHex(first.hashesByScryfallId.get('sf-cryo-regular')!)).toBe(artHashToHex(expectedA));
+    expect(artHashToHex(first.hashesByScryfallId.get('sf-cryo-borderless')!)).toBe(artHashToHex(expectedB));
+
+    // Run 2: 100% cache hits
+    const second = await buildFullCardHashes(
+      cards.map((c) => ({ scryfallId: c.scryfallId, smallImageUrl: c.smallImageUrl! })),
+      { cacheDbPath, fetchFn: mockFetch, logger: () => {} },
+    );
+    expect(fetchCount).toBe(2);
+    expect(second.cacheHits).toBe(2);
+    expect(second.newlyComputed).toBe(0);
+
+    // Build full catalog snapshot (which runs VACUUM!) and verify printing_row_id joins back cleanly
+    const result = await buildCatalogFromSources(
+      { scryfallCards: cards },
+      {
+        outDir: path.join(tmpDir, 'out-full'),
+        catalogVersion: 20261224,
+        fullCardHashCachePath: cacheDbPath,
+        fullCardHashFetchFn: mockFetch,
+        fullCardHashLogger: () => {},
+        verify: true,
+        verifyOptions: { production: false },
+      },
+    );
+
+    expect(result.manifest.counts.fullCardHashes).toBe(2);
+    const db = new Database(result.dbPath, { readonly: true });
+    try {
+      const joined = db
+        .prepare(
+          `SELECT f.printing_row_id, f.oracle_row_id, f.hash, p.scryfall_id
+           FROM full_card_hashes f
+           JOIN printings p ON p.rowid = f.printing_row_id
+           ORDER BY f.printing_row_id ASC`,
+        )
+        .all() as Array<{
+        printing_row_id: number;
+        oracle_row_id: number;
+        hash: Buffer;
+        scryfall_id: string;
+      }>;
+      expect(joined).toHaveLength(2);
+      expect(joined[0]!.scryfall_id).toBe('sf-cryo-regular');
+      expect(artHashToHex(new Uint8Array(joined[0]!.hash))).toBe(artHashToHex(expectedA));
+      expect(joined[1]!.scryfall_id).toBe('sf-cryo-borderless');
+      expect(artHashToHex(new Uint8Array(joined[1]!.hash))).toBe(artHashToHex(expectedB));
+
+      const metaRows = db
+        .prepare(
+          "SELECT key, value FROM catalog_meta WHERE key IN ('full_card_hash_version', 'full_card_hash_count')",
+        )
+        .all() as Array<{ key: string; value: string }>;
+      const metaMap = new Map(metaRows.map((r) => [r.key, r.value]));
+      expect(metaMap.get('full_card_hash_version')).toBe(String(FULL_CARD_HASH_VERSION));
+      expect(metaMap.get('full_card_hash_count')).toBe('2');
+    } finally {
+      db.close();
+    }
   });
 });

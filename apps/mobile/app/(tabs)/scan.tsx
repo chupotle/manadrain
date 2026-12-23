@@ -558,7 +558,7 @@ export default function ScanScreen() {
         }
         const latched = isLatchedShared.value;
         const latchedSigCsv = latched ? latchedSigCsvShared.value : '';
-        const pendingRefine = latched && pendingRefineShared.value;
+        const pendingRefine = pendingRefineShared.value;
         const forceWakeOcr = isVotingShared.value || pendingRefine;
         const result = callNativeScanCardRois(nativeOcrPlugin, frame, {
           cardRect: DEFAULT_CARD_GUIDE_RECT,

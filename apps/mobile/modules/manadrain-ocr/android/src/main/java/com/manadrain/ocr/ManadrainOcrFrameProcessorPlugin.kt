@@ -436,7 +436,7 @@ class ManadrainOcrFrameProcessorPlugin(
           var collectorNormalBitmap: Bitmap? = null
           var launchedAsync = false
           try {
-            val detectedCardRect = ArtHashIndex.detectCardBoundsOnLightBg(
+            val detectedBounds = ArtHashIndex.detectCardBounds(
               yBuffer = yBuffer,
               srcWidth = srcWidth,
               srcHeight = srcHeight,
@@ -446,6 +446,11 @@ class ManadrainOcrFrameProcessorPlugin(
               uprightWidth = uprightWidth,
               uprightHeight = uprightHeight
             )
+            val detectedCardRect = if (detectedBounds != null && !detectedBounds.isLandscape) {
+              detectedBounds.rect
+            } else {
+              null
+            }
             val collectorRoi = resolveCollectorRoi(detectedCardRect, uprightWidth, uprightHeight)
 
             collectorBitmap = cropUprightGrayscaleBitmap(
@@ -1796,7 +1801,7 @@ class ManadrainOcrFrameProcessorPlugin(
       map["asyncResult"] = true
     }
     if (artMatch != null) {
-      val artMap = HashMap<String, Any>(7)
+      val artMap = HashMap<String, Any>(9)
       artMap["artId"] = artMatch.artId
       artMap["oracleRowId"] = artMatch.oracleRowId
       artMap["distance"] = artMatch.distance
@@ -1804,12 +1809,16 @@ class ManadrainOcrFrameProcessorPlugin(
       artMap["tier"] = artMatch.tier
       artMap["orientation"] = artMatch.orientation
       artMap["hashDurationMs"] = artMatch.hashDurationMs
+      artMap["matchKind"] = artMatch.matchKind
+      artMap["printingRowId"] = artMatch.printingRowId
       map["artMatch"] = artMap
     }
     if (artHashDebug != null) {
-      val debugMap = HashMap<String, Any>(5)
+      val debugMap = HashMap<String, Any>(7)
       debugMap["loadedCount"] = artHashDebug.loadedCount
+      debugMap["fullCount"] = artHashDebug.fullCount
       debugMap["usedBounds"] = artHashDebug.usedBounds
+      debugMap["boundsSource"] = artHashDebug.boundsSource
       debugMap["bestDist"] = artHashDebug.bestDist
       debugMap["margin"] = artHashDebug.margin
       val r = artHashDebug.rect

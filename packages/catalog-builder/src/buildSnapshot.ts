@@ -13,6 +13,7 @@ import {
   CATALOG_DDL_STATEMENTS,
   CATALOG_FINALIZE_STATEMENTS,
   CATALOG_SCHEMA_VERSION,
+  FULL_CARD_HASH_VERSION,
   compareRegularPrintingPreference,
   normalizeCardName,
   slugifyEdhrecName,
@@ -26,6 +27,10 @@ import {
   type ArtHashTarget,
   type ImageToRgbaDecoder,
 } from './artHashBuilder.js';
+import {
+  buildFullCardHashes,
+  type FullCardHashTarget,
+} from './fullCardHashBuilder.js';
 import { fetchCardKingdomPrices } from './fetchers/cardkingdom.js';
 import {
   DEFAULT_EDHREC_COMMANDER_PAGES,
@@ -64,6 +69,8 @@ export interface CatalogSources {
   edhrecUpdatedAt?: string | null;
   /** Optional precomputed 32-byte perceptual art hashes keyed by Scryfall `illustration_id`. */
   artHashesByIllustrationId?: ReadonlyMap<string, Uint8Array>;
+  /** Optional precomputed 32-byte full-card perceptual hashes keyed by Scryfall `scryfall_id`. */
+  fullCardHashesByScryfallId?: ReadonlyMap<string, Uint8Array>;
 }
 
 export interface BuildCatalogOptions {
@@ -91,6 +98,20 @@ export interface BuildCatalogOptions {
   artHashDecodeImageToRgba?: ImageToRgbaDecoder;
   /** Logger callback for art-hash builder progress. */
   artHashLogger?: (message: string) => void;
+  /** Path to incremental `full-card-hashes-cache.sqlite` for computing/loading full-card hashes. */
+  fullCardHashCachePath?: string;
+  /** When true, skip full-card perceptual hash indexing completely. */
+  skipFullCardHashes?: boolean;
+  /** Concurrent `small` full-card HTTP downloads when filling missing cache entries (default: 10). */
+  fullCardHashConcurrency?: number;
+  /** Optional cap on newly fetched `small` full-card images during this build. */
+  maxNewFullCardHashes?: number;
+  /** Injectable fetch function for full-card hash builder. */
+  fullCardHashFetchFn?: typeof fetch;
+  /** Injectable image decoder for full-card hash builder tests. */
+  fullCardHashDecodeImageToRgba?: ImageToRgbaDecoder;
+  /** Logger callback for full-card hash builder progress. */
+  fullCardHashLogger?: (message: string) => void;
 }
 
 export interface BuildCatalogResult {
@@ -237,6 +258,7 @@ export async function buildCatalogFromSources(
     oraclePriceSummaries: 0,
     edhrecCommanders: 0,
     artHashes: 0,
+    fullCardHashes: 0,
   };
 
   try {
@@ -342,6 +364,7 @@ export async function buildCatalogFromSources(
 
     const canonicalByOracle = new Map<string, CanonicalTracker>();
     const knownScryfallIds = new Set<string>();
+    const printingSmallUrls = new Map<string, string>();
     const illustrationMap = new Map<
       string,
       { artCropUrl: string | null; oracleId: string; scryfallIds: string[] }
@@ -441,26 +464,32 @@ export async function buildCatalogFromSources(
           }
         }
 
-        insertPrintingStmt.run(
-          card.scryfallId,
-          card.oracleId,
-          card.setCode,
-          card.setName,
-          card.collectorNumber,
-          card.collectorNorm,
-          card.releasedAt,
-          card.rarity,
-          card.finishesMask,
-          card.borderColor,
-          card.frameEffects.length > 0 ? card.frameEffects.join(',') : null,
-          card.promoTypes.length > 0 ? card.promoTypes.join(',') : null,
-          card.tcgplayerId,
-          card.tcgplayerEtchedId,
-          card.cardmarketId,
-          card.imageSmall,
-          card.imageNormal,
-        );
-        knownScryfallIds.add(card.scryfallId);
+        if (!knownScryfallIds.has(card.scryfallId)) {
+          insertPrintingStmt.run(
+            card.scryfallId,
+            card.oracleId,
+            card.setCode,
+            card.setName,
+            card.collectorNumber,
+            card.collectorNorm,
+            card.releasedAt,
+            card.rarity,
+            card.finishesMask,
+            card.borderColor,
+            card.frameEffects.length > 0 ? card.frameEffects.join(',') : null,
+            card.promoTypes.length > 0 ? card.promoTypes.join(',') : null,
+            card.tcgplayerId,
+            card.tcgplayerEtchedId,
+            card.cardmarketId,
+            card.imageSmall,
+            card.imageNormal,
+          );
+          knownScryfallIds.add(card.scryfallId);
+        }
+        const smallUrl = card.smallImageUrl ?? card.imageSmall;
+        if (smallUrl && !printingSmallUrls.has(card.scryfallId)) {
+          printingSmallUrls.set(card.scryfallId, smallUrl);
+        }
         if (card.illustrationId) {
           const illu = illustrationMap.get(card.illustrationId);
           if (!illu) {
@@ -582,6 +611,69 @@ export async function buildCatalogFromSources(
         });
 
         artHashCount = applyArtHashes(hashedIllustrationIds);
+      }
+    }
+
+    // Pass 1.6: Populate compact full_card_hashes table keyed by printings.rowid
+    let fullCardHashCount = 0;
+    if (
+      !options.skipFullCardHashes &&
+      (sources.fullCardHashesByScryfallId || (options.fullCardHashCachePath && printingSmallUrls.size > 0))
+    ) {
+      let resolvedFullHashes: ReadonlyMap<string, Uint8Array> | null = null;
+
+      if (sources.fullCardHashesByScryfallId) {
+        resolvedFullHashes = sources.fullCardHashesByScryfallId;
+      } else if (options.fullCardHashCachePath) {
+        const fullTargets: FullCardHashTarget[] = [];
+        for (const [scryfallId, smallImageUrl] of printingSmallUrls) {
+          fullTargets.push({ scryfallId, smallImageUrl });
+        }
+        const fullHashResult = await buildFullCardHashes(fullTargets, {
+          cacheDbPath: options.fullCardHashCachePath,
+          concurrency: options.fullCardHashConcurrency ?? options.artHashConcurrency,
+          maxNewHashes: options.maxNewFullCardHashes,
+          fetchFn: options.fullCardHashFetchFn ?? options.artHashFetchFn,
+          decodeImageToRgba: options.fullCardHashDecodeImageToRgba ?? options.artHashDecodeImageToRgba,
+          logger: options.fullCardHashLogger ?? options.artHashLogger,
+        });
+        resolvedFullHashes = fullHashResult.hashesByScryfallId;
+      }
+
+      if (resolvedFullHashes && resolvedFullHashes.size > 0) {
+        const printingRows = db
+          .prepare(
+            `SELECT p.rowid AS printing_row_id, p.scryfall_id, o.id AS oracle_row_id
+             FROM printings p
+             JOIN oracle_cards o ON o.oracle_id = p.oracle_id
+             ORDER BY p.rowid`,
+          )
+          .all() as Array<{ printing_row_id: number; scryfall_id: string; oracle_row_id: number }>;
+
+        const insertFullCardHashStmt = db.prepare(
+          'INSERT INTO full_card_hashes (printing_row_id, oracle_row_id, hash) VALUES (?, ?, ?)',
+        );
+
+        const applyFullCardHashes = db.transaction(
+          (rows: Array<{ printing_row_id: number; scryfall_id: string; oracle_row_id: number }>) => {
+            let inserted = 0;
+            for (const row of rows) {
+              const hash = resolvedFullHashes!.get(row.scryfall_id);
+              if (!hash || hash.byteLength !== ART_HASH_BYTE_LENGTH) {
+                continue;
+              }
+              insertFullCardHashStmt.run(
+                row.printing_row_id,
+                row.oracle_row_id,
+                Buffer.from(hash.buffer, hash.byteOffset, hash.byteLength),
+              );
+              inserted += 1;
+            }
+            return inserted;
+          },
+        );
+
+        fullCardHashCount = applyFullCardHashes(printingRows);
       }
     }
 
@@ -806,6 +898,8 @@ export async function buildCatalogFromSources(
         ['edhrec_updated_at', sources.edhrecUpdatedAt ?? ''],
         ['art_hash_version', artHashCount > 0 ? String(ART_HASH_VERSION) : ''],
         ['art_hash_count', String(artHashCount)],
+        ['full_card_hash_version', fullCardHashCount > 0 ? String(FULL_CARD_HASH_VERSION) : ''],
+        ['full_card_hash_count', String(fullCardHashCount)],
       ];
       for (const [k, v] of entries) {
         insertMetaStmt.run(k, v);
@@ -830,6 +924,9 @@ export async function buildCatalogFromSources(
         db.prepare('SELECT COUNT(*) AS cnt FROM edhrec_commanders_catalog').get() as { cnt: number }
       ).cnt,
       artHashes: (db.prepare('SELECT COUNT(*) AS cnt FROM art_hashes').get() as { cnt: number }).cnt,
+      fullCardHashes: (
+        db.prepare('SELECT COUNT(*) AS cnt FROM full_card_hashes').get() as { cnt: number }
+      ).cnt,
     };
 
     // Pass 8: Verify snapshot integrity before closing & gzipping
@@ -976,6 +1073,8 @@ export async function buildCatalogLive(
       ...options,
       artHashFetchFn: options.artHashFetchFn ?? options.fetchFn,
       artHashLogger: options.artHashLogger ?? log,
+      fullCardHashFetchFn: options.fullCardHashFetchFn ?? options.fetchFn,
+      fullCardHashLogger: options.fullCardHashLogger ?? log,
     },
   );
 

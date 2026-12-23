@@ -26,6 +26,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_full_card_hashes:
+        description: 'Skip perceptual full-card hash computation/indexing'
+        required: false
+        default: false
+        type: boolean
       publish_release:
         description: 'Publish catalog-v{N}.sqlite.gz + manifest.json to GitHub Releases'
         required: false
@@ -71,26 +76,39 @@ jobs:
           echo "catalog_version=${CATALOG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "release_tag=catalog-v${CATALOG_VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Download incremental art-hash cache from catalog-latest (if present)
-        if: ${{ inputs.skip_art_hashes != true }}
+      - name: Download incremental hash caches from catalog-latest (if present)
+        if: ${{ inputs.skip_art_hashes != true || inputs.skip_full_card_hashes != true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           CACHE_DIR="${{ github.workspace }}/art-hash-cache"
           mkdir -p "${CACHE_DIR}"
-          if gh release download "catalog-latest" \
-            -p "art-hashes-cache.sqlite.gz" \
-            -D "${CACHE_DIR}" --clobber 2>/dev/null; then
-            gunzip -f "${CACHE_DIR}/art-hashes-cache.sqlite.gz"
-            echo "Restored art-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/art-hashes-cache.sqlite") bytes)"
-          else
-            echo "No existing art-hashes-cache.sqlite.gz on catalog-latest (first run); starting fresh cache."
+          if [ "${{ inputs.skip_art_hashes }}" != "true" ]; then
+            if gh release download "catalog-latest" \
+              -p "art-hashes-cache.sqlite.gz" \
+              -D "${CACHE_DIR}" --clobber 2>/dev/null; then
+              gunzip -f "${CACHE_DIR}/art-hashes-cache.sqlite.gz"
+              echo "Restored art-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/art-hashes-cache.sqlite") bytes)"
+            else
+              echo "No existing art-hashes-cache.sqlite.gz on catalog-latest (first run); starting fresh cache."
+            fi
+          fi
+          if [ "${{ inputs.skip_full_card_hashes }}" != "true" ]; then
+            if gh release download "catalog-latest" \
+              -p "full-card-hashes-cache.sqlite.gz" \
+              -D "${CACHE_DIR}" --clobber 2>/dev/null; then
+              gunzip -f "${CACHE_DIR}/full-card-hashes-cache.sqlite.gz"
+              echo "Restored full-card-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/full-card-hashes-cache.sqlite") bytes)"
+            else
+              echo "No existing full-card-hashes-cache.sqlite.gz on catalog-latest (non-fatal); starting fresh cache."
+            fi
           fi
 
       - name: Build & verify catalog snapshot
         run: |
           OUT_DIR="${{ github.workspace }}/catalog-out"
           CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
+          FULL_CACHE_FILE="${{ github.workspace }}/art-hash-cache/full-card-hashes-cache.sqlite"
           TOP_PAGES="${{ inputs.top_pages || '50' }}"
           CMDR_PAGES="${{ inputs.commander_pages || '15' }}"
           EXTRA_ARGS=""
@@ -102,6 +120,11 @@ jobs:
           else
             EXTRA_ARGS="${EXTRA_ARGS} --art-hash-cache ${CACHE_FILE}"
           fi
+          if [ "${{ inputs.skip_full_card_hashes }}" = "true" ]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --skip-full-card-hashes"
+          else
+            EXTRA_ARGS="${EXTRA_ARGS} --full-card-hash-cache ${FULL_CACHE_FILE}"
+          fi
 
           pnpm build:catalog -- \
             --out-dir "${OUT_DIR}" \
@@ -112,14 +135,15 @@ jobs:
             --production-checks \
             ${EXTRA_ARGS}
 
-      - name: Check compressed catalog footprint (<40 MB ceiling)
+      - name: Check compressed catalog footprint (<45 MB ceiling)
         run: |
           GZ_FILE="${{ github.workspace }}/catalog-out/catalog-v${{ steps.version.outputs.catalog_version }}.sqlite.gz"
           BYTES=$(stat -c%s "${GZ_FILE}")
           MB=$(awk "BEGIN { printf \"%.2f\", ${BYTES} / 1048576 }")
           echo "Compressed catalog size: ${MB} MB (${BYTES} bytes)"
-          if [ "${BYTES}" -gt 41943040 ]; then
-            echo "::error::Compressed catalog exceeded 40 MB hard ceiling (${MB} MB)"
+          # Base catalog (~35 MB) + full_card_hashes (~3.4 MB) ≈ 38.4 MB; 45 MB ceiling provides safe headroom
+          if [ "${BYTES}" -gt 47185920 ]; then
+            echo "::error::Compressed catalog exceeded 45 MB hard ceiling (${MB} MB)"
             exit 1
           fi
 
@@ -139,11 +163,17 @@ jobs:
           MANIFEST_FILE="${{ github.workspace }}/catalog-out/manifest.json"
           CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
           CACHE_GZ="${{ github.workspace }}/catalog-out/art-hashes-cache.sqlite.gz"
+          FULL_CACHE_FILE="${{ github.workspace }}/art-hash-cache/full-card-hashes-cache.sqlite"
+          FULL_CACHE_GZ="${{ github.workspace }}/catalog-out/full-card-hashes-cache.sqlite.gz"
 
           LATEST_ASSETS=("${MANIFEST_FILE}" "${GZ_FILE}")
           if [ -f "${CACHE_FILE}" ]; then
             gzip -9 -c "${CACHE_FILE}" > "${CACHE_GZ}"
             LATEST_ASSETS+=("${CACHE_GZ}")
+          fi
+          if [ -f "${FULL_CACHE_FILE}" ]; then
+            gzip -9 -c "${FULL_CACHE_FILE}" > "${FULL_CACHE_GZ}"
+            LATEST_ASSETS+=("${FULL_CACHE_GZ}")
           fi
 
           # Publish immutable versioned snapshot tag (do not displace app v* Latest release)
