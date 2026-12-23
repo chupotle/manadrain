@@ -10,7 +10,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import type { WatchedCommander, WatchlistStatus } from '@manadrain/core';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -23,17 +23,14 @@ import {
   View,
 } from 'react-native';
 import { CommanderPairBuilder } from '../../src/components/watchlist/CommanderPairBuilder';
-import {
-  ColorIdentityPips,
-  formatCompactCount,
-} from '../../src/components/common/SignalBadges';
+import { ColorIdentityPips } from '../../src/components/common/SignalBadges';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
   useWatchlistStore,
   type BatchAddCommandersResult,
 } from '../../src/store/watchlistStore';
 import { useTheme } from '../../src/theme';
-import { formatRelativeAge } from '../../src/utils';
+import { formatCompactCount, formatRelativeAge } from '../../src/utils';
 
 type EffectiveStatus = WatchlistStatus | 'syncing';
 

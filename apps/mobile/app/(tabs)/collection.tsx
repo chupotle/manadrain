@@ -16,8 +16,6 @@ import {
   type Printing,
   type TriageBucket,
 } from '@manadrain/core';
-import * as FileSystem from 'expo-file-system';
-import * as Sharing from 'expo-sharing';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -47,6 +45,7 @@ import {
   formatPriceCents,
   sanitizeFilenameSegment,
 } from '../../src/utils';
+import { shareCsvFile } from '../../src/utils/shareCsv';
 
 type FinishFilter = 'all' | Finish;
 type BucketFilter = 'all' | TriageBucket;
@@ -71,27 +70,11 @@ async function shareContainerCsv(
   format: 'manabox' | 'moxfield',
   csvContent: string,
 ): Promise<void> {
-  const baseDir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
-  const filename = `manadrain-${sanitizeFilenameSegment(containerName)}-${format}.csv`;
-  if (!baseDir) {
-    Alert.alert('Export Ready', `Generated ${filename} (${csvContent.length} bytes).`);
-    return;
-  }
-  const fileUri = `${baseDir}${filename}`;
-  await FileSystem.writeAsStringAsync(fileUri, csvContent, {
-    encoding: FileSystem.EncodingType.UTF8,
+  await shareCsvFile({
+    filename: `manadrain-${sanitizeFilenameSegment(containerName)}-${format}.csv`,
+    csvContent,
+    dialogTitle: `Export ${containerName} (${format === 'manabox' ? 'ManaBox' : 'Moxfield'} CSV)`,
   });
-
-  const canShare = await Sharing.isAvailableAsync();
-  if (canShare) {
-    await Sharing.shareAsync(fileUri, {
-      mimeType: 'text/csv',
-      UTI: 'public.comma-separated-values-text',
-      dialogTitle: `Export ${containerName} (${format === 'manabox' ? 'ManaBox' : 'Moxfield'} CSV)`,
-    });
-  } else {
-    Alert.alert('CSV Exported', `Saved ${filename} to:\n${fileUri}`);
-  }
 }
 
 export default function CollectionScreen() {
@@ -147,6 +130,7 @@ export default function CollectionScreen() {
   );
 
   // Compute valuations for all containers in the active pricing marketplace
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query SQLite prices when catalogVersion changes
   const valuationsByContainerId = useMemo<Record<number, ContainerValuationSummary>>(() => {
     const result: Record<number, ContainerValuationSummary> = {};
     const servicesReady = hasAppServices();
@@ -205,6 +189,7 @@ export default function CollectionScreen() {
 
   // Enrich entries of the currently opened container with catalog metadata, marketplace price,
   // global EDHREC stats, watchlist commander hits, and live multi-signal evaluation.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query SQLite and watchlist cache when ramStats or catalogVersion change
   const enrichedEntries = useMemo<EnrichedCollectionEntry[]>(() => {
     if (!openedContainer) return [];
     const rawEntries = entriesByContainer[openedContainer.id] ?? [];

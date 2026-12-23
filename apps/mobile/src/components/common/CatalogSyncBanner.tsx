@@ -6,7 +6,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
-import React, { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   Animated,
   Pressable,
@@ -22,7 +22,7 @@ import {
 } from '../../services/catalogSync';
 import { getAppServices, hasAppServices } from '../../store/serviceRegistry';
 import { useSettingsStore } from '../../store/settingsStore';
-import { colors, radius, spacing } from '../../theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
 import { formatMegabytes } from '../../utils';
 import { ManaDrainIcon } from './ManaDrainIcon';
 
@@ -104,6 +104,8 @@ function resolveVisualProgress(
 
 export function CatalogSyncBanner() {
   const insets = useSafeAreaInsets();
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
 
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const catalogSyncStage = useSettingsStore((s) => s.catalogSyncStage);
@@ -152,6 +154,7 @@ export function CatalogSyncBanner() {
     }).start();
   }, [showActive, activeStage, catalogDownloadProgress, progressAnim]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: restart auto-dismiss timer when completion message changes
   useEffect(() => {
     if (!showComplete) {
       return;
@@ -166,7 +169,7 @@ export function CatalogSyncBanner() {
     return null;
   }
 
-  const topOffset = insets.top + spacing.xs;
+  const topOffset = insets.top + tokens.space.xs;
 
   if (showComplete) {
     return (
@@ -177,7 +180,7 @@ export function CatalogSyncBanner() {
           accessibilityRole="button"
           accessibilityLabel={catalogSyncMessage ?? 'Catalog ready'}
         >
-          <Ionicons name="checkmark-circle" size={16} color={colors.pillGreen} />
+          <Ionicons name="checkmark-circle" size={16} color={scheme.signals.green.fg} />
           <Text style={styles.completePillText} numberOfLines={1}>
             {catalogSyncMessage}
           </Text>
@@ -191,7 +194,7 @@ export function CatalogSyncBanner() {
       <View style={[styles.wrapper, { top: topOffset }]} pointerEvents="box-none">
         <View style={[styles.card, styles.errorCard]}>
           <View style={styles.topRow}>
-            <Ionicons name="warning-outline" size={18} color={colors.danger} />
+            <Ionicons name="warning-outline" size={18} color={scheme.error} />
             <Text style={styles.errorText} numberOfLines={2}>
               {catalogSyncError}
             </Text>
@@ -207,7 +210,7 @@ export function CatalogSyncBanner() {
               }}
               accessibilityRole="button"
             >
-              <Ionicons name="refresh" size={13} color={colors.textInverse} />
+              <Ionicons name="refresh" size={13} color={scheme.onPrimary} />
               <Text style={styles.retryBtnText}>Retry</Text>
             </Pressable>
             <Pressable
@@ -283,125 +286,128 @@ export function CatalogSyncBanner() {
   );
 }
 
-const styles = StyleSheet.create({
-  wrapper: {
-    position: 'absolute',
-    left: spacing.md,
-    right: spacing.md,
-    zIndex: 100,
-    alignItems: 'center',
-  },
-  card: {
-    width: '100%',
-    backgroundColor: colors.overlayStrong,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    gap: spacing.sm,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.35,
-    shadowRadius: 8,
-    elevation: 8,
-  },
-  errorCard: {
-    borderColor: colors.danger,
-  },
-  syncRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  syncBody: {
-    flex: 1,
-    gap: spacing.sm,
-  },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  statusText: {
-    flex: 1,
-    fontSize: 12,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    color: colors.textPrimary,
-  },
-  skipBtn: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  skipBtnText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  progressTrack: {
-    height: 4,
-    width: '100%',
-    borderRadius: radius.pill,
-    backgroundColor: colors.border,
-    overflow: 'hidden',
-  },
-  progressFill: {
-    height: '100%',
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
-  },
-  errorText: {
-    flex: 1,
-    fontSize: 12,
-    fontWeight: '500',
-    color: colors.danger,
-    lineHeight: 16,
-  },
-  errorActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: spacing.sm,
-  },
-  retryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
-  },
-  retryBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textInverse,
-  },
-  completePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillGreenBg,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.25,
-    shadowRadius: 6,
-    elevation: 4,
-  },
-  completePillText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.pillGreen,
-  },
-  pressed: {
-    opacity: 0.78,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    wrapper: {
+      position: 'absolute',
+      left: tokens.space.md,
+      right: tokens.space.md,
+      zIndex: 100,
+      alignItems: 'center',
+    },
+    card: {
+      width: '100%',
+      backgroundColor: scheme.surfaceContainerHigh,
+      borderRadius: tokens.corner.lg,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm,
+      gap: tokens.space.sm,
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.25,
+      shadowRadius: 8,
+      elevation: 8,
+    },
+    errorCard: {
+      borderColor: scheme.error,
+      backgroundColor: scheme.errorContainer,
+    },
+    syncRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    syncBody: {
+      flex: 1,
+      gap: tokens.space.sm,
+    },
+    topRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    statusText: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '600',
+      fontVariant: ['tabular-nums'],
+      color: scheme.onSurface,
+    },
+    skipBtn: {
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 5,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    skipBtnText: {
+      fontSize: 11,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+    },
+    progressTrack: {
+      height: 4,
+      width: '100%',
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.outlineVariant,
+      overflow: 'hidden',
+    },
+    progressFill: {
+      height: '100%',
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+    },
+    errorText: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '500',
+      color: scheme.onErrorContainer,
+      lineHeight: 16,
+    },
+    errorActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'flex-end',
+      gap: tokens.space.sm,
+    },
+    retryBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 6,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+    },
+    retryBtnText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onPrimary,
+    },
+    completePill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 7,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.green.bg,
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 3 },
+      shadowOpacity: 0.2,
+      shadowRadius: 6,
+      elevation: 4,
+    },
+    completePillText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.signals.green.fg,
+    },
+    pressed: {
+      opacity: 0.78,
+    },
+  });
+}

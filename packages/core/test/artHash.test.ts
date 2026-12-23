@@ -29,11 +29,11 @@ import {
  * Wave B test suites. Native implementations MUST match these exact 64-char hex strings
  * with 0-bit Hamming difference.
  */
-export const GOLDEN_VECTOR_1_YCBCR_HEX =
+const GOLDEN_VECTOR_1_YCBCR_HEX =
   '99542e296c5770770080404020100808000001071f7ffffffefcf8f0f0e0c080';
-export const GOLDEN_VECTOR_2_RGBA_COLOR_HEX =
+const GOLDEN_VECTOR_2_RGBA_COLOR_HEX =
   'd0555b6c2912cf1fb8bddcf861679b3cdcecc043838f9d7ef0f070311f1f1f2f';
-export const GOLDEN_VECTOR_3_RGBA_MONO_HEX =
+const GOLDEN_VECTOR_3_RGBA_MONO_HEX =
   '245a5b5a5ada4ada404040404040404000000000000000000000000000000000';
 
 function makeVector1YCbCr() {

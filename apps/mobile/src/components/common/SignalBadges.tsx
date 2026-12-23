@@ -18,7 +18,6 @@ import type {
   PricingProvider,
   TriageBucket,
 } from '@manadrain/core';
-import React from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useTheme } from '../../theme';
 import {

@@ -9,6 +9,9 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
+    "lint": "biome lint packages apps/mobile/app apps/mobile/src apps/mobile/test scripts",
+    "format:check": "biome format packages apps/mobile/app apps/mobile/src apps/mobile/test scripts",
+    "format": "biome format --write packages apps/mobile/app apps/mobile/src apps/mobile/test scripts",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @manadrain/core build && pnpm -r test",
     "build": "pnpm -r build",
@@ -16,6 +19,7 @@
     "bench:sqlite": "pnpm --filter @manadrain/catalog-builder exec tsx ../../scripts/bench-sqlite.ts"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "typescript": "^5.8.2"
   }
 }

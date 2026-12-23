@@ -57,7 +57,10 @@ describe('CrashLogger', () => {
       flushDebounceMs: 0,
       logDirectory: null,
       nativeDiagnostics: null,
-      now: () => new Date((tick += 1000)),
+      now: () => {
+        tick += 1000;
+        return new Date(tick);
+      },
     });
 
     for (let i = 1; i <= 12; i += 1) {
@@ -375,7 +378,7 @@ describe('CrashLogger', () => {
     const report = await logger.buildDiagnosticsReport();
 
     // No NUL or C0/DEL control characters (other than \t, \n, \r) remain anywhere
-    // eslint-disable-next-line no-control-regex
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: verifying C0/DEL control characters are stripped
     expect(report.reportText).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/);
     // Subsequent sections after the binary-tainted exit reason remain completely intact
     expect(report.reportText).toContain('=== PROCESS EXIT REASONS ===');

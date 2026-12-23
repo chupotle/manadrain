@@ -16,7 +16,7 @@ import type {
   PricingProvider,
   ScryfallLiveCard,
 } from '@manadrain/core';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -37,12 +37,12 @@ import {
   CommanderHitPills,
   EdhrecPill,
   OwnershipPill,
-  PROVIDER_DISPLAY_NAMES,
-  PROVIDER_SHORT_LABELS,
-  formatPriceCents,
 } from '../../src/components/common/SignalBadges';
 import type { CardSearchResult } from '../../src/db/catalogQueries';
-import type { OwnershipSummary } from '../../src/db/userRepository';
+import {
+  EMPTY_OWNERSHIP,
+  type OwnershipSummary,
+} from '../../src/db/userRepository';
 import { useCollectionStore } from '../../src/store/collectionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
@@ -51,6 +51,11 @@ import {
 } from '../../src/store/settingsStore';
 import { useWatchlistStore } from '../../src/store/watchlistStore';
 import { useTheme } from '../../src/theme';
+import {
+  PROVIDER_DISPLAY_NAMES,
+  PROVIDER_SHORT_LABELS,
+  formatPriceCents,
+} from '../../src/utils';
 
 const QUICK_SEARCH_SAMPLES = [
   'Sol Ring',
@@ -69,12 +74,6 @@ interface EnrichedSearchRow {
   ownership: OwnershipSummary;
   liveCard?: ScryfallLiveCard;
 }
-
-const EMPTY_OWNERSHIP: OwnershipSummary = {
-  ownedQty: 0,
-  wishlistQty: 0,
-  deckCount: 0,
-};
 
 function nowMs(): number {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {

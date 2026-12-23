@@ -227,8 +227,7 @@ export function parseCollectorStrip(bottomText: string): CollectorStripResult | 
   // 2d. If we already have a setCode+language pair, also allow a plain 1–4 digit collector number
   if (!collectorNorm && setCode) {
     const plainNumRegex = /(?:^|[\s·•\-|])(\d{1,4})(?=$|[\s·•\-|])/g;
-    let m: RegExpExecArray | null;
-    while ((m = plainNumRegex.exec(cleaned)) !== null) {
+    for (let m = plainNumRegex.exec(cleaned); m !== null; m = plainNumRegex.exec(cleaned)) {
       const rawNum = m[1]!;
       if (isLikelyCopyrightYear(rawNum)) continue;
       const norm = normalizeCollectorNumber(rawNum);

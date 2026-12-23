@@ -27,7 +27,7 @@ import {
   View,
 } from 'react-native';
 import type { UpdateCollectionEntryPatch } from '../../db/userRepository';
-import { colors, radius, spacing, typography } from '../../theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
 import {
   PROVIDER_SHORT_LABELS,
   formatPriceCents as formatCurrencyCents,
@@ -93,6 +93,9 @@ export function CollectionEntryEditor({
   onSave,
   onDelete,
 }: CollectionEntryEditorProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const [quantity, setQuantity] = useState(1);
   const [finish, setFinish] = useState<Finish>('nonfoil');
   const [condition, setCondition] = useState<CardCondition>('NM');
@@ -206,7 +209,7 @@ export function CollectionEntryEditor({
               style={styles.closeBtn}
               accessibilityLabel="Close editor"
             >
-              <Ionicons name="close" size={20} color={colors.textSecondary} />
+              <Ionicons name="close" size={20} color={scheme.onSurfaceVariant} />
             </Pressable>
           </View>
 
@@ -222,7 +225,7 @@ export function CollectionEntryEditor({
             </View>
             <View style={styles.priceBannerRight}>
               <Text style={styles.priceBannerLabel}>Line Total ({quantity}×)</Text>
-              <Text style={[styles.priceBannerValue, { color: colors.pillGold }]}>
+              <Text style={[styles.priceBannerValue, { color: scheme.signals.gold.fg }]}>
                 {formatPrice(lineTotalCents, livePrice.currency)}
               </Text>
             </View>
@@ -243,7 +246,7 @@ export function CollectionEntryEditor({
                   disabled={quantity <= 1}
                   accessibilityLabel="Decrease quantity"
                 >
-                  <Ionicons name="remove" size={20} color={colors.textPrimary} />
+                  <Ionicons name="remove" size={20} color={scheme.onSurface} />
                 </Pressable>
                 <View style={styles.qtyValueBox}>
                   <Text style={styles.qtyValueText}>{quantity}</Text>
@@ -253,7 +256,7 @@ export function CollectionEntryEditor({
                   style={styles.qtyBtn}
                   accessibilityLabel="Increase quantity"
                 >
-                  <Ionicons name="add" size={20} color={colors.textPrimary} />
+                  <Ionicons name="add" size={20} color={scheme.onSurface} />
                 </Pressable>
                 <Pressable
                   onPress={() => setQuantity((q) => q + 4)}
@@ -347,7 +350,7 @@ export function CollectionEntryEditor({
                 value={language}
                 onChangeText={setLanguage}
                 placeholder="ISO code (e.g. en, ja, de)"
-                placeholderTextColor={colors.textMuted}
+                placeholderTextColor={scheme.onSurfaceVariant}
                 autoCapitalize="none"
                 style={styles.input}
               />
@@ -361,7 +364,7 @@ export function CollectionEntryEditor({
                   value={purchasePriceText}
                   onChangeText={setPurchasePriceText}
                   placeholder="0.00"
-                  placeholderTextColor={colors.textMuted}
+                  placeholderTextColor={scheme.onSurfaceVariant}
                   keyboardType="decimal-pad"
                   style={[styles.input, styles.priceTextInput]}
                 />
@@ -403,8 +406,8 @@ export function CollectionEntryEditor({
                 <Switch
                   value={isMisprint}
                   onValueChange={setIsMisprint}
-                  trackColor={{ false: colors.border, true: colors.accent }}
-                  thumbColor={colors.textPrimary}
+                  trackColor={{ false: scheme.outlineVariant, true: scheme.primary }}
+                  thumbColor={scheme.onSurface}
                 />
               </View>
               <View style={styles.toggleRow}>
@@ -415,8 +418,8 @@ export function CollectionEntryEditor({
                 <Switch
                   value={isAltered}
                   onValueChange={setIsAltered}
-                  trackColor={{ false: colors.border, true: colors.accent }}
-                  thumbColor={colors.textPrimary}
+                  trackColor={{ false: scheme.outlineVariant, true: scheme.primary }}
+                  thumbColor={scheme.onSurface}
                 />
               </View>
             </View>
@@ -428,7 +431,7 @@ export function CollectionEntryEditor({
                 value={notes}
                 onChangeText={setNotes}
                 placeholder="Binder page, sleeve color, trade notes..."
-                placeholderTextColor={colors.textMuted}
+                placeholderTextColor={scheme.onSurfaceVariant}
                 multiline
                 numberOfLines={3}
                 textAlignVertical="top"
@@ -461,12 +464,12 @@ export function CollectionEntryEditor({
                                 : 'layers-outline'
                           }
                           size={15}
-                          color={selected ? colors.accent : colors.textSecondary}
+                          color={selected ? scheme.primary : scheme.onSurfaceVariant}
                         />
                         <Text
                           style={[
                             styles.containerOptionName,
-                            selected && { color: colors.textPrimary },
+                            selected && { color: scheme.onPrimaryContainer },
                           ]}
                           numberOfLines={1}
                         >
@@ -478,7 +481,7 @@ export function CollectionEntryEditor({
                           {c.type === 'list' ? 'LIST · NOT OWNED' : c.type.toUpperCase()}
                         </Text>
                         {selected && (
-                          <Ionicons name="checkmark-circle" size={16} color={colors.accent} />
+                          <Ionicons name="checkmark-circle" size={16} color={scheme.primary} />
                         )}
                       </View>
                     </Pressable>
@@ -496,7 +499,7 @@ export function CollectionEntryEditor({
               accessibilityRole="button"
               accessibilityLabel="Delete entry"
             >
-              <Ionicons name="trash-outline" size={18} color={colors.danger} />
+              <Ionicons name="trash-outline" size={18} color={scheme.error} />
               <Text style={styles.deleteBtnText}>Delete</Text>
             </Pressable>
 
@@ -506,7 +509,7 @@ export function CollectionEntryEditor({
               accessibilityRole="button"
               accessibilityLabel="Save changes"
             >
-              <Ionicons name="checkmark" size={18} color={colors.textInverse} />
+              <Ionicons name="checkmark" size={18} color={scheme.onPrimary} />
               <Text style={styles.saveBtnText}>Save Changes</Text>
             </Pressable>
           </View>
@@ -516,343 +519,349 @@ export function CollectionEntryEditor({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: colors.overlay,
-    justifyContent: 'flex-end',
-  },
-  sheet: {
-    maxHeight: '90%',
-    backgroundColor: colors.surface,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    borderTopWidth: 1,
-    borderColor: colors.borderStrong,
-    overflow: 'hidden',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.lg,
-    paddingBottom: spacing.md,
-    borderBottomWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.md,
-  },
-  headerTitleBlock: {
-    flex: 1,
-    gap: 2,
-  },
-  cardTitle: {
-    ...typography.heading,
-    fontSize: 18,
-  },
-  cardSubtitle: {
-    ...typography.caption,
-  },
-  closeBtn: {
-    padding: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-  },
-  priceBanner: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm + 2,
-    backgroundColor: colors.bg,
-    borderBottomWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  priceBannerRight: {
-    alignItems: 'flex-end',
-  },
-  priceBannerLabel: {
-    ...typography.micro,
-    textTransform: 'uppercase',
-  },
-  priceBannerValue: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: colors.pillGreen,
-    fontVariant: ['tabular-nums'],
-  },
-  scrollBody: {
-    flexGrow: 0,
-  },
-  scrollContent: {
-    padding: spacing.lg,
-    gap: spacing.lg,
-  },
-  section: {
-    gap: spacing.sm,
-  },
-  sectionLabelRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  sectionLabel: {
-    ...typography.micro,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  sectionHint: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  qtyRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  qtyBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  qtyBtnDisabled: {
-    opacity: 0.4,
-  },
-  qtyValueBox: {
-    minWidth: 64,
-    height: 44,
-    borderRadius: radius.md,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: spacing.md,
-  },
-  qtyValueText: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  qtyQuickBtn: {
-    height: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.md,
-    backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  qtyQuickText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  chipRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  chipWrapRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs + 2,
-  },
-  flexChip: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 2,
-  },
-  pillChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  chipSelected: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  chipDimmed: {
-    opacity: 0.55,
-  },
-  chipText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  chipTextSelected: {
-    color: colors.accent,
-  },
-  unprintedNote: {
-    fontSize: 10,
-    color: colors.textMuted,
-  },
-  input: {
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    fontSize: 15,
-    color: colors.textPrimary,
-  },
-  priceInputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  priceTextInput: {
-    flex: 1,
-  },
-  currencyToggle: {
-    flexDirection: 'row',
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    padding: 3,
-  },
-  currencyOption: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm - 1,
-    borderRadius: radius.sm,
-  },
-  currencyOptionSelected: {
-    backgroundColor: colors.accent,
-  },
-  currencyOptionText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  currencyOptionTextSelected: {
-    color: colors.textInverse,
-  },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  toggleLabelBlock: {
-    flex: 1,
-    gap: 2,
-  },
-  toggleTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  toggleSubtitle: {
-    fontSize: 12,
-    color: colors.textMuted,
-  },
-  notesInput: {
-    minHeight: 76,
-  },
-  containerList: {
-    gap: spacing.xs + 2,
-  },
-  containerOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  containerOptionSelected: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentMuted,
-  },
-  containerOptionLeft: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  containerOptionName: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.textSecondary,
-    flexShrink: 1,
-  },
-  containerOptionRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
-  },
-  containerTypeTag: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: colors.textMuted,
-  },
-  footer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    borderTopWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-    gap: spacing.md,
-  },
-  deleteBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md - 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
-  },
-  deleteBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.danger,
-  },
-  saveBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: spacing.md - 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.accent,
-  },
-  saveBtnText: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: scheme.backdrop,
+      justifyContent: 'flex-end',
+    },
+    sheet: {
+      maxHeight: '90%',
+      backgroundColor: scheme.surfaceContainerLow,
+      borderTopLeftRadius: tokens.corner.xl,
+      borderTopRightRadius: tokens.corner.xl,
+      borderTopWidth: 1,
+      borderColor: scheme.outlineVariant,
+      overflow: 'hidden',
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingTop: tokens.space.lg,
+      paddingBottom: tokens.space.md,
+      borderBottomWidth: 1,
+      borderColor: scheme.outlineVariant,
+      gap: tokens.space.md,
+    },
+    headerTitleBlock: {
+      flex: 1,
+      gap: 2,
+    },
+    cardTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+      fontSize: 18,
+    },
+    cardSubtitle: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    closeBtn: {
+      padding: 6,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+    },
+    priceBanner: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.sm + 2,
+      backgroundColor: scheme.surface,
+      borderBottomWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    priceBannerRight: {
+      alignItems: 'flex-end',
+    },
+    priceBannerLabel: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+      textTransform: 'uppercase',
+    },
+    priceBannerValue: {
+      fontSize: 16,
+      fontWeight: '700',
+      color: scheme.signals.green.fg,
+      fontVariant: ['tabular-nums'],
+    },
+    scrollBody: {
+      flexGrow: 0,
+    },
+    scrollContent: {
+      padding: tokens.space.lg,
+      gap: tokens.space.lg,
+    },
+    section: {
+      gap: tokens.space.sm,
+    },
+    sectionLabelRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+    },
+    sectionLabel: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+      textTransform: 'uppercase',
+      letterSpacing: 0.5,
+    },
+    sectionHint: {
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+    },
+    qtyRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    qtyBtn: {
+      width: 44,
+      height: 44,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    qtyBtnDisabled: {
+      opacity: 0.4,
+    },
+    qtyValueBox: {
+      minWidth: 64,
+      height: 44,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surface,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: tokens.space.md,
+    },
+    qtyValueText: {
+      fontSize: 18,
+      fontWeight: '700',
+      color: scheme.onSurface,
+      fontVariant: ['tabular-nums'],
+    },
+    qtyQuickBtn: {
+      height: 44,
+      paddingHorizontal: tokens.space.md,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.primaryContainer,
+      borderWidth: 1,
+      borderColor: scheme.primary,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    qtyQuickText: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: scheme.onPrimaryContainer,
+    },
+    chipRow: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+    },
+    chipWrapRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: tokens.space.xs + 2,
+    },
+    flexChip: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: tokens.space.sm + 2,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      gap: 2,
+    },
+    pillChip: {
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    chipSelected: {
+      backgroundColor: scheme.primaryContainer,
+      borderColor: scheme.primary,
+    },
+    chipDimmed: {
+      opacity: 0.55,
+    },
+    chipText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+    },
+    chipTextSelected: {
+      color: scheme.onPrimaryContainer,
+    },
+    unprintedNote: {
+      fontSize: 10,
+      color: scheme.onSurfaceVariant,
+    },
+    input: {
+      backgroundColor: scheme.surface,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm + 2,
+      fontSize: 15,
+      color: scheme.onSurface,
+    },
+    priceInputRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    priceTextInput: {
+      flex: 1,
+    },
+    currencyToggle: {
+      flexDirection: 'row',
+      backgroundColor: scheme.surface,
+      borderRadius: tokens.corner.md,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      padding: 3,
+    },
+    currencyOption: {
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm - 1,
+      borderRadius: tokens.corner.sm,
+    },
+    currencyOptionSelected: {
+      backgroundColor: scheme.primary,
+    },
+    currencyOptionText: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+    },
+    currencyOptionTextSelected: {
+      color: scheme.onPrimary,
+    },
+    toggleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm + 2,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    toggleLabelBlock: {
+      flex: 1,
+      gap: 2,
+    },
+    toggleTitle: {
+      fontSize: 14,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    toggleSubtitle: {
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+    },
+    notesInput: {
+      minHeight: 76,
+    },
+    containerList: {
+      gap: tokens.space.xs + 2,
+    },
+    containerOption: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm + 2,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      gap: tokens.space.sm,
+    },
+    containerOptionSelected: {
+      borderColor: scheme.primary,
+      backgroundColor: scheme.primaryContainer,
+    },
+    containerOptionLeft: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    containerOptionName: {
+      fontSize: 14,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+      flexShrink: 1,
+    },
+    containerOptionRight: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs + 2,
+    },
+    containerTypeTag: {
+      fontSize: 10,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+    },
+    footer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.md,
+      borderTopWidth: 1,
+      borderColor: scheme.outlineVariant,
+      backgroundColor: scheme.surfaceContainerLow,
+      gap: tokens.space.md,
+    },
+    deleteBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.md - 2,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.errorContainer,
+      borderWidth: 1,
+      borderColor: scheme.error,
+    },
+    deleteBtnText: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: scheme.onErrorContainer,
+    },
+    saveBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      paddingVertical: tokens.space.md - 2,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.primary,
+    },
+    saveBtnText: {
+      fontSize: 15,
+      fontWeight: '700',
+      color: scheme.onPrimary,
+    },
+  });
+}

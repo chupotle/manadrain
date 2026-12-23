@@ -15,9 +15,8 @@ import {
   slugifyEdhrecName,
   type CommanderFilterVariant,
   type PairRole,
-  type ScryfallLiveCard,
 } from '@manadrain/core';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -38,7 +37,8 @@ import {
   useWatchlistStore,
   type BatchAddCommandersResult,
 } from '../../store/watchlistStore';
-import { colors, radius, spacing, typography } from '../../theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
+import { formatCompactCount } from '../../utils';
 import {
   EMPTY_COMMANDER_SELECTION,
   addCommanderSelection,
@@ -55,7 +55,18 @@ import {
   type CommanderPickerSelectionState,
   type PendingCommanderItem,
 } from '../../watchlist/commanderPickerSelection';
-import { ColorIdentityPips, formatCompactCount } from '../common/SignalBadges';
+import { ColorIdentityPips } from '../common/SignalBadges';
+import {
+  FILTER_VARIANTS,
+  PAIR_ROLE_LABELS,
+  describePairRule,
+  getCompatiblePartnerRoles,
+  getPrimaryRolesForPreset,
+  mapLiveCommanderCandidate,
+  type BuilderMode,
+  type PairFilterPreset,
+} from './commanderPairHelpers';
+import { PairSlotsPanel } from './PairSlotsPanel';
 
 export interface CommanderPairBuilderProps {
   visible: boolean;
@@ -64,97 +75,7 @@ export interface CommanderPairBuilderProps {
   onAddedBatch?: (result: BatchAddCommandersResult) => void;
 }
 
-type BuilderMode = 'solo' | 'pair';
-type PairFilterPreset = 'all_pairable' | 'partner' | 'background' | 'doctor';
-
-const PAIR_ROLE_LABELS: Record<PairRole, string> = {
-  none: 'Solo',
-  partner: 'Partner',
-  choose_background: 'Choose a Background',
-  background: 'Background',
-  doctor: 'Doctor',
-  doctors_companion: "Doctor's Companion",
-};
-
-const FILTER_VARIANTS: readonly { value: CommanderFilterVariant; label: string }[] = [
-  { value: 'default', label: 'All Decks' },
-  { value: 'budget', label: 'Budget' },
-  { value: 'expensive', label: 'Expensive' },
-];
-
-const PAIR_PRESETS: readonly { value: PairFilterPreset; label: string }[] = [
-  { value: 'all_pairable', label: 'All Pairable' },
-  { value: 'partner', label: 'Partner' },
-  { value: 'background', label: 'Background' },
-  { value: 'doctor', label: 'Doctor' },
-];
-
-function getCompatiblePartnerRoles(primaryRole: PairRole): PairRole[] | undefined {
-  switch (primaryRole) {
-    case 'choose_background':
-      return ['background'];
-    case 'background':
-      return ['choose_background'];
-    case 'doctor':
-      return ['doctors_companion'];
-    case 'doctors_companion':
-      return ['doctor'];
-    case 'partner':
-      return ['partner'];
-    case 'none':
-    default:
-      // Allow Partner With / Friends Forever / custom pairing without locking user out
-      return undefined;
-  }
-}
-
-function getPrimaryRolesForPreset(preset: PairFilterPreset): PairRole[] | undefined {
-  switch (preset) {
-    case 'partner':
-      return ['partner'];
-    case 'background':
-      return ['choose_background', 'background'];
-    case 'doctor':
-      return ['doctor', 'doctors_companion'];
-    case 'all_pairable':
-    default:
-      return ['partner', 'choose_background', 'background', 'doctor', 'doctors_companion'];
-  }
-}
-
-function describePairRule(primaryRole: PairRole, partnerRole: PairRole): string {
-  if (
-    (primaryRole === 'choose_background' && partnerRole === 'background') ||
-    (primaryRole === 'background' && partnerRole === 'choose_background')
-  ) {
-    return 'Creature + Background (creature-first slug)';
-  }
-  if (
-    (primaryRole === 'doctor' && partnerRole === 'doctors_companion') ||
-    (primaryRole === 'doctors_companion' && partnerRole === 'doctor')
-  ) {
-    return "Doctor + Companion (Doctor-first slug)";
-  }
-  return 'Partner Pair (alphabetical slug)';
-}
-
 const LIVE_COMMANDER_DEBOUNCE_MS = 300;
-
-function mapLiveCommanderCandidate(
-  live: ScryfallLiveCard,
-): CommanderCatalogCandidate {
-  return {
-    slug: live.oracleCard.edhrecSlug,
-    displayName: live.oracleCard.name,
-    oracleId: live.oracleCard.oracleId,
-    partnerOracleId: null,
-    colorIdentity: live.oracleCard.colorIdentity,
-    rank: live.oracleCard.edhrecRank,
-    numDecks: null,
-    pairRole: live.oracleCard.pairRole,
-    source: 'oracle_fallback',
-  };
-}
 
 export function CommanderPairBuilder({
   visible,
@@ -162,6 +83,9 @@ export function CommanderPairBuilder({
   onAdded,
   onAddedBatch,
 }: CommanderPairBuilderProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const lookupMode = useSettingsStore((s) => s.lookupMode);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const watchedCommanders = useWatchlistStore((s) => s.commanders);
@@ -522,7 +446,7 @@ export function CommanderPairBuilder({
 
           {alreadyWatchlisted ? (
             <View style={styles.watchlistedBadge}>
-              <Ionicons name="checkmark-done" size={12} color={colors.pillGreen} />
+              <Ionicons name="checkmark-done" size={12} color={scheme.signals.green.fg} />
               <Text style={styles.watchlistedBadgeText}>In Watchlist</Text>
             </View>
           ) : (
@@ -533,7 +457,7 @@ export function CommanderPairBuilder({
               ]}
             >
               {isSelected ? (
-                <Ionicons name="checkmark" size={15} color={colors.textInverse} />
+                <Ionicons name="checkmark" size={15} color={scheme.onPrimary} />
               ) : null}
             </View>
           )}
@@ -581,7 +505,7 @@ export function CommanderPairBuilder({
         <Ionicons
           name={isPairSelected ? 'checkmark-circle' : 'add-circle-outline'}
           size={20}
-          color={isPairSelected ? colors.accent : colors.textMuted}
+          color={isPairSelected ? scheme.primary : scheme.onSurfaceVariant}
         />
       </Pressable>
     );
@@ -598,7 +522,7 @@ export function CommanderPairBuilder({
         {/* Header */}
         <View style={styles.header}>
           <View style={styles.headerTitleWrap}>
-            <Text style={typography.heading}>Add Commanders</Text>
+            <Text style={styles.heading}>Add Commanders</Text>
             <Text style={styles.subtitle}>
               Select one or more commanders to preload EDHREC synergy
             </Text>
@@ -609,7 +533,7 @@ export function CommanderPairBuilder({
             disabled={submitting}
             accessibilityLabel="Close commander builder"
           >
-            <Ionicons name="close" size={22} color={colors.textPrimary} />
+            <Ionicons name="close" size={22} color={scheme.onSurface} />
           </Pressable>
         </View>
 
@@ -645,114 +569,36 @@ export function CommanderPairBuilder({
 
         {/* Pair slots / Role helper */}
         {mode === 'pair' ? (
-          <View style={styles.pairSlotCard}>
-            <View style={styles.pairSlotRow}>
-              <Pressable
-                style={[
-                  styles.pairSlot,
-                  !pairPrimary && styles.pairSlotActive,
-                ]}
-                onPress={() => {
-                  setPairPrimary(null);
-                  setPairPartner(null);
-                  setQuery('');
-                  setAllowAnyPartner(false);
-                }}
-              >
-                <Text style={styles.pairSlotLabel}>1. Primary</Text>
-                <Text style={styles.pairSlotValue} numberOfLines={1}>
-                  {pairPrimary ? pairPrimary.displayName : 'Select commander…'}
-                </Text>
-                {pairPrimary && pairPrimary.pairRole !== 'none' ? (
-                  <Text style={styles.pairSlotRole}>
-                    {PAIR_ROLE_LABELS[pairPrimary.pairRole]}
-                  </Text>
-                ) : null}
-              </Pressable>
-
-              <Ionicons name="link-outline" size={18} color={colors.accent} />
-
-              <Pressable
-                style={[
-                  styles.pairSlot,
-                  selectingPartnerStep && styles.pairSlotActive,
-                ]}
-                onPress={() => {
-                  if (pairPrimary) {
-                    setPairPartner(null);
-                    setQuery('');
-                  }
-                }}
-              >
-                <Text style={styles.pairSlotLabel}>
-                  2.{' '}
-                  {pairPrimary?.pairRole === 'choose_background'
-                    ? 'Background'
-                    : pairPrimary?.pairRole === 'doctor'
-                      ? 'Companion'
-                      : 'Partner'}
-                </Text>
-                <Text style={styles.pairSlotValue} numberOfLines={1}>
-                  {pairPartner ? pairPartner.displayName : 'Select partner…'}
-                </Text>
-                {pairPartner && pairPartner.pairRole !== 'none' ? (
-                  <Text style={styles.pairSlotRole}>
-                    {PAIR_ROLE_LABELS[pairPartner.pairRole]}
-                  </Text>
-                ) : null}
-              </Pressable>
-            </View>
-
-            {/* Pair role filter chips */}
-            {!selectingPartnerStep ? (
-              <View style={styles.chipRow}>
-                {PAIR_PRESETS.map((p) => {
-                  const active = !allowAnyPartner && pairPreset === p.value;
-                  return (
-                    <Pressable
-                      key={p.value}
-                      style={[styles.filterChip, active && styles.filterChipActive]}
-                      onPress={() => {
-                        setAllowAnyPartner(false);
-                        setPairPreset(p.value);
-                      }}
-                    >
-                      <Text
-                        style={[
-                          styles.filterChipText,
-                          active && styles.filterChipTextActive,
-                        ]}
-                      >
-                        {p.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : (
-              <View style={styles.partnerHintRow}>
-                <Text style={styles.partnerHintText} numberOfLines={1}>
-                  {allowAnyPartner
-                    ? 'Showing all legal commanders'
-                    : `Auto-filtered for ${
-                        activePairRoles
-                          ?.map((r) => PAIR_ROLE_LABELS[r])
-                          .join(' / ') ?? 'all commanders'
-                      }`}
-                </Text>
-                <Pressable onPress={() => setAllowAnyPartner((v) => !v)}>
-                  <Text style={styles.partnerHintToggle}>
-                    {allowAnyPartner ? 'Auto-filter' : 'Show all'}
-                  </Text>
-                </Pressable>
-              </View>
-            )}
-          </View>
+          <PairSlotsPanel
+            pairPrimary={pairPrimary}
+            pairPartner={pairPartner}
+            selectingPartnerStep={selectingPartnerStep}
+            pairPreset={pairPreset}
+            allowAnyPartner={allowAnyPartner}
+            activePairRoles={activePairRoles}
+            onResetPrimary={() => {
+              setPairPrimary(null);
+              setPairPartner(null);
+              setQuery('');
+              setAllowAnyPartner(false);
+            }}
+            onResetPartner={() => {
+              if (pairPrimary) {
+                setPairPartner(null);
+                setQuery('');
+              }
+            }}
+            onSelectPreset={(preset) => {
+              setAllowAnyPartner(false);
+              setPairPreset(preset);
+            }}
+            onToggleAllowAnyPartner={() => setAllowAnyPartner((v) => !v)}
+          />
         ) : null}
 
         {/* Search Input */}
         <View style={styles.searchWrap}>
-          <Ionicons name="search" size={18} color={colors.textMuted} />
+          <Ionicons name="search" size={18} color={scheme.onSurfaceVariant} />
           <TextInput
             style={styles.searchInput}
             value={query}
@@ -768,18 +614,18 @@ export function CommanderPairBuilder({
                   }...`
                 : 'Search commanders (e.g. Yuriko, Atraxa, Karlach)...'
             }
-            placeholderTextColor={colors.textMuted}
+            placeholderTextColor={scheme.onSurfaceVariant}
             autoCorrect={false}
             autoCapitalize="none"
           />
           {liveLoading ? (
-            <ActivityIndicator size="small" color={colors.pillCyan} />
+            <ActivityIndicator size="small" color={scheme.signals.commander.fg} />
           ) : query.length > 0 ? (
             <Pressable
               onPress={() => setQuery('')}
               accessibilityLabel="Clear search query"
             >
-              <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+              <Ionicons name="close-circle" size={18} color={scheme.onSurfaceVariant} />
             </Pressable>
           ) : null}
         </View>
@@ -807,7 +653,7 @@ export function CommanderPairBuilder({
                   <Text style={styles.selectedChipText} numberOfLines={1}>
                     {item.displayName}
                   </Text>
-                  <Ionicons name="close" size={14} color={colors.accent} />
+                  <Ionicons name="close" size={14} color={scheme.onPrimaryContainer} />
                 </Pressable>
               ))}
             </ScrollView>
@@ -826,20 +672,20 @@ export function CommanderPairBuilder({
             <View style={styles.emptyWrap}>
               {liveLoading ? (
                 <>
-                  <ActivityIndicator size="small" color={colors.pillCyan} />
-                  <Text style={typography.caption}>
+                  <ActivityIndicator size="small" color={scheme.signals.commander.fg} />
+                  <Text style={styles.caption}>
                     Searching live Scryfall commanders...
                   </Text>
                 </>
               ) : liveError ? (
                 <>
-                  <Text style={typography.caption}>{liveError}</Text>
+                  <Text style={styles.caption}>{liveError}</Text>
                   {query.trim().length > 1 ? (
                     <Pressable
                       onPress={handleQuickAddByManualName}
                       style={styles.manualBtn}
                     >
-                      <Ionicons name="add" size={16} color={colors.accent} />
+                      <Ionicons name="add" size={16} color={scheme.onPrimaryContainer} />
                       <Text style={styles.manualBtnText}>
                         Select "{query.trim()}" ({slugifyEdhrecName(query.trim())})
                       </Text>
@@ -848,7 +694,7 @@ export function CommanderPairBuilder({
                 </>
               ) : (
                 <>
-                  <Text style={typography.caption}>
+                  <Text style={styles.caption}>
                     {useLive
                       ? 'No matching commanders found on Scryfall.'
                       : 'No matching commanders in local catalog.'}
@@ -858,7 +704,7 @@ export function CommanderPairBuilder({
                       onPress={handleQuickAddByManualName}
                       style={styles.manualBtn}
                     >
-                      <Ionicons name="add" size={16} color={colors.accent} />
+                      <Ionicons name="add" size={16} color={scheme.onPrimaryContainer} />
                       <Text style={styles.manualBtnText}>
                         Select "{query.trim()}" ({slugifyEdhrecName(query.trim())})
                       </Text>
@@ -884,12 +730,12 @@ export function CommanderPairBuilder({
                 </Text>
                 {stagedPairPreview.inWatchlist ? (
                   <View style={styles.watchlistedBadge}>
-                    <Ionicons name="checkmark-done" size={12} color={colors.pillGreen} />
+                    <Ionicons name="checkmark-done" size={12} color={scheme.signals.green.fg} />
                     <Text style={styles.watchlistedBadgeText}>In Watchlist</Text>
                   </View>
                 ) : stagedPairPreview.alreadyQueued ? (
                   <View style={styles.queuedBadge}>
-                    <Ionicons name="checkmark" size={12} color={colors.accent} />
+                    <Ionicons name="checkmark" size={12} color={scheme.onPrimaryContainer} />
                     <Text style={styles.queuedBadgeText}>Queued</Text>
                   </View>
                 ) : (
@@ -935,7 +781,7 @@ export function CommanderPairBuilder({
 
           {errorMsg ? (
             <View style={styles.errorBanner}>
-              <Ionicons name="warning-outline" size={16} color={colors.danger} />
+              <Ionicons name="warning-outline" size={16} color={scheme.error} />
               <Text style={styles.errorText}>{errorMsg}</Text>
             </View>
           ) : null}
@@ -967,7 +813,7 @@ export function CommanderPairBuilder({
             >
               {submitting ? (
                 <>
-                  <ActivityIndicator size="small" color={colors.textInverse} />
+                  <ActivityIndicator size="small" color={scheme.onPrimary} />
                   <Text style={styles.submitBtnText}>Adding...</Text>
                 </>
               ) : (
@@ -979,7 +825,7 @@ export function CommanderPairBuilder({
                         : 'cloud-download-outline'
                     }
                     size={18}
-                    color={colors.textInverse}
+                    color={scheme.onPrimary}
                   />
                   <Text style={styles.submitBtnText}>{ctaLabel}</Text>
                 </>
@@ -992,452 +838,377 @@ export function CommanderPairBuilder({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.bg,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-  },
-  headerTitleWrap: {
-    flex: 1,
-    gap: 2,
-  },
-  subtitle: {
-    ...typography.caption,
-    fontSize: 12,
-  },
-  closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modeBar: {
-    flexDirection: 'row',
-    marginHorizontal: spacing.lg,
-    marginTop: spacing.md,
-    padding: 3,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  modeTab: {
-    flex: 1,
-    paddingVertical: 8,
-    alignItems: 'center',
-    borderRadius: radius.sm,
-  },
-  modeTabActive: {
-    backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  modeTabText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  modeTabTextActive: {
-    color: colors.accent,
-    fontWeight: '700',
-  },
-  pairSlotCard: {
-    marginHorizontal: spacing.lg,
-    marginTop: spacing.sm,
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  pairSlotRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  pairSlot: {
-    flex: 1,
-    padding: spacing.sm,
-    borderRadius: radius.sm,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 2,
-  },
-  pairSlotActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.surfaceElevated,
-  },
-  pairSlotLabel: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: colors.textMuted,
-    textTransform: 'uppercase',
-  },
-  pairSlotValue: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  pairSlotRole: {
-    fontSize: 10,
-    color: colors.pillCyan,
-    fontWeight: '600',
-  },
-  chipRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  filterChip: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  filterChipActive: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  filterChipText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  filterChipTextActive: {
-    color: colors.accent,
-  },
-  partnerHintRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  partnerHintText: {
-    flex: 1,
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
-  partnerHintToggle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  searchWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginHorizontal: spacing.lg,
-    marginTop: spacing.sm,
-    paddingHorizontal: spacing.md,
-    height: 44,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  searchInput: {
-    flex: 1,
-    color: colors.textPrimary,
-    fontSize: 15,
-    paddingVertical: 0,
-  },
-  selectedBarWrap: {
-    marginTop: spacing.sm,
-    maxHeight: 40,
-  },
-  selectedBarContent: {
-    paddingHorizontal: spacing.lg,
-    gap: spacing.xs,
-    alignItems: 'center',
-  },
-  selectedChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    maxWidth: 210,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  selectedChipText: {
-    flexShrink: 1,
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  listContent: {
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-    gap: spacing.xs,
-  },
-  candidateRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  candidateRowSelected: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentMuted,
-  },
-  candidateRowWatchlisted: {
-    opacity: 0.62,
-    borderColor: colors.borderSubtle,
-  },
-  candidateRowPressed: {
-    backgroundColor: colors.surfacePressed,
-  },
-  candidateLeft: {
-    flex: 1,
-    gap: 4,
-  },
-  candidateTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  candidateName: {
-    flex: 1,
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  candidateNameMuted: {
-    color: colors.textSecondary,
-  },
-  candidateMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  candidateMeta: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  roleTag: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillCyanBg,
-  },
-  roleTagText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.pillCyan,
-  },
-  checkbox: {
-    width: 22,
-    height: 22,
-    borderRadius: radius.sm,
-    borderWidth: 1.5,
-    borderColor: colors.borderStrong,
-    backgroundColor: colors.bg,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  checkboxChecked: {
-    backgroundColor: colors.accent,
-    borderColor: colors.accent,
-  },
-  watchlistedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillGreenBg,
-  },
-  watchlistedBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.pillGreen,
-  },
-  queuedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accentMuted,
-  },
-  queuedBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.accent,
-  },
-  emptyWrap: {
-    paddingVertical: spacing.xl,
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  manualBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accentMuted,
-  },
-  manualBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.accent,
-  },
-  footer: {
-    padding: spacing.lg,
-    backgroundColor: colors.surface,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.border,
-    gap: spacing.sm,
-  },
-  previewCard: {
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    gap: 4,
-  },
-  previewTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  previewName: {
-    flex: 1,
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  pairShortcutBtn: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillCyanBg,
-  },
-  pairShortcutText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.pillCyan,
-  },
-  previewSlug: {
-    fontWeight: '500',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  variantRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  variantLabel: {
-    fontSize: 12,
-    fontWeight: '500',
-    color: colors.textSecondary,
-    marginRight: spacing.xs,
-  },
-  variantChip: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-    borderRadius: radius.sm,
-    backgroundColor: colors.bg,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-  },
-  variantChipActive: {
-    backgroundColor: colors.accentMuted,
-    borderColor: 'transparent',
-  },
-  variantChipText: {
-    fontSize: 12,
-    fontWeight: '500',
-    color: colors.textSecondary,
-  },
-  variantChipTextActive: {
-    color: colors.accent,
-    fontWeight: '600',
-  },
-  errorBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.dangerBg,
-  },
-  errorText: {
-    flex: 1,
-    fontSize: 12,
-    color: colors.danger,
-  },
-  footerActionsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  clearBtn: {
-    paddingHorizontal: spacing.lg,
-    paddingVertical: 13,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  clearBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  submitBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 13,
-  },
-  submitBtnDisabled: {
-    opacity: 0.45,
-  },
-  submitBtnText: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.textInverse,
-  },
-  btnPressed: {
-    opacity: 0.8,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderBottomWidth: 1,
+      borderBottomColor: scheme.outlineVariant,
+    },
+    headerTitleWrap: {
+      flex: 1,
+      gap: 2,
+    },
+    heading: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    caption: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    subtitle: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    closeBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    modeBar: {
+      flexDirection: 'row',
+      marginHorizontal: tokens.space.lg,
+      marginTop: tokens.space.md,
+      padding: 3,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    modeTab: {
+      flex: 1,
+      paddingVertical: 8,
+      alignItems: 'center',
+      borderRadius: tokens.corner.sm,
+    },
+    modeTabActive: {
+      backgroundColor: scheme.primaryContainer,
+      borderWidth: 1,
+      borderColor: scheme.primary,
+    },
+    modeTabText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+    },
+    modeTabTextActive: {
+      color: scheme.onPrimaryContainer,
+      fontWeight: '700',
+    },
+    searchWrap: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+      marginHorizontal: tokens.space.lg,
+      marginTop: tokens.space.sm,
+      paddingHorizontal: tokens.space.md,
+      height: 44,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    searchInput: {
+      flex: 1,
+      color: scheme.onSurface,
+      fontSize: 15,
+      paddingVertical: 0,
+    },
+    selectedBarWrap: {
+      marginTop: tokens.space.sm,
+      maxHeight: 40,
+    },
+    selectedBarContent: {
+      paddingHorizontal: tokens.space.lg,
+      gap: tokens.space.xs,
+      alignItems: 'center',
+    },
+    selectedChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      maxWidth: 210,
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 6,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+      borderWidth: 1,
+      borderColor: scheme.primary,
+    },
+    selectedChipText: {
+      flexShrink: 1,
+      fontSize: 12,
+      fontWeight: '700',
+      color: scheme.onPrimaryContainer,
+    },
+    listContent: {
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.sm,
+      gap: tokens.space.xs,
+    },
+    candidateRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      gap: tokens.space.sm,
+    },
+    candidateRowSelected: {
+      borderColor: scheme.primary,
+      backgroundColor: scheme.primaryContainer,
+    },
+    candidateRowWatchlisted: {
+      opacity: 0.62,
+      borderColor: scheme.outlineVariant,
+    },
+    candidateRowPressed: {
+      backgroundColor: scheme.surfaceContainerHighest,
+    },
+    candidateLeft: {
+      flex: 1,
+      gap: 4,
+    },
+    candidateTitleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    candidateName: {
+      flex: 1,
+      fontSize: 14,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
+    candidateNameMuted: {
+      color: scheme.onSurfaceVariant,
+    },
+    candidateMetaRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    candidateMeta: {
+      fontWeight: '600',
+      fontVariant: ['tabular-nums'],
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+    },
+    roleTag: {
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.commander.bg,
+    },
+    roleTagText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: scheme.signals.commander.fg,
+    },
+    checkbox: {
+      width: 22,
+      height: 22,
+      borderRadius: tokens.corner.sm,
+      borderWidth: 1.5,
+      borderColor: scheme.outline,
+      backgroundColor: scheme.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    checkboxChecked: {
+      backgroundColor: scheme.primary,
+      borderColor: scheme.primary,
+    },
+    watchlistedBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.green.bg,
+    },
+    watchlistedBadgeText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: scheme.signals.green.fg,
+    },
+    queuedBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+    },
+    queuedBadgeText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: scheme.onPrimaryContainer,
+    },
+    emptyWrap: {
+      paddingVertical: tokens.space.xl,
+      alignItems: 'center',
+      gap: tokens.space.md,
+    },
+    manualBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.sm,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+    },
+    manualBtnText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onPrimaryContainer,
+    },
+    footer: {
+      padding: tokens.space.lg,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: scheme.outlineVariant,
+      gap: tokens.space.sm,
+    },
+    previewCard: {
+      padding: tokens.space.sm,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      gap: 4,
+    },
+    previewTop: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    previewName: {
+      flex: 1,
+      fontSize: 14,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    pairShortcutBtn: {
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 4,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.commander.bg,
+    },
+    pairShortcutText: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: scheme.signals.commander.fg,
+    },
+    previewSlug: {
+      fontWeight: '500',
+      fontVariant: ['tabular-nums'],
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+    },
+    variantRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    variantLabel: {
+      fontSize: 12,
+      fontWeight: '500',
+      color: scheme.onSurfaceVariant,
+      marginRight: tokens.space.xs,
+    },
+    variantChip: {
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 4,
+      borderRadius: tokens.corner.sm,
+      backgroundColor: scheme.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: scheme.outlineVariant,
+    },
+    variantChipActive: {
+      backgroundColor: scheme.primaryContainer,
+      borderColor: 'transparent',
+    },
+    variantChipText: {
+      fontSize: 12,
+      fontWeight: '500',
+      color: scheme.onSurfaceVariant,
+    },
+    variantChipTextActive: {
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    errorBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      padding: tokens.space.sm,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.errorContainer,
+    },
+    errorText: {
+      flex: 1,
+      fontSize: 12,
+      color: scheme.onErrorContainer,
+    },
+    footerActionsRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    clearBtn: {
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: 13,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    clearBtnText: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+    },
+    submitBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.sm,
+      backgroundColor: scheme.primary,
+      borderRadius: tokens.corner.md,
+      paddingVertical: 13,
+    },
+    submitBtnDisabled: {
+      opacity: 0.45,
+    },
+    submitBtnText: {
+      fontSize: 14,
+      fontWeight: '800',
+      color: scheme.onPrimary,
+    },
+    btnPressed: {
+      opacity: 0.8,
+    },
+  });
+}

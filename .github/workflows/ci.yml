@@ -30,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Lint (Biome)
+        run: pnpm lint
+
       - name: Typecheck
         run: pnpm typecheck
 
@@ -45,6 +48,10 @@ jobs:
       - name: Verify Android Expo prebuild & native OCR plugin
         run: |
           CI=1 pnpm --filter @manadrain/mobile exec expo prebuild --platform android --clean --no-install
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ArtHashIndex.kt
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/CardBoundsDetector.kt
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/OcrLineFilter.kt
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/YuvFrameImageOps.kt
           test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainOcrFrameProcessorPlugin.kt
           test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainOcrFrameProcessorPluginPackage.kt
           test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainDiagnosticsModule.kt

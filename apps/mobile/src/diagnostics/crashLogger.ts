@@ -104,7 +104,7 @@ const CRASH_CATEGORIES = new Set([
  * Unicode text so Android Clipboard & Share payloads can never be truncated.
  */
 export function sanitizeDiagnosticText(value: string): string {
-  // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping C0/DEL control characters
   return value.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
 }
 
