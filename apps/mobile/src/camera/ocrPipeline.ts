@@ -145,6 +145,8 @@ export interface OcrFrameOutcome {
   candidatePrintings: Printing[];
   scannedItem: ScanStateItem | null;
   elapsedMs: number;
+  /** End-to-end wall-clock ms spent in the background native ML Kit / Apple Vision OCR pass. */
+  ocrDurationMs?: number;
   /** True when a canonical_fallback scan was refined in place via a subsequent collector strip read. */
   refined?: boolean;
   /** Optional error message when a Live Scryfall lookup fails or is rate-limited. */
@@ -436,6 +438,7 @@ export function processOcrFrame(
           candidatePrintings: [exactPrinting],
           scannedItem: null,
           elapsedMs: Date.now() - startMs,
+          ocrDurationMs: frameResult.ocrDurationMs,
           detectedCardRect,
         };
       }
@@ -472,9 +475,37 @@ export function processOcrFrame(
         candidatePrintings: [exactPrinting],
         scannedItem: refinedItem,
         elapsedMs: Date.now() - startMs,
+        ocrDurationMs: frameResult.ocrDurationMs,
         detectedCardRect,
       };
     }
+  }
+
+  // If this was a decoupled collector-only refine pass (no title lines returned) that did not
+  // resolve the latched card's printing, consume one refine attempt without polluting the voter.
+  if (state.pendingCollectorRefine && !normalizedTitle && orderedLines.length === 0) {
+    state.pendingCollectorRefine.attemptsRemaining -= 1;
+    if (state.pendingCollectorRefine.attemptsRemaining <= 0) {
+      state.pendingCollectorRefine = null;
+    }
+    return {
+      status: 'empty_ocr',
+      gate,
+      latchCleared,
+      normalizedTitle: '',
+      parsedCollector,
+      voteDecision: null,
+      oracleId: null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+      ocrDurationMs: frameResult.ocrDurationMs,
+      detectedCardRect,
+    };
   }
 
   let candidates = lookupOracleCandidatesForOcr(
@@ -676,6 +707,7 @@ export function processOcrFrame(
     candidatePrintings: selected.candidatePrintings,
     scannedItem,
     elapsedMs: Date.now() - startMs,
+    ocrDurationMs: frameResult.ocrDurationMs,
     detectedCardRect,
   };
 }
@@ -1069,6 +1101,7 @@ export async function processOcrFrameLive(
     candidatePrintings: [liveCard.printing],
     scannedItem,
     elapsedMs: Date.now() - startMs,
+    ocrDurationMs: frameResult.ocrDurationMs,
     detectedCardRect,
   };
 }

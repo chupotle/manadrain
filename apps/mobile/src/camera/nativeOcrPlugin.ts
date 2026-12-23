@@ -36,7 +36,23 @@ export const FULL_FRAME_STATS_RECT: NormalizedCardRect = {
   height: 0.9,
 };
 
-/** Full upright frame OCR crop (Task A, normal polarity) capturing cards anywhere in frame. */
+/** Fast upper-half title-first OCR crop (`y: 0.04..0.52`, downscaled to max 480px width). */
+export const FAST_TITLE_OCR_REGION: NormalizedCardRect = {
+  x: 0.0,
+  y: 0.04,
+  width: 1.0,
+  height: 0.48,
+};
+
+/** Lower-half smart fallback OCR crop (`y: 0.48..1.0`) used only if fast title pass finds 0 lines. */
+export const LOWER_FALLBACK_OCR_REGION: NormalizedCardRect = {
+  x: 0.0,
+  y: 0.48,
+  width: 1.0,
+  height: 0.52,
+};
+
+/** Full upright frame OCR crop (normal polarity) capturing cards anywhere in frame. */
 export const FULL_CARD_OCR_REGION: NormalizedCardRect = {
   x: 0.0,
   y: 0.0,
@@ -52,7 +68,7 @@ export const COLLECTOR_OCR_REGION: NormalizedCardRect = {
   height: 0.4,
 };
 
-/** Async dark-borderless title fallback crop (inverted) when Task A finds no candidate lines. */
+/** Async dark-borderless title fallback crop (inverted) when fast title pass finds no candidate lines. */
 export const DARK_TITLE_FALLBACK_REGION: NormalizedCardRect = {
   x: 0.0,
   y: 0.0,
@@ -122,8 +138,10 @@ export interface NativeOcrFrameResult {
   lumaSignature: number[];
   ocrSkipped: boolean;
   nativeMs: number;
+  /** End-to-end wall-clock ms spent in the background native ML Kit / Apple Vision OCR pass. */
+  ocrDurationMs?: number;
   timestampMs?: number;
-  /** Top-to-bottom plausible title candidate lines across the full upright frame (up to 8). */
+  /** Top-to-bottom plausible title candidate lines across the upright frame (up to 8). */
   candidateLines?: string[];
   /** Tight card rectangle detected on a light background (e.g. white chute), when available. */
   detectedCardRect?: NormalizedCardRect;
@@ -276,6 +294,14 @@ export function coerceNativeOcrResult(
 
   if (dict.asyncResult === true) {
     result.asyncResult = true;
+  }
+
+  if (
+    typeof dict.ocrDurationMs === 'number' &&
+    Number.isFinite(dict.ocrDurationMs) &&
+    dict.ocrDurationMs > 0
+  ) {
+    result.ocrDurationMs = dict.ocrDurationMs;
   }
 
   return result;

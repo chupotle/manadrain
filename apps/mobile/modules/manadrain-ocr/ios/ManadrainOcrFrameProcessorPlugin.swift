@@ -20,30 +20,33 @@ import VisionCamera
 ///   for zero-tap stack scanning without getting stuck on 1 blurry settling frame.
 ///
 /// Stage 1 (100% non-blocking async Apple Vision):
-/// - Task A: Full upright frame (`x = 0..1, y = 0..1`, `maxTargetWidth = 640`, normal polarity,
-///   4x3 local-band contrast stretch) extracts up to 8 top-to-bottom `candidateLines` + `titleText`
-///   + any collector lines anywhere in the frame, keeping smoky/extended-art title bars sharp even
-///   against bright white chute walls.
-/// - Task B: Sharper high-res bottom-left dark-inverted collector crop (`x = 0..0.65, y = 0.58..0.98`,
-///   `maxTargetWidth = 640`, ALWAYS inverted `255 - v` + up to 2x bilinear upscale + local contrast
-///   stretch) gives tiny white-on-black collector codes (`R 0402 / MSH · EN`, `C 0103 / MKM · EN`)
-///   ~2x more pixels per glyph.
-/// - Dark borderless title fallback: if Task A finds no candidate lines (e.g. `Warleader's Call`),
-///   derives an inverted upper-60% `CGImage` from Task A's grayscale pixels on the background queue
-///   and runs a quick Vision pass before publishing `completedOcr`.
+/// - Fresh card scan (`!collectorOnlyPass`):
+///   - Fast Title-First Pass: crops ONLY the upper-half title band (`x = 0..1, y = 0.04..0.52`,
+///     `maxTargetWidth = 480`, normal polarity, 2x3 local-band contrast stretch) and runs a SINGLE
+///     Vision OCR pass to commit the card to the HUD immediately!
+///   - Smart Fallback: ONLY if the fast upper-half pass returns zero usable title lines (e.g.
+///     dark-on-dark extended-art title like `Warleader's Call`, or card sitting in the bottom half
+///     of the frame), runs inverted upper-half + lower-half (`y = 0.48..1.0`) passes in the same
+///     worker cycle before publishing `completedOcr`.
+/// - Collector-Strip Refine Pass (`isLatched && pendingRefine` while card is steady):
+///   - Runs ONLY the high-res bottom-left dark-inverted collector crop (`x = 0..0.65, y = 0.58..0.98`,
+///     `maxTargetWidth = 640`, ALWAYS inverted `255 - v` + up to 2x bilinear upscale) to silently
+///     refine exact printing/set in place without delaying the initial scan.
 @objc(ManadrainOcrFrameProcessorPlugin)
 public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private static let latchMotionSpikeThreshold = 0.055
-  private static let latchSettledMotionThreshold = 0.045
+  private static let latchSettledMotionThreshold = 0.052
   private static let motionWakeRetryPasses = 3
   private static let zScoreMinStd = 2.0
   private static let maxCandidateLines = 8
   private static let defaultFallbackConfidence = 0.95
   private static let glareLumaThreshold = 250
+  private static let fastTitleMaxWidth = 480
 
   private static let fullFrameStatsRect = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
-  private static let fullFrameOcrRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+  private static let fastTitleOcrRect = CGRect(x: 0.0, y: 0.04, width: 1.0, height: 0.48)
+  private static let lowerFallbackOcrRect = CGRect(x: 0.0, y: 0.48, width: 1.0, height: 0.52)
   private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.58, width: 0.65, height: 0.40)
 
   private static let knownLangPattern =
@@ -166,6 +169,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let bottomConfidence: Double
     let candidateLines: [String]
     let stats: YStats
+    let ocrDurationMs: Double
   }
 
   private let defaultRecognitionLevel: VNRequestTextRecognitionLevel
@@ -203,7 +207,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         stats: ready.stats,
         ocrSkipped: false,
         asyncResult: true,
-        startTime: startTime
+        startTime: startTime,
+        ocrDurationMs: ready.ocrDurationMs
       )
     }
 
@@ -355,7 +360,9 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         stats.glareRatio <= maxGlareRatio
       )
 
-    // 3. Crop compact upright grayscale buffers & dispatch Apple Vision asynchronously
+    // 3. Crop compact upright grayscale buffers & dispatch decoupled Apple Vision asynchronously:
+    //    - Collector-Only Refine Pass when latched + pendingRefine + steady (skips title pass!)
+    //    - Fast Title-First Pass (480px upper half) otherwise, with smart fallback ONLY on 0 lines
     if runOcr && !latchedIdle && gatesPass {
       var acquiredFlight = false
       stateLock.lock()
@@ -366,146 +373,213 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       stateLock.unlock()
 
       if acquiredFlight {
+        let ocrStartTime = CFAbsoluteTimeGetCurrent()
         if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
           motionWakeRetriesRemaining -= 1
         }
 
-        let fullCrop = cropUprightGrayscale(
-          uprightWidth: uprightWidth,
-          uprightHeight: uprightHeight,
-          roi: Self.fullFrameOcrRect,
-          maxTargetWidth: 640,
-          enhanceContrast: enhanceContrast,
-          forceInvert: false,
-          upscaleIfNarrow: false,
-          bandRows: 4,
-          bandCols: 3,
-          sampleLuma: sampleUprightLuma
-        )
-        let collectorCrop = cropUprightGrayscale(
-          uprightWidth: uprightWidth,
-          uprightHeight: uprightHeight,
-          roi: Self.lowerCollectorOcrRect,
-          maxTargetWidth: 640,
-          enhanceContrast: enhanceContrast,
-          forceInvert: true,
-          upscaleIfNarrow: true,
-          bandRows: 2,
-          bandCols: 2,
-          sampleLuma: sampleUprightLuma
-        )
+        let collectorOnlyPass =
+          isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
-        if fullCrop == nil && collectorCrop == nil {
-          stateLock.lock()
-          ocrInFlight = false
-          stateLock.unlock()
-        } else {
-          let capturedStats = stats
-          let capturedEnhance = enhanceContrast
+        if collectorOnlyPass {
+          let collectorCrop = cropUprightGrayscale(
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight,
+            roi: Self.lowerCollectorOcrRect,
+            maxTargetWidth: 640,
+            enhanceContrast: enhanceContrast,
+            forceInvert: true,
+            upscaleIfNarrow: true,
+            bandRows: 2,
+            bandCols: 2,
+            sampleLuma: sampleUprightLuma
+          )
 
-          DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            defer {
+          if let cc = collectorCrop {
+            let capturedStats = stats
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+              guard let self = self else { return }
+              defer {
+                self.stateLock.lock()
+                self.ocrInFlight = false
+                self.stateLock.unlock()
+              }
+
+              var linesB: [DetectedLine] = []
+              let req = self.makeTextRequest(level: recognitionLevel)
+              let handler = VNImageRequestHandler(cgImage: cc.image, orientation: .up, options: [:])
+              if (try? handler.perform([req])) != nil {
+                linesB = self.extractDetectedLines(from: req, imgW: cc.width, imgH: cc.height)
+              }
+
+              let combinedCollector = self.combineCollectorLines(
+                taskBLines: linesB,
+                taskBImgW: cc.width,
+                taskBImgH: cc.height,
+                taskACollectorLines: [],
+                taskACollectorConfidence: 0.0
+              )
+              let ocrDurationMs = (CFAbsoluteTimeGetCurrent() - ocrStartTime) * 1000.0
+              let payload = CompletedOcrPayload(
+                titleText: "",
+                bottomText: combinedCollector.text,
+                titleConfidence: 0.0,
+                bottomConfidence: combinedCollector.confidence,
+                candidateLines: [],
+                stats: capturedStats,
+                ocrDurationMs: ocrDurationMs
+              )
+
               self.stateLock.lock()
-              self.ocrInFlight = false
+              self.completedOcr = payload
               self.stateLock.unlock()
             }
+          } else {
+            stateLock.lock()
+            ocrInFlight = false
+            stateLock.unlock()
+          }
+        } else {
+          // Fast Title-First Pass: single 480px upper-half Vision pass
+          let titleCrop = cropUprightGrayscale(
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight,
+            roi: Self.fastTitleOcrRect,
+            maxTargetWidth: Self.fastTitleMaxWidth,
+            enhanceContrast: enhanceContrast,
+            forceInvert: false,
+            upscaleIfNarrow: false,
+            bandRows: 2,
+            bandCols: 3,
+            sampleLuma: sampleUprightLuma
+          )
 
-            var linesA: [DetectedLine] = []
-            var linesB: [DetectedLine] = []
-            let resultsLock = NSLock()
-            let group = DispatchGroup()
+          // Lightweight CPU crop prepared while CVPixelBuffer is locked; NEVER sent to Vision
+          // unless the fast upper-half pass returns zero usable title lines!
+          let lowerFallbackCrop = cropUprightGrayscale(
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight,
+            roi: Self.lowerFallbackOcrRect,
+            maxTargetWidth: Self.fastTitleMaxWidth,
+            enhanceContrast: enhanceContrast,
+            forceInvert: false,
+            upscaleIfNarrow: false,
+            bandRows: 2,
+            bandCols: 3,
+            sampleLuma: sampleUprightLuma
+          )
 
-            if let fc = fullCrop {
-              group.enter()
-              DispatchQueue.global(qos: .userInitiated).async {
-                defer { group.leave() }
-                let req = self.makeTextRequest(level: recognitionLevel)
-                let handler = VNImageRequestHandler(cgImage: fc.image, orientation: .up, options: [:])
-                if (try? handler.perform([req])) != nil {
-                  let extracted = self.extractDetectedLines(from: req, imgW: fc.width, imgH: fc.height)
-                  resultsLock.lock()
-                  linesA = extracted
-                  resultsLock.unlock()
-                }
-              }
-            }
+          if let tc = titleCrop {
+            let capturedStats = stats
+            let capturedEnhance = enhanceContrast
 
-            if let cc = collectorCrop {
-              group.enter()
-              DispatchQueue.global(qos: .userInitiated).async {
-                defer { group.leave() }
-                let req = self.makeTextRequest(level: recognitionLevel)
-                let handler = VNImageRequestHandler(cgImage: cc.image, orientation: .up, options: [:])
-                if (try? handler.perform([req])) != nil {
-                  let extracted = self.extractDetectedLines(from: req, imgW: cc.width, imgH: cc.height)
-                  resultsLock.lock()
-                  linesB = extracted
-                  resultsLock.unlock()
-                }
-              }
-            }
-
-            group.wait()
-
-            let fullW = fullCrop?.width ?? 0
-            let fullH = fullCrop?.height ?? 0
-            let colW = collectorCrop?.width ?? 0
-            let colH = collectorCrop?.height ?? 0
-
-            var titleRes = self.extractTitleFromLines(linesA, imgW: fullW, imgH: fullH)
-            let collectorA = self.extractTaskACollectorLines(linesA, imgW: fullW, imgH: fullH)
-            let combinedCollector = self.combineCollectorLines(
-              taskBLines: linesB,
-              taskBImgW: colW,
-              taskBImgH: colH,
-              taskACollectorLines: collectorA.lines,
-              taskACollectorConfidence: collectorA.confidence
-            )
-
-            // Dark borderless title fallback (e.g. Warleader's Call: white text on dark art)
-            if titleRes.candidateLines.isEmpty {
-              var invTitle = ExtractedTitle(titleText: "", titleConfidence: 0.0, candidateLines: [])
-              if let fc = fullCrop,
-                 let invSub = self.createInvertedSubCGImage(
-                   from: fc,
-                   widthRatio: 1.0,
-                   heightRatio: 0.60,
-                   enhanceContrast: capturedEnhance
-                 ) {
-                let req = self.makeTextRequest(level: recognitionLevel)
-                let handler = VNImageRequestHandler(cgImage: invSub.image, orientation: .up, options: [:])
-                if (try? handler.perform([req])) != nil {
-                  let invLines = self.extractDetectedLines(from: req, imgW: invSub.width, imgH: invSub.height)
-                  invTitle = self.extractTitleFromLines(invLines, imgW: invSub.width, imgH: invSub.height)
-                }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+              guard let self = self else { return }
+              defer {
+                self.stateLock.lock()
+                self.ocrInFlight = false
+                self.stateLock.unlock()
               }
 
-              let lowerInvTitle = self.extractTitleFromLines(linesB, imgW: colW, imgH: colH)
-              let merged = self.mergeCandidateLists(invTitle.candidateLines, lowerInvTitle.candidateLines)
-              let finalTitle = merged.first ?? ""
-              let finalConf: Double = !invTitle.titleText.isEmpty
-                ? invTitle.titleConfidence
-                : (!lowerInvTitle.titleText.isEmpty ? lowerInvTitle.titleConfidence : 0.0)
-              titleRes = ExtractedTitle(
-                titleText: finalTitle,
-                titleConfidence: finalConf,
-                candidateLines: merged
+              var linesTitle: [DetectedLine] = []
+              let titleReq = self.makeTextRequest(level: recognitionLevel)
+              let titleHandler = VNImageRequestHandler(cgImage: tc.image, orientation: .up, options: [:])
+              if (try? titleHandler.perform([titleReq])) != nil {
+                linesTitle = self.extractDetectedLines(from: titleReq, imgW: tc.width, imgH: tc.height)
+              }
+
+              var titleRes = self.extractTitleFromLines(linesTitle, imgW: tc.width, imgH: tc.height)
+              var collectorRes = self.extractTaskACollectorLines(linesTitle, imgW: tc.width, imgH: tc.height)
+
+              // Smart Fallback: ONLY when fast upper-half returns 0 usable title lines
+              // (dark-on-dark extended-art title OR card positioned in bottom half of frame)
+              if titleRes.candidateLines.isEmpty {
+                var invLines: [DetectedLine] = []
+                var invW = 0
+                var invH = 0
+                var lowerLines: [DetectedLine] = []
+                let resultsLock = NSLock()
+                let group = DispatchGroup()
+
+                if let invSub = self.createInvertedSubCGImage(
+                  from: tc,
+                  widthRatio: 1.0,
+                  heightRatio: 1.0,
+                  enhanceContrast: capturedEnhance
+                ) {
+                  invW = invSub.width
+                  invH = invSub.height
+                  group.enter()
+                  DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    let req = self.makeTextRequest(level: recognitionLevel)
+                    let handler = VNImageRequestHandler(cgImage: invSub.image, orientation: .up, options: [:])
+                    if (try? handler.perform([req])) != nil {
+                      let extracted = self.extractDetectedLines(from: req, imgW: invSub.width, imgH: invSub.height)
+                      resultsLock.lock()
+                      invLines = extracted
+                      resultsLock.unlock()
+                    }
+                  }
+                }
+
+                if let lc = lowerFallbackCrop {
+                  group.enter()
+                  DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    let req = self.makeTextRequest(level: recognitionLevel)
+                    let handler = VNImageRequestHandler(cgImage: lc.image, orientation: .up, options: [:])
+                    if (try? handler.perform([req])) != nil {
+                      let extracted = self.extractDetectedLines(from: req, imgW: lc.width, imgH: lc.height)
+                      resultsLock.lock()
+                      lowerLines = extracted
+                      resultsLock.unlock()
+                    }
+                  }
+                }
+
+                group.wait()
+
+                let lowW = lowerFallbackCrop?.width ?? 0
+                let lowH = lowerFallbackCrop?.height ?? 0
+                let invTitle = self.extractTitleFromLines(invLines, imgW: invW, imgH: invH)
+                let lowerTitle = self.extractTitleFromLines(lowerLines, imgW: lowW, imgH: lowH)
+                let lowerCollector = self.extractTaskACollectorLines(lowerLines, imgW: lowW, imgH: lowH)
+
+                let merged = self.mergeCandidateLists(invTitle.candidateLines, lowerTitle.candidateLines)
+                let finalTitle = merged.first ?? ""
+                let finalConf: Double = !invTitle.titleText.isEmpty
+                  ? invTitle.titleConfidence
+                  : (!lowerTitle.titleText.isEmpty ? lowerTitle.titleConfidence : 0.0)
+                titleRes = ExtractedTitle(
+                  titleText: finalTitle,
+                  titleConfidence: finalConf,
+                  candidateLines: merged
+                )
+                if !lowerCollector.text.isEmpty {
+                  collectorRes = lowerCollector
+                }
+              }
+
+              let ocrDurationMs = (CFAbsoluteTimeGetCurrent() - ocrStartTime) * 1000.0
+              let payload = CompletedOcrPayload(
+                titleText: titleRes.titleText,
+                bottomText: collectorRes.text,
+                titleConfidence: titleRes.titleConfidence,
+                bottomConfidence: collectorRes.confidence,
+                candidateLines: titleRes.candidateLines,
+                stats: capturedStats,
+                ocrDurationMs: ocrDurationMs
               )
+
+              self.stateLock.lock()
+              self.completedOcr = payload
+              self.stateLock.unlock()
             }
-
-            let payload = CompletedOcrPayload(
-              titleText: titleRes.titleText,
-              bottomText: combinedCollector.text,
-              titleConfidence: titleRes.titleConfidence,
-              bottomConfidence: combinedCollector.confidence,
-              candidateLines: titleRes.candidateLines,
-              stats: capturedStats
-            )
-
-            self.stateLock.lock()
-            self.completedOcr = payload
-            self.stateLock.unlock()
+          } else {
+            stateLock.lock()
+            ocrInFlight = false
+            stateLock.unlock()
           }
         }
       }
@@ -1437,7 +1511,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     stats: YStats,
     ocrSkipped: Bool,
     asyncResult: Bool,
-    startTime: CFAbsoluteTime
+    startTime: CFAbsoluteTime,
+    ocrDurationMs: Double = 0.0
   ) -> [String: Any] {
     let nativeMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
     var dict: [String: Any] = [
@@ -1452,6 +1527,9 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       "ocrSkipped": ocrSkipped,
       "nativeMs": nativeMs,
     ]
+    if ocrDurationMs > 0.0 {
+      dict["ocrDurationMs"] = ocrDurationMs
+    }
     if !candidateLines.isEmpty {
       dict["candidateLines"] = candidateLines
     }

@@ -14,6 +14,7 @@ import {
 import {
   CardDedupLatch,
   CardOcrPipeline,
+  DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD,
   DEFAULT_MOTION_WAKE_RETRY_PASSES,
   DEFAULT_REMOVAL_DEBOUNCE_MS,
   DEFAULT_REMOVAL_DELTA_THRESHOLD,
@@ -871,7 +872,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     const tableSig = makeSignature(0.75); // delta = 0.35 (>= 0.26 removal threshold)
 
     expect(DEFAULT_REMOVAL_DELTA_THRESHOLD).toBe(0.26);
-    expect(DEFAULT_REMOVAL_DEBOUNCE_MS).toBe(450);
+    expect(DEFAULT_REMOVAL_DEBOUNCE_MS).toBe(120);
     expect(DEFAULT_SAME_CARD_COOLDOWN_MS).toBe(2500);
 
     // 1. Scan Rhystic Study MKM #183
@@ -971,12 +972,12 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     //    while explicit manual_tap & finish_toggle clear cooldown immediately!
     const cooldownLatch = new CardDedupLatch();
     cooldownLatch.latch('orc-sol-ring', '410', baseSig, 2000);
-    // Brief shadow (300ms < 450ms) does not clear
+    // Brief shadow (80ms < 120ms) does not clear
     expect(cooldownLatch.updatePresence(tableSig, 2100)).toBe(false);
-    expect(cooldownLatch.updatePresence(tableSig, 2400)).toBe(false);
+    expect(cooldownLatch.updatePresence(tableSig, 2180)).toBe(false);
     expect(cooldownLatch.isLatched()).toBe(true);
-    // Sustained >= 450ms auto-clears latch via card_removed
-    expect(cooldownLatch.updatePresence(tableSig, 2600)).toBe(true);
+    // Sustained >= 120ms auto-clears latch via card_removed
+    expect(cooldownLatch.updatePresence(tableSig, 2240)).toBe(true);
     expect(cooldownLatch.isLatched()).toBe(false);
     expect(cooldownLatch.getLastClearReason()).toBe('card_removed');
     // Still blocked within 2500ms cooldown (2000 + 2500 = 4500)
@@ -1512,6 +1513,71 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
       .changePrinting('sf-rhystic-mkm-183', scanned!.key, 'en');
     expect(changed).not.toBeNull();
     expect(changed!.signals.provider).toBe('cardkingdom');
+  });
+
+  it('commits immediately on title-only Frame 1, tolerates a decoupled collector-only miss without polluting voter, and refines in place on collector-only Frame 3', () => {
+    const pipeline = createBoundPipeline();
+    const sig = makeSignature(0.42);
+
+    // Frame 1: Fast Title-First pass returns ONLY title (bottomText: "") + ocrDurationMs
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Rhystic 5tudy', // 1-char typo >= 0.92 with clear margin >= 0.12 -> Frame-1 fast commit!
+        bottomText: '',
+        titleConfidence: 0.96,
+        lumaSignature: sig,
+        timestampMs: 1000,
+        asyncResult: true,
+        ocrDurationMs: 22.4,
+      }),
+    );
+    expect(f1.status).toBe('matched');
+    expect(f1.voteDecision?.reason).toBe('fast_commit');
+    expect(f1.ocrDurationMs).toBe(22.4);
+    expect(pipeline.isLatched()).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(1050)).toBe(true);
+    expect(pipeline.isVoting()).toBe(false);
+
+    // Frame 2: Decoupled collector-only pass returns unreadable noise (titleText: "") -> does NOT pollute voter!
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: '###',
+        titleConfidence: 0,
+        bottomConfidence: 0.4,
+        lumaSignature: sig,
+        timestampMs: 1060,
+        asyncResult: true,
+        ocrDurationMs: 38.0,
+      }),
+    );
+    expect(f2.status).toBe('empty_ocr');
+    expect(pipeline.isVoting()).toBe(false);
+    expect(pipeline.isPendingCollectorRefinement(1080)).toBe(true);
+
+    // Frame 3: Decoupled collector-only pass reads exact printing (titleText: "", bottomText: "R 0183 MKM · EN")
+    const f3 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: 'R 0183 MKM · EN',
+        titleConfidence: 0,
+        bottomConfidence: 0.95,
+        lumaSignature: sig,
+        timestampMs: 1120,
+        asyncResult: true,
+        ocrDurationMs: 41.2,
+      }),
+    );
+    expect(f3.status).toBe('matched');
+    expect(f3.refined).toBe(true);
+    expect(f3.scryfallId).toBe('sf-rhystic-mkm-183');
+    expect(f3.ocrDurationMs).toBe(41.2);
+    expect(pipeline.isPendingCollectorRefinement(1150)).toBe(false);
+
+    // Still only 1 copy total in the session!
+    const allItems = Object.values(useScanSessionStore.getState().machine.itemsByKey);
+    const totalQty = allItems.reduce((sum, item) => sum + item.quantity, 0);
+    expect(totalQty).toBe(1);
   });
 });
 
@@ -2097,5 +2163,68 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(hasCardRectChangedSignificantly(null, rectA)).toBe(true);
     expect(hasCardRectChangedSignificantly(null, null)).toBe(false);
   });
+
+  it('coerces ocrDurationMs telemetry and supports decoupled title-first + collector-only pendingCollectorRefine flow', () => {
+    const coerced = coerceNativeOcrResult(
+      {
+        titleText: 'Rhystic Study',
+        bottomText: '',
+        titleConfidence: 0.97,
+        bottomConfidence: 0,
+        meanLuma: 120,
+        sharpness: 60,
+        glareRatio: 0.01,
+        lumaSignature: [0.4, 0.41],
+        ocrSkipped: false,
+        nativeMs: 0.3,
+        ocrDurationMs: 24.6,
+        asyncResult: true,
+      },
+      1000,
+    );
+    expect(coerced?.ocrDurationMs).toBe(24.6);
+
+    const noDuration = coerceNativeOcrResult(
+      {
+        titleText: '',
+        bottomText: '',
+        titleConfidence: 0,
+        bottomConfidence: 0,
+        meanLuma: 120,
+        sharpness: 60,
+        glareRatio: 0.01,
+        lumaSignature: [0.4, 0.41],
+        ocrSkipped: true,
+        nativeMs: 0.2,
+      },
+      1050,
+    );
+    expect(noDuration?.ocrDurationMs).toBeUndefined();
+
+    // Verify 0.052 settled motion threshold wakes promptly under minor chute vibration (0.049)
+    expect(DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD).toBe(0.052);
+    const tracker = new NativeMotionWakeTracker();
+    const cardA = makeSignature(0.4);
+    const motionFrame = makeSignature(0.5); // delta = 0.10 >= 0.055 spike
+    const slightVibration = makeSignature(0.451); // delta = 0.049 (< 0.052 settled!)
+    tracker.evaluateFrame({ isLatched: true, latchedSignature: cardA, currSignature: cardA });
+    const spikeEval = tracker.evaluateFrame({
+      isLatched: true,
+      latchedSignature: cardA,
+      currSignature: motionFrame,
+    });
+    expect(spikeEval.motionWakeRetriesRemaining).toBe(DEFAULT_MOTION_WAKE_RETRY_PASSES);
+
+    const settledEval = tracker.evaluateFrame({
+      isLatched: true,
+      latchedSignature: cardA,
+      currSignature: slightVibration,
+    });
+    expect(settledEval.motionDelta).toBeCloseTo(0.049, 3);
+    expect(settledEval.wakeFromMotionSettled).toBe(true);
+    expect(settledEval.latchedIdle).toBe(false);
+  });
 });
+
+
 

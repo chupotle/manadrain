@@ -426,7 +426,7 @@ describe('MultiFrameVoter', () => {
     );
     expect(dShort.status).toBe('pending');
 
-    // Fuzzy title ("Rhystlc 5tudy") without collector strip -> waits for multi-frame consensus
+    // Fuzzy title ("Rhystlc 5tudy", score ~0.907 < 0.92) without collector strip -> waits for multi-frame consensus
     voter.reset();
     const dFuzzy = voter.addFrame(
       {
@@ -438,6 +438,39 @@ describe('MultiFrameVoter', () => {
       realStackCards,
     );
     expect(dFuzzy.status).toBe('pending');
+
+    // Clean 1-char OCR typo ("Rhystic 5tudy", score >= 0.92) with clear margin >= 0.12 over #2 -> Frame-1 fast commit!
+    voter.reset();
+    const dClearMargin = voter.addFrame(
+      {
+        titleText: 'Rhystic 5tudy',
+        bottomStripText: '',
+        titleConfidence: 0.96,
+        timestampMs: 1400,
+      },
+      realStackCards,
+    );
+    expect(dClearMargin.status).toBe('committed');
+    expect(dClearMargin.reason).toBe('fast_commit');
+    expect(dClearMargin.framesSeen).toBe(1);
+    expect(dClearMargin.winner?.oracleId).toBe('oracle-rhystic-study');
+
+    // Ambiguous close #2 candidate (margin < 0.12) -> stays pending for Frame-2 consensus!
+    voter.reset();
+    const ambiguousPool: OracleCard[] = [
+      makeOracleCard({ id: 20, oracleId: 'oracle-elvish-mystic', name: 'Elvish Mystic' }),
+      makeOracleCard({ id: 21, oracleId: 'oracle-elvish-mystics', name: 'Elvish Mystics' }),
+    ];
+    const dAmbiguous = voter.addFrame(
+      {
+        titleText: 'Elvish Myst1c',
+        bottomStripText: '',
+        titleConfidence: 0.97,
+        timestampMs: 1500,
+      },
+      ambiguousPool,
+    );
+    expect(dAmbiguous.status).toBe('pending');
   });
 
   it('does NOT fast-commit on Frame 1 when collector strip is missing or confidence is low; votes across 3 foil-glare frames', () => {

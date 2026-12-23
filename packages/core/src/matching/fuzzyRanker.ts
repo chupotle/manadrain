@@ -296,10 +296,12 @@ export function rankTitleCandidates(
 // ---------------------------------------------------------------------------
 
 export interface MultiFrameVoterOptions {
-  /** Quick Mode commits immediately on frame 1 when confidence >= fastCommitThreshold and collector matches. Default: true. */
+  /** Quick Mode commits immediately on frame 1 when confidence >= fastCommitThreshold and collector matches or title is exact/clear-margin. Default: true. */
   quickMode?: boolean;
   /** Minimum confidence for frame-1 fast commit in Quick Mode. Default: 0.92. */
   fastCommitThreshold?: number;
+  /** Minimum score margin over #2 candidate for non-exact title-only frame-1 fast commit. Default: 0.12. */
+  fastCommitMargin?: number;
   /** Maximum frames to aggregate in one voting window. Default: 3. */
   maxFrames?: number;
   /** Maximum elapsed voting window in milliseconds. Default: 250. */
@@ -337,7 +339,9 @@ interface InternalFrameRecord {
  * Aggregates 1–3 OCR frame reads over ~250ms to mitigate foil glare and sleeve reflections.
  *
  * - In Quick Mode, immediately commits frame 1 if effective title confidence `>= 0.92`
- *   AND a valid collector strip (`setCode` + `collectorNorm` or high-confidence strip) is parsed.
+ *   AND either a valid collector strip (`setCode` + `collectorNorm` or high-confidence strip)
+ *   is parsed, OR the title is an exact full-name match (`len >= 4`, `conf >= 0.90`), OR
+ *   the top candidate has `score >= 0.92` with a clear margin (`>= 0.12`) over candidate #2.
  * - Otherwise collects up to `maxFrames` (default 3) frames or until `windowMs` (default 250ms),
  *   committing once consensus (`consensusVotes` matching `oracleId`) is reached or choosing
  *   the highest-weighted candidate when the window closes.
@@ -345,6 +349,7 @@ interface InternalFrameRecord {
 export class MultiFrameVoter {
   private readonly quickMode: boolean;
   private readonly fastCommitThreshold: number;
+  private readonly fastCommitMargin: number;
   private readonly maxFrames: number;
   private readonly windowMs: number;
   private readonly minScore: number;
@@ -356,6 +361,7 @@ export class MultiFrameVoter {
   constructor(options: MultiFrameVoterOptions = {}) {
     this.quickMode = options.quickMode ?? true;
     this.fastCommitThreshold = options.fastCommitThreshold ?? 0.92;
+    this.fastCommitMargin = options.fastCommitMargin ?? 0.12;
     this.maxFrames = Math.max(1, options.maxFrames ?? 3);
     this.windowMs = Math.max(1, options.windowMs ?? 250);
     this.minScore = options.minScore ?? 0.78;
@@ -380,6 +386,7 @@ export class MultiFrameVoter {
   addFrame(frame: OcrFrameInput, candidates: readonly OracleCard[]): MultiFrameVoteDecision {
     const ranked = rankTitleCandidates(frame.titleText, candidates, this.minScore);
     const topCandidate = ranked[0] ?? null;
+    const secondCandidate = ranked[1] ?? null;
     const parsedCollector = frame.bottomStripText
       ? parseCollectorStrip(frame.bottomStripText)
       : null;
@@ -421,12 +428,22 @@ export class MultiFrameVoter {
       topCandidate.nameNorm.length >= 4 &&
       effectiveConfidence >= 0.9;
 
+    const secondScore = secondCandidate?.score ?? 0;
+    const hasClearMarginFastCommit =
+      topCandidate !== null &&
+      topCandidate.nameNorm.length >= 4 &&
+      topCandidate.score >= this.fastCommitThreshold &&
+      effectiveConfidence >= this.fastCommitThreshold &&
+      (topCandidate.matchKind === 'exact' ||
+        topCandidate.score - secondScore >= this.fastCommitMargin);
+
     if (
       this.quickMode &&
       framesSeen === 1 &&
       topCandidate !== null &&
       ((effectiveConfidence >= this.fastCommitThreshold && hasCollectorMatch) ||
-        hasExactTitleFastCommit)
+        hasExactTitleFastCommit ||
+        hasClearMarginFastCommit)
     ) {
       return {
         status: 'committed',
