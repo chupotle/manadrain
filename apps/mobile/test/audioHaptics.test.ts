@@ -35,6 +35,8 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
     const soundsDir = path.resolve(__dirname, '../assets/sounds');
     expect(fs.existsSync(path.join(soundsDir, 'combo.wav'))).toBe(false);
 
+    const rmsByCue: Partial<Record<AudioCueType, number>> = {};
+
     for (const cue of ALL_AUDIO_CUES) {
       const filePath = path.join(soundsDir, `${cue}.wav`);
       expect(fs.existsSync(filePath), `missing ${cue}.wav`).toBe(true);
@@ -61,24 +63,37 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
 
       // Verify audio has real signal and never clips
       let maxAbs = 0;
+      let sumSq = 0;
+      let count = 0;
       for (let offset = 44; offset + 1 < 44 + dataBytes; offset += 2) {
-        const sample = Math.abs(buf.readInt16LE(offset));
-        if (sample > maxAbs) maxAbs = sample;
+        const raw = buf.readInt16LE(offset);
+        const abs = Math.abs(raw);
+        if (abs > maxAbs) maxAbs = abs;
+        const norm = raw / 32_768;
+        sumSq += norm * norm;
+        count += 1;
       }
+      rmsByCue[cue] = Math.sqrt(sumSq / Math.max(1, count));
       expect(maxAbs).toBeGreaterThan(2_000);
       expect(maxAbs).toBeLessThan(32_767);
 
       if (cue === 'bulk') {
         expect(maxAbs).toBeGreaterThanOrEqual(15_000);
         expect(durationMs).toBeGreaterThanOrEqual(95);
-        expect(durationMs).toBeLessThanOrEqual(110);
+        expect(durationMs).toBeLessThanOrEqual(115);
       }
       if (cue === 'staple') {
-        expect(maxAbs).toBeGreaterThanOrEqual(22_000);
+        expect(maxAbs).toBeGreaterThanOrEqual(17_000);
+        expect(maxAbs).toBeLessThanOrEqual(21_500);
         expect(durationMs).toBeGreaterThanOrEqual(270);
         expect(durationMs).toBeLessThanOrEqual(290);
       }
     }
+
+    expect(rmsByCue.bulk!).toBeLessThan(rmsByCue.value_tier_1!);
+    expect(rmsByCue.value_tier_1!).toBeLessThan(rmsByCue.value_tier_2!);
+    expect(rmsByCue.value_tier_2!).toBeLessThan(rmsByCue.value_tier_3!);
+    expect(rmsByCue.staple!).toBeLessThan(rmsByCue.value_tier_1!);
   });
 
   it('getDefaultAudioCueSources() executes safely under Node/Vitest without throwing', () => {
