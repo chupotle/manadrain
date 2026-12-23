@@ -219,6 +219,7 @@ function dispatchAudioHaptics(machine: ScanSessionState, alwaysFire: boolean): v
   const { audioHaptics } = getAppServices();
   void audioHaptics.triggerCue(cue.audioCue, cue.hapticCue, {
     soundEnabled: settings.soundEnabled,
+    bulkSoundEnabled: settings.bulkSoundEnabled,
     hapticsEnabled: settings.hapticsEnabled,
   });
 }

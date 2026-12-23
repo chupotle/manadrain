@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-Synthesizes the 7 preloaded ManaDrain scanner sound cues as studio-quality
+Synthesizes the 6 preloaded ManaDrain scanner sound cues as studio-quality
 44.1 kHz, 16-bit mono PCM `.wav` files under `apps/mobile/assets/sounds/`.
 
 Pure Python standard library (`math`, `pathlib`, `struct`, `wave`) — zero
 external dependencies so sounds are 100% deterministic and reproducible.
 
 Cues:
-  - bulk.wav          (~55 ms)  Subtle, low-volume muted tap for rapid bulk scanning
-  - value_tier_1.wav  (~180 ms) Bright single coin/bell chime (E5)
-  - value_tier_2.wav  (~280 ms) Crisp ascending two-note coin chime (E5 -> A5)
-  - value_tier_3.wav  (~420 ms) Sparkling ascending treasure arpeggio (E5 -> G#5 -> B5 -> E6)
-  - staple.wav        (~150 ms) Soft warm woody marimba pluck (D4 + gentle G4 overtone, low amplitude)
-  - commander.wav     (~280 ms) Distinctive arcane shimmer two-tone (D5 -> A5, warm 3rd harmonic)
-  - combo.wav         (~420 ms) Rich celebratory ascending sparkle (C5 -> E5 -> G5 -> D6)
+  - bulk.wav          (100 ms) Warm Style 3 felt/marimba card tap (A4 -> C5)
+  - value_tier_1.wav  (235 ms) Warm Style 3 crisp Rhodes money ping (G5 + D6)
+  - value_tier_2.wav  (355 ms) Warm Style 3 cash-in rising-5th chime (G5 -> D6)
+  - value_tier_3.wav  (520 ms) Warm Style 3 big payout chord bloom (G5-B5-D6-G6)
+  - staple.wav        (280 ms) Bold Option C "keeper" chord swell (E5+A5 -> B5)
+  - commander.wav     (280 ms) Distinctive arcane shimmer two-tone (D5 -> A5)
 """
 
 from __future__ import annotations
@@ -25,21 +24,57 @@ from pathlib import Path
 
 SAMPLE_RATE = 44_100
 TWO_PI = 2.0 * math.pi
+WARM_POLISH_LPF_HZ = 4_500.0
 
 # Equal-temperament note frequencies (Hz)
 NOTE_FREQ = {
-    "D4": 293.665,
-    "G4": 392.00,
+    "E4": 329.628,
+    "G4": 392.000,
+    "A4": 440.000,
     "C5": 523.251,
     "D5": 587.330,
     "E5": 659.255,
     "G5": 783.991,
-    "G#5": 830.609,
     "A5": 880.000,
     "B5": 987.767,
     "D6": 1174.659,
-    "E6": 1318.510,
+    "G6": 1567.982,
 }
+
+
+def biquad_lowpass(samples: list[float], fc: float, q: float = 0.707) -> list[float]:
+    """Applies a 2nd-order RBJ Butterworth low-pass filter."""
+    w0 = TWO_PI * fc / SAMPLE_RATE
+    cos_w0 = math.cos(w0)
+    sin_w0 = math.sin(w0)
+    alpha = sin_w0 / (2.0 * q)
+
+    b0 = (1.0 - cos_w0) * 0.5
+    b1 = 1.0 - cos_w0
+    b2 = (1.0 - cos_w0) * 0.5
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+
+    nb0 = b0 / a0
+    nb1 = b1 / a0
+    nb2 = b2 / a0
+    na1 = a1 / a0
+    na2 = a2 / a0
+
+    x1 = 0.0
+    x2 = 0.0
+    y1 = 0.0
+    y2 = 0.0
+    out = [0.0] * len(samples)
+    for i, x0 in enumerate(samples):
+        y0 = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
+        out[i] = y0
+    return out
 
 
 def render_chime_note(
@@ -53,12 +88,7 @@ def render_chime_note(
     decay_rate: float = 12.0,
 ) -> None:
     """
-    Mixes a warm bell/marimba-like harmonic tone into `buffer`.
-
-    Each entry in `harmonics` is `(ratio, amplitude, decay_multiplier)`:
-      - `ratio`: frequency multiple of `freq_hz`
-      - `amplitude`: relative weight of this partial
-      - `decay_multiplier`: higher partials decay faster for a natural glassy ring
+    Mixes a harmonic tone into `buffer` (used by `commander.wav`).
     """
     start_idx = int(round(start_sec * SAMPLE_RATE))
     num_samples = int(round(duration_sec * SAMPLE_RATE))
@@ -67,23 +97,21 @@ def render_chime_note(
 
     for i in range(num_samples):
         idx = start_idx + i
-        if idx >= len(buffer):
-            break
+        if idx < 0 or idx >= len(buffer):
+            continue
 
         t = i / SAMPLE_RATE
-
-        # Smooth raised-cosine attack to eliminate start clicks
-        if i < attack_samples:
-            attack = 0.5 * (1.0 - math.cos(math.pi * (i / attack_samples)))
-        else:
-            attack = 1.0
-
-        # Smooth raised-cosine tail fade-out at end of note window
+        attack = (
+            0.5 * (1.0 - math.cos(math.pi * (i / attack_samples)))
+            if i < attack_samples
+            else 1.0
+        )
         rem = num_samples - 1 - i
-        if rem < tail_fade_samples:
-            tail = 0.5 * (1.0 - math.cos(math.pi * (rem / tail_fade_samples)))
-        else:
-            tail = 1.0
+        tail = (
+            0.5 * (1.0 - math.cos(math.pi * (rem / tail_fade_samples)))
+            if rem < tail_fade_samples
+            else 1.0
+        )
 
         sample = 0.0
         for ratio, amp, decay_mult in harmonics:
@@ -93,98 +121,337 @@ def render_chime_note(
         buffer[idx] += gain * attack * tail * sample
 
 
-def render_bulk_tap(duration_sec: float = 0.055) -> list[float]:
-    """Subtle, soft muted marimba-like tap (~55 ms) that never fatigues during bulk scanning."""
-    total_samples = int(round(duration_sec * SAMPLE_RATE))
-    buf = [0.0] * total_samples
-    attack_samples = max(1, int(round(0.002 * SAMPLE_RATE)))
-    tail_fade_samples = max(1, int(round(0.008 * SAMPLE_RATE)))
+def render_warm_tone(
+    buffer: list[float],
+    start_sec: float,
+    duration_sec: float,
+    freq_hz: float,
+    gain: float,
+    harmonics: list[tuple[float, float, float]] | None = None,
+    attack_sec: float = 0.004,
+    decay_rate: float = 10.0,
+    tail_fade_sec: float = 0.016,
+    sub_gain: float = 0.0,
+    sub_decay_mult: float = 1.35,
+    detune_hz: float = 0.0,
+    start_freq_hz: float | None = None,
+    glide_rate: float = 48.0,
+) -> None:
+    """
+    Phase-accumulating warm Rhodes/bell tone generator with smooth raised-cosine
+    attack/tail, optional pitch glide, octave-below sub-body, and chorus doublet.
+    """
+    if harmonics is None:
+        harmonics = [(1.0, 1.0, 1.0), (2.0, 0.22, 1.9), (3.0, 0.05, 3.2)]
+    initial_freq = freq_hz if start_freq_hz is None else start_freq_hz
 
-    phase = 0.0
-    phase2 = 0.0
-    for i in range(total_samples):
+    start_idx = int(round(start_sec * SAMPLE_RATE))
+    num_samples = int(round(duration_sec * SAMPLE_RATE))
+    attack_samples = max(1, int(round(attack_sec * SAMPLE_RATE)))
+    tail_fade_samples = max(1, int(round(tail_fade_sec * SAMPLE_RATE)))
+
+    base_phase = 0.0
+    detune_phase = 0.0
+
+    for i in range(num_samples):
+        idx = start_idx + i
+        if idx < 0 or idx >= len(buffer):
+            continue
+
         t = i / SAMPLE_RATE
-        # Gentle downward pitch bend (392 Hz -> 330 Hz) for a soft woody/muted tick
-        f = 330.0 + 62.0 * math.exp(-70.0 * t)
-        phase += TWO_PI * f / SAMPLE_RATE
-        phase2 += TWO_PI * (f * 2.0) / SAMPLE_RATE
+        inst_freq = freq_hz + (initial_freq - freq_hz) * math.exp(-glide_rate * t)
+        base_phase += (TWO_PI * inst_freq) / SAMPLE_RATE
+        detune_phase += (TWO_PI * (inst_freq + detune_hz)) / SAMPLE_RATE
 
-        attack = (
+        atk = (
             0.5 * (1.0 - math.cos(math.pi * (i / attack_samples)))
             if i < attack_samples
             else 1.0
         )
-        rem = total_samples - 1 - i
+        rem = num_samples - 1 - i
         tail = (
             0.5 * (1.0 - math.cos(math.pi * (rem / tail_fade_samples)))
             if rem < tail_fade_samples
             else 1.0
         )
 
-        env1 = math.exp(-68.0 * t)
-        env2 = math.exp(-130.0 * t)
-        buf[i] = attack * tail * (0.85 * env1 * math.sin(phase) + 0.15 * env2 * math.sin(phase2))
+        s = 0.0
+        for h_idx, (ratio, amp, decay_mult) in enumerate(harmonics):
+            env = math.exp(-decay_rate * decay_mult * t)
+            if h_idx == 0 and detune_hz > 0.0:
+                s += amp * env * 0.5 * (math.sin(base_phase) + math.sin(detune_phase))
+            else:
+                s += amp * env * math.sin(base_phase * ratio)
 
-    return normalize_buffer(buf, target_peak=0.28)
+        if sub_gain > 0.0:
+            s += sub_gain * math.exp(-decay_rate * sub_decay_mult * t) * math.sin(base_phase * 0.5)
+
+        buffer[idx] += gain * atk * tail * s
+
+
+def add_warm_room(samples: list[float], wet: float = 0.20) -> list[float]:
+    """Adds subtle low-passed early reflections for natural studio warmth."""
+    if wet <= 0.0:
+        return samples
+    taps = [
+        (0.008, 0.12),
+        (0.016, 0.08),
+        (0.026, 0.05),
+    ]
+    wet_buf = [0.0] * len(samples)
+    for delay_sec, tap_gain in taps:
+        d = int(round(delay_sec * SAMPLE_RATE))
+        for i in range(d, len(samples)):
+            wet_buf[i] += samples[i - d] * tap_gain
+
+    damped = biquad_lowpass(wet_buf, 3000.0, 0.707)
+    return [samples[i] + wet * damped[i] for i in range(len(samples))]
+
+
+def warm_master_finish(samples: list[float], target_peak: float, lpf_hz: float) -> list[float]:
+    """
+    Applies per-cue warm low-pass EQ, the 4.5 kHz Warm polish stage matching
+    the Sound Lab monitor, gentle tanh saturation, raised-cosine fades, and
+    peak normalization with guaranteed zero endpoints.
+    """
+    filtered = biquad_lowpass(samples, lpf_hz, 0.707)
+    polished = biquad_lowpass(filtered, WARM_POLISH_LPF_HZ, 0.707)
+    sat_norm = math.tanh(1.05)
+    start_fade = min(int(round(0.0025 * SAMPLE_RATE)), len(polished) // 4)
+    end_fade = min(int(round(0.016 * SAMPLE_RATE)), len(polished) // 3)
+
+    shaped = [0.0] * len(polished)
+    peak = 0.0
+    for i, raw in enumerate(polished):
+        s = math.tanh(raw * 1.05) / sat_norm
+        if i < start_fade:
+            s *= 0.5 * (1.0 - math.cos(math.pi * (i / start_fade)))
+        rem = len(polished) - 1 - i
+        if rem < end_fade:
+            s *= 0.5 * (1.0 - math.cos(math.pi * (rem / end_fade)))
+        shaped[i] = s
+        abs_s = abs(s)
+        if abs_s > peak:
+            peak = abs_s
+
+    scale = (target_peak / peak) if peak > 1e-9 else 1.0
+    out = [max(-0.98, min(0.98, s * scale)) for s in shaped]
+    if out:
+        out[0] = 0.0
+        out[-1] = 0.0
+    return out
+
+
+def normalize_buffer(samples: list[float], target_peak: float) -> list[float]:
+    """Peak-normalizes samples to `target_peak` (<= 1.0) and applies a tiny end-of-file de-click fade."""
+    peak = max((abs(s) for s in samples), default=0.0)
+    scale = (target_peak / peak) if peak > 1e-9 else 1.0
+    out = [max(-0.98, min(0.98, s * scale)) for s in samples]
+
+    fade = min(64, len(out) // 4)
+    for i in range(fade):
+        w = 0.5 * (1.0 - math.cos(math.pi * (i / fade)))
+        out[i] *= w
+        out[-(i + 1)] *= w
+    if out:
+        out[0] = 0.0
+        out[-1] = 0.0
+    return out
+
+
+def render_bulk() -> list[float]:
+    """Style 3 Velvet Card Tap (100 ms): warm A4 -> C5 felt/marimba knock."""
+    buf = [0.0] * int(round(0.100 * SAMPLE_RATE))
+    render_warm_tone(
+        buf,
+        0.0,
+        0.098,
+        NOTE_FREQ["C5"],
+        1.0,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.15, 2.6)],
+        attack_sec=0.004,
+        decay_rate=20.0,
+        tail_fade_sec=0.015,
+        sub_gain=0.22,
+        start_freq_hz=NOTE_FREQ["A4"],
+        glide_rate=46.0,
+    )
+    return warm_master_finish(add_warm_room(buf, 0.10), 0.52, 2300.0)
 
 
 def render_value_tier_1() -> list[float]:
-    """Tier 1 ($1-$5): clean bright single bell/coin chime (E5 + soft 2nd harmonic, ~180 ms)."""
-    buf = [0.0] * int(round(0.180 * SAMPLE_RATE))
-    harmonics = [
-        (1.0, 1.00, 1.0),
-        (2.0, 0.32, 1.8),
-        (3.0, 0.08, 2.8),
-    ]
-    render_chime_note(buf, 0.0, 0.180, NOTE_FREQ["E5"], 1.0, harmonics, attack_sec=0.003, decay_rate=16.0)
-    return normalize_buffer(buf, target_peak=0.65)
+    """Style 3 Crisp Money Ping (235 ms): silky Rhodes G5 + delicate D6 bloom."""
+    buf = [0.0] * int(round(0.235 * SAMPLE_RATE))
+    render_warm_tone(
+        buf,
+        0.0,
+        0.230,
+        NOTE_FREQ["G5"],
+        0.96,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.20, 2.0), (3.0, 0.04, 3.5)],
+        attack_sec=0.0045,
+        decay_rate=10.5,
+        tail_fade_sec=0.020,
+        sub_gain=0.18,
+        detune_hz=2.0,
+    )
+    render_warm_tone(
+        buf,
+        0.016,
+        0.200,
+        NOTE_FREQ["D6"],
+        0.28,
+        harmonics=[(1.0, 1.0, 1.0)],
+        attack_sec=0.008,
+        decay_rate=12.0,
+        detune_hz=2.4,
+    )
+    return warm_master_finish(add_warm_room(buf, 0.22), 0.74, 3600.0)
 
 
 def render_value_tier_2() -> list[float]:
-    """Tier 2 ($5-$20): crisp ascending two-note coin chime (E5 -> A5, ~280 ms)."""
-    buf = [0.0] * int(round(0.280 * SAMPLE_RATE))
-    harmonics = [
-        (1.0, 1.00, 1.0),
-        (2.0, 0.35, 1.7),
-        (3.0, 0.10, 2.6),
-    ]
-    render_chime_note(buf, 0.000, 0.150, NOTE_FREQ["E5"], 0.85, harmonics, attack_sec=0.003, decay_rate=16.0)
-    render_chime_note(buf, 0.092, 0.188, NOTE_FREQ["A5"], 1.00, harmonics, attack_sec=0.003, decay_rate=13.5)
-    return normalize_buffer(buf, target_peak=0.72)
+    """Style 3 Cash-In Double Chime (355 ms): rising-5th G5 -> D6 with G4 sub-body."""
+    buf = [0.0] * int(round(0.355 * SAMPLE_RATE))
+    render_warm_tone(
+        buf,
+        0.0,
+        0.180,
+        NOTE_FREQ["G5"],
+        0.88,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.18, 2.1), (3.0, 0.03, 3.6)],
+        attack_sec=0.0045,
+        decay_rate=10.0,
+        sub_gain=0.22,
+        detune_hz=2.4,
+    )
+    render_warm_tone(
+        buf,
+        0.094,
+        0.260,
+        NOTE_FREQ["D6"],
+        1.00,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.16, 2.2)],
+        attack_sec=0.0045,
+        decay_rate=8.2,
+        tail_fade_sec=0.022,
+        sub_gain=0.20,
+        detune_hz=2.6,
+    )
+    render_warm_tone(
+        buf,
+        0.0,
+        0.340,
+        NOTE_FREQ["G4"],
+        0.26,
+        harmonics=[(1.0, 1.0, 1.0)],
+        attack_sec=0.010,
+        decay_rate=7.5,
+    )
+    return warm_master_finish(add_warm_room(buf, 0.24), 0.80, 3700.0)
 
 
 def render_value_tier_3() -> list[float]:
-    """Tier 3 ($20+ mythic hit): sparkling ascending treasure arpeggio (E5 -> G#5 -> B5 -> E6, ~420 ms)."""
-    buf = [0.0] * int(round(0.420 * SAMPLE_RATE))
-    harmonics = [
-        (1.0, 1.00, 1.0),
-        (2.0, 0.38, 1.6),
-        (3.0, 0.14, 2.4),
-        (4.0, 0.05, 3.2),
-    ]
+    """Style 3 Big Payout Chord Bloom (520 ms): G5 -> B5 -> D6 -> G6 over G4 + D5."""
+    buf = [0.0] * int(round(0.520 * SAMPLE_RATE))
     notes = [
-        (0.000, 0.150, "E5", 0.78, 15.0),
-        (0.072, 0.160, "G#5", 0.85, 14.5),
-        (0.144, 0.180, "B5", 0.92, 13.0),
-        (0.216, 0.204, "E6", 1.00, 11.0),
+        (0.000, 0.200, "G5", 0.78, 9.8),
+        (0.062, 0.220, "B5", 0.86, 9.2),
+        (0.124, 0.250, "D6", 0.92, 8.2),
+        (0.188, 0.330, "G6", 0.98, 6.8),
     ]
     for start, dur, note, gain, decay in notes:
-        render_chime_note(buf, start, dur, NOTE_FREQ[note], gain, harmonics, attack_sec=0.0025, decay_rate=decay)
-    return normalize_buffer(buf, target_peak=0.78)
+        harmonics = (
+            [(1.0, 1.0, 1.0), (2.0, 0.10, 2.6)]
+            if note == "G6"
+            else [(1.0, 1.0, 1.0), (2.0, 0.18, 2.2)]
+        )
+        render_warm_tone(
+            buf,
+            start,
+            dur,
+            NOTE_FREQ[note],
+            gain,
+            harmonics=harmonics,
+            attack_sec=0.0045,
+            decay_rate=decay,
+            tail_fade_sec=0.024,
+            detune_hz=2.5,
+        )
+    render_warm_tone(
+        buf,
+        0.0,
+        0.500,
+        NOTE_FREQ["G4"],
+        0.30,
+        harmonics=[(1.0, 1.0, 1.0)],
+        attack_sec=0.012,
+        decay_rate=5.8,
+    )
+    render_warm_tone(
+        buf,
+        0.062,
+        0.440,
+        NOTE_FREQ["D5"],
+        0.24,
+        harmonics=[(1.0, 1.0, 1.0)],
+        attack_sec=0.012,
+        decay_rate=6.0,
+    )
+    return warm_master_finish(add_warm_room(buf, 0.28), 0.86, 3900.0)
 
 
 def render_staple() -> list[float]:
-    """EDHREC global staple: soft warm woody marimba pluck (D4 + gentle G4 warmth, ~150 ms, low amplitude)."""
-    buf = [0.0] * int(round(0.150 * SAMPLE_RATE))
-    # Mellow marimba-like partials: dominant fundamental, fast-decaying woody 2nd/4th overtones
-    woody_harmonics = [
-        (1.0, 1.00, 1.0),
-        (2.0, 0.14, 2.6),
-        (4.0, 0.05, 4.2),
-    ]
-    render_chime_note(buf, 0.000, 0.150, NOTE_FREQ["D4"], 1.00, woody_harmonics, attack_sec=0.004, decay_rate=22.0)
-    render_chime_note(buf, 0.004, 0.130, NOTE_FREQ["G4"], 0.35, woody_harmonics, attack_sec=0.005, decay_rate=26.0)
-    return normalize_buffer(buf, target_peak=0.45)
+    """Option C Bold 'Keeper' Chord Swell (280 ms): E5 + A5 lifting into warm B5 over E4."""
+    buf = [0.0] * int(round(0.280 * SAMPLE_RATE))
+    render_warm_tone(
+        buf,
+        0.0,
+        0.275,
+        NOTE_FREQ["E5"],
+        0.84,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.18, 2.2)],
+        attack_sec=0.0045,
+        decay_rate=8.8,
+        tail_fade_sec=0.020,
+        detune_hz=2.2,
+    )
+    render_warm_tone(
+        buf,
+        0.0,
+        0.275,
+        NOTE_FREQ["A5"],
+        0.62,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.16, 2.4)],
+        attack_sec=0.0045,
+        decay_rate=8.8,
+        tail_fade_sec=0.020,
+        detune_hz=2.2,
+    )
+    render_warm_tone(
+        buf,
+        0.084,
+        0.196,
+        NOTE_FREQ["B5"],
+        0.94,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.16, 2.4)],
+        attack_sec=0.0045,
+        decay_rate=8.0,
+        tail_fade_sec=0.020,
+        sub_gain=0.20,
+        detune_hz=2.4,
+    )
+    render_warm_tone(
+        buf,
+        0.0,
+        0.275,
+        NOTE_FREQ["E4"],
+        0.26,
+        harmonics=[(1.0, 1.0, 1.0)],
+        attack_sec=0.008,
+        decay_rate=7.4,
+        tail_fade_sec=0.020,
+    )
+    return warm_master_finish(add_warm_room(buf, 0.24), 0.75, 3500.0)
 
 
 def render_commander() -> list[float]:
@@ -199,44 +466,6 @@ def render_commander() -> list[float]:
     render_chime_note(buf, 0.000, 0.160, NOTE_FREQ["D5"], 0.85, harmonics, attack_sec=0.004, decay_rate=14.0)
     render_chime_note(buf, 0.088, 0.192, NOTE_FREQ["A5"], 1.00, harmonics, attack_sec=0.004, decay_rate=12.0)
     return normalize_buffer(buf, target_peak=0.72)
-
-
-def render_combo() -> list[float]:
-    """High-value + staple/commander combo hit: rich celebratory ascending sparkle (C5 -> E5 -> G5 -> D6, ~420 ms)."""
-    buf = [0.0] * int(round(0.420 * SAMPLE_RATE))
-    harmonics = [
-        (1.0, 1.00, 1.0),
-        (2.0, 0.36, 1.5),
-        (3.0, 0.16, 2.2),
-        (4.0, 0.06, 3.0),
-    ]
-    notes = [
-        (0.000, 0.155, "C5", 0.78, 14.0),
-        (0.068, 0.165, "E5", 0.85, 13.5),
-        (0.136, 0.185, "G5", 0.92, 12.5),
-        (0.204, 0.216, "D6", 1.00, 10.5),
-    ]
-    for start, dur, note, gain, decay in notes:
-        render_chime_note(buf, start, dur, NOTE_FREQ[note], gain, harmonics, attack_sec=0.0025, decay_rate=decay)
-    return normalize_buffer(buf, target_peak=0.80)
-
-
-def normalize_buffer(samples: list[float], target_peak: float) -> list[float]:
-    """Peak-normalizes samples to `target_peak` (<= 1.0) and applies a tiny end-of-file de-click fade."""
-    peak = max((abs(s) for s in samples), default=0.0)
-    scale = (target_peak / peak) if peak > 1e-9 else 1.0
-    out = [max(-0.98, min(0.98, s * scale)) for s in samples]
-
-    # Guarantee exact zero at start and end frames to prevent any DAC pop
-    fade = min(64, len(out) // 4)
-    for i in range(fade):
-        w = 0.5 * (1.0 - math.cos(math.pi * (i / fade)))
-        out[i] *= w
-        out[-(i + 1)] *= w
-    if out:
-        out[0] = 0.0
-        out[-1] = 0.0
-    return out
 
 
 def write_wav(path: Path, samples: list[float]) -> None:
@@ -256,13 +485,12 @@ def write_wav(path: Path, samples: list[float]) -> None:
 def main() -> None:
     out_dir = Path(__file__).resolve().parent.parent / "assets" / "sounds"
     cues: dict[str, list[float]] = {
-        "bulk": render_bulk_tap(),
+        "bulk": render_bulk(),
         "value_tier_1": render_value_tier_1(),
         "value_tier_2": render_value_tier_2(),
         "value_tier_3": render_value_tier_3(),
         "staple": render_staple(),
         "commander": render_commander(),
-        "combo": render_combo(),
     }
 
     for name, samples in cues.items():
@@ -270,7 +498,8 @@ def main() -> None:
         write_wav(dest, samples)
         dur_ms = (len(samples) / SAMPLE_RATE) * 1000.0
         peak = max((abs(s) for s in samples), default=0.0)
-        print(f"Generated {dest.name:18s} {dur_ms:5.1f} ms  peak={peak:.2f}  size={dest.stat().st_size:6d} B")
+        rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
+        print(f"Generated {dest.name:18s} {dur_ms:5.1f} ms  peak={peak:.3f}  rms={rms:.4f}  size={dest.stat().st_size:6d} B")
 
 
 if __name__ == "__main__":

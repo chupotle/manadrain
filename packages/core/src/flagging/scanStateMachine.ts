@@ -91,11 +91,10 @@ export type ScanReducerAction =
 const CUE_SEVERITY: Record<AudioCueType, number> = {
   bulk: 0,
   staple: 1,
-  value_tier_1: 2,
-  commander: 3,
+  commander: 2,
+  value_tier_1: 3,
   value_tier_2: 4,
   value_tier_3: 5,
-  combo: 6,
 };
 
 /**

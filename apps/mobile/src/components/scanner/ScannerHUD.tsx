@@ -271,13 +271,6 @@ export function ScannerHUD({
                   {focusedItem.cardName}
                 </Text>
                 <View style={styles.badgeGroup}>
-                  {focusedItem.evaluation.isComboHit ? (
-                    <View style={styles.comboPill}>
-                      <Text style={styles.comboPillText} numberOfLines={1}>
-                        COMBO
-                      </Text>
-                    </View>
-                  ) : null}
                   <View
                     style={[
                       styles.pileBadge,
@@ -490,18 +483,6 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     maxWidth: '54%',
     gap: 6,
-  },
-  comboPill: {
-    flexShrink: 0,
-    backgroundColor: colors.pillGoldBg,
-    borderRadius: radius.sm,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  comboPillText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.pillGold,
   },
   pileBadge: {
     flexShrink: 1,

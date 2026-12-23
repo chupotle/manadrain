@@ -71,6 +71,7 @@ export interface SettingsState {
   presets: FlagPreset[];
   quickMode: boolean;
   soundEnabled: boolean;
+  bulkSoundEnabled: boolean;
   hapticsEnabled: boolean;
   excludeBulkFromTotal: boolean;
   bulkCutoffCents: number;
@@ -102,6 +103,7 @@ export interface SettingsState {
   deleteCustomPreset: (presetId: string) => boolean;
   setQuickMode: (enabled: boolean) => void;
   setSoundEnabled: (enabled: boolean) => void;
+  setBulkSoundEnabled: (enabled: boolean) => void;
   setHapticsEnabled: (enabled: boolean) => void;
   setExcludeBulkFromTotal: (enabled: boolean) => void;
   setBulkCutoffCents: (cents: number) => void;
@@ -147,6 +149,7 @@ const INITIAL_DATA = {
   presets: [...BUILTIN_FLAG_PRESETS],
   quickMode: true,
   soundEnabled: true,
+  bulkSoundEnabled: true,
   hapticsEnabled: false,
   excludeBulkFromTotal: false,
   bulkCutoffCents: 100,
@@ -218,6 +221,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       presets: presets.length > 0 ? presets : [...BUILTIN_FLAG_PRESETS],
       quickMode: parseSettingBool(raw.quick_mode, true),
       soundEnabled: parseSettingBool(raw.sound_enabled, true),
+      bulkSoundEnabled: parseSettingBool(raw.bulk_sound_enabled, true),
       hapticsEnabled: parseSettingBool(raw.haptics_enabled, false),
       excludeBulkFromTotal: parseSettingBool(raw.exclude_bulk_from_total, false),
       bulkCutoffCents: Math.max(0, parseSettingInt(raw.bulk_cutoff_cents, 100)),
@@ -336,6 +340,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       getAppServices().userRepo.setSetting('sound_enabled', soundEnabled ? 'true' : 'false');
     }
     set({ soundEnabled });
+  },
+
+  setBulkSoundEnabled: (bulkSoundEnabled) => {
+    if (hasAppServices()) {
+      getAppServices().userRepo.setSetting(
+        'bulk_sound_enabled',
+        bulkSoundEnabled ? 'true' : 'false',
+      );
+    }
+    set({ bulkSoundEnabled });
   },
 
   setHapticsEnabled: (hapticsEnabled) => {

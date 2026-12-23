@@ -187,7 +187,7 @@ describe('Multi-Signal Flagging Engine — 3 Built-In Presets', () => {
   });
 
   it('Commander Deckbuilder prioritizes Commander Pulls over Trade Binder and Format Staples', () => {
-    // $8.00 card that is also in watched commander -> routes to Commander Pulls + fires Combo Hit
+    // $8.00 card that is also in watched commander -> routes to Commander Pulls, plays value_tier_1
     const cmdrAndValue = evaluateCardFlags(
       makeSignals({
         marketCents: 800,
@@ -198,8 +198,8 @@ describe('Multi-Signal Flagging Engine — 3 Built-In Presets', () => {
     expect(cmdrAndValue.bucket).toBe('commander');
     expect(cmdrAndValue.winningRuleId).toBe('deckbuilder-commander');
     expect(cmdrAndValue.isComboHit).toBe(true);
-    expect(cmdrAndValue.audioCue).toBe('combo');
-    expect(cmdrAndValue.hapticCue).toBe('triple_pulse');
+    expect(cmdrAndValue.audioCue).toBe('value_tier_1');
+    expect(cmdrAndValue.hapticCue).toBe('heavy');
 
     // $6.00 card without commander hit -> Trade Binder
     const binder = evaluateCardFlags(
@@ -290,7 +290,7 @@ describe('Synergy vs Inclusion separation, Combo Hit, Etched pricing, and Sessio
     expect(solRing.badges.some((b) => b.kind === 'edhrec')).toBe(true);
   });
 
-  it('aggregates ALL badges (Price, EDHREC, Multi-Commander, Ownership/Wishlist) and triggers Combo Hit', () => {
+  it('aggregates ALL badges (Price, EDHREC, Multi-Commander, Ownership/Wishlist) without a combo badge and prioritizes value audio', () => {
     const result = evaluateCardFlags(
       makeSignals({
         cardName: 'Sakashima of a Thousand Faces',
@@ -323,11 +323,11 @@ describe('Synergy vs Inclusion separation, Combo Hit, Etched pricing, and Sessio
 
     expect(result.bucket).toBe('sell');
     expect(result.isComboHit).toBe(true);
-    expect(result.audioCue).toBe('combo');
-    expect(result.hapticCue).toBe('triple_pulse');
+    expect(result.audioCue).toBe('value_tier_2');
+    expect(result.hapticCue).toBe('heavy');
 
     const kinds = result.badges.map((b) => b.kind);
-    expect(kinds).toContain('combo');
+    expect(kinds).not.toContain('combo');
     expect(kinds).toContain('price');
     expect(kinds).toContain('edhrec');
     expect(kinds).toContain('commander');
@@ -698,5 +698,72 @@ describe('Duplicates + Foil Scan State Machine (Section 5.3)', () => {
 
     state = scanStateReducer(state, { type: 'REMOVE_ITEM', itemKey: newKey }, ctx);
     expect(getScanItems(state)).toHaveLength(0);
+  });
+
+  it('prioritizes commander audio over staple when no price signal matches', () => {
+    const result = evaluateCardFlags(
+      makeSignals({
+        cardName: 'Synergy Staple',
+        marketCents: 40,
+        edhrecRank: 200,
+        globalPlayratePct: 18,
+        commanderHits: [makeCommanderHit({ inclusionPct: 35, synergy: 0.25 })],
+      }),
+      BULK_BOX_SIFTER_PRESET,
+    );
+
+    expect(result.bucket).toBe('commander');
+    expect(result.isComboHit).toBe(true);
+    expect(result.audioCue).toBe('commander');
+    expect(result.hapticCue).toBe('double_heavy');
+    expect(result.badges.map((b) => b.kind)).not.toContain('combo');
+  });
+
+  it('marks thresholdCrossed on CYCLE_FINISH when value_tier_1 supersedes commander audio in Commander Deckbuilder', () => {
+    const ctx = { preset: COMMANDER_DECKBUILDER_PRESET };
+    const commanderHit = makeCommanderHit({ inclusionPct: 22, synergy: 0.2 });
+    const nonfoilSignals = makeSignals({
+      scryfallId: 'scry-cmdr-gem',
+      marketCents: 35,
+      commanderHits: [commanderHit],
+    });
+    const foilSignals = makeSignals({
+      scryfallId: 'scry-cmdr-gem',
+      finish: 'foil',
+      marketCents: 600,
+      commanderHits: [commanderHit],
+    });
+
+    let state = createInitialScanState();
+    state = scanStateReducer(
+      state,
+      {
+        type: 'SCAN_CARD',
+        scryfallId: 'scry-cmdr-gem',
+        oracleId: 'oracle-cmdr-gem',
+        cardName: 'Commander Gem',
+        setCode: 'mh1',
+        collectorNumber: '204',
+        finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+        signals: nonfoilSignals,
+        scannedAt: '2026-12-23T12:00:00Z',
+      },
+      ctx,
+    );
+    expect(state.lastCue?.audioCue).toBe('commander');
+
+    state = scanStateReducer(
+      state,
+      {
+        type: 'CYCLE_FINISH',
+        updatedSignals: foilSignals,
+        scannedAt: '2026-12-23T12:00:05Z',
+      },
+      ctx,
+    );
+    expect(state.lastCue?.audioCue).toBe('value_tier_1');
+    expect(state.lastCue?.bucket).toBe('commander');
+    expect(state.lastCue?.bucketChanged).toBe(false);
+    expect(state.lastCue?.thresholdCrossed).toBe(true);
   });
 });

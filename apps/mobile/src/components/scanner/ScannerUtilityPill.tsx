@@ -69,6 +69,8 @@ export function ScannerUtilityPill({
   const setQuickMode = useSettingsStore((s) => s.setQuickMode);
   const soundEnabled = useSettingsStore((s) => s.soundEnabled);
   const setSoundEnabled = useSettingsStore((s) => s.setSoundEnabled);
+  const bulkSoundEnabled = useSettingsStore((s) => s.bulkSoundEnabled);
+  const setBulkSoundEnabled = useSettingsStore((s) => s.setBulkSoundEnabled);
   const hapticsEnabled = useSettingsStore((s) => s.hapticsEnabled);
   const setHapticsEnabled = useSettingsStore((s) => s.setHapticsEnabled);
   const excludeBulkFromTotal = useSettingsStore((s) => s.excludeBulkFromTotal);
@@ -415,7 +417,7 @@ export function ScannerUtilityPill({
                 <View style={styles.toggleCopy}>
                   <Text style={styles.toggleLabel}>Eyes-Free Sound Cues</Text>
                   <Text style={styles.toggleSub}>
-                    Distinct audio chimes for Value tiers, Staples & Commanders
+                    Distinct warm chimes for value tiers, staples &amp; commanders
                   </Text>
                 </View>
                 <Switch
@@ -426,11 +428,27 @@ export function ScannerUtilityPill({
                 />
               </View>
 
+              <View style={[styles.toggleRow, !soundEnabled && { opacity: 0.5 }]}>
+                <View style={styles.toggleCopy}>
+                  <Text style={styles.toggleLabel}>Low-Value / Bulk Sound</Text>
+                  <Text style={styles.toggleSub}>
+                    Soft tap on bulk cards to confirm each scan
+                  </Text>
+                </View>
+                <Switch
+                  value={bulkSoundEnabled}
+                  disabled={!soundEnabled}
+                  onValueChange={setBulkSoundEnabled}
+                  trackColor={{ false: colors.border, true: colors.accent }}
+                  thumbColor={colors.textPrimary}
+                />
+              </View>
+
               <View style={styles.toggleRow}>
                 <View style={styles.toggleCopy}>
                   <Text style={styles.toggleLabel}>Haptic Signatures</Text>
                   <Text style={styles.toggleSub}>
-                    Tactile pulses for high-value, commander, and combo hits
+                    Tactile pulses for high-value, commander, and staple hits
                   </Text>
                 </View>
                 <Switch

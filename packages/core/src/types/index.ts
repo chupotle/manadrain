@@ -48,8 +48,7 @@ export type AudioCueType =
   | 'value_tier_2'
   | 'value_tier_3'
   | 'staple'
-  | 'commander'
-  | 'combo';
+  | 'commander';
 
 export type HapticCueType =
   | 'none'
@@ -231,7 +230,7 @@ export interface FlagSignals {
   wishlistQty?: number;
 }
 
-export type FlagBadgeKind = 'price' | 'edhrec' | 'commander' | 'ownership' | 'combo';
+export type FlagBadgeKind = 'price' | 'edhrec' | 'commander' | 'ownership';
 
 export type FlagBadgeTone = 'gold' | 'green' | 'purple' | 'cyan' | 'neutral';
 
