@@ -583,6 +583,7 @@ export interface CatalogManifest {
     oraclePriceSummaries: number;
     edhrecCommanders: number;
     artHashes?: number;
+    fullCardHashes?: number;
   };
   sources: {
     scryfallUpdatedAt: string | null;

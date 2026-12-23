@@ -32,7 +32,11 @@ import {
   type FrameGateConfig,
   type FrameGateResult,
 } from './frameGate';
-import type { NativeOcrFrameResult, NormalizedCardRect } from './nativeOcrPlugin';
+import type {
+  NativeArtHashDebug,
+  NativeOcrFrameResult,
+  NormalizedCardRect,
+} from './nativeOcrPlugin';
 
 /**
  * Post-v0 Stage 2/3 extension point (Section 6.1.3) for scoped visual art
@@ -70,8 +74,26 @@ export interface PendingCollectorRefineState {
   attemptsRemaining: number;
 }
 
+export interface PendingPrintingHoldState {
+  oracleCard: Pick<OracleCard, 'oracleId' | 'canonicalScryfallId'>;
+  normalizedTitle: string;
+  candidatePrintings: Printing[];
+  fallbackPrinting: Printing | null;
+  matchSource: ResolvedScanMatch['matchSource'];
+  needsDisambiguation: boolean;
+  startedAtMs: number;
+  expiresAtMs: number;
+  attemptsRemaining: number;
+  lumaSignature: number[];
+  hashDurationMs?: number;
+  ocrDurationMs?: number;
+  artHashDebug?: NativeArtHashDebug | null;
+}
+
 export const DEFAULT_COLLECTOR_REFINE_WINDOW_MS = 2000;
 export const DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS = 6;
+export const DEFAULT_PRINTING_HOLD_WINDOW_MS = 900;
+export const DEFAULT_PRINTING_HOLD_MAX_ATTEMPTS = 3;
 
 export interface OcrPipelineDeps {
   catalogQueries: Pick<
@@ -82,7 +104,12 @@ export interface OcrPipelineDeps {
     | 'findPrintingBySetAndCollector'
     | 'findOracleById'
   > &
-    Partial<Pick<CatalogQueries, 'getPrintingPricesForOracle' | 'getPrintingsByArtId'>>;
+    Partial<
+      Pick<
+        CatalogQueries,
+        'getPrintingPricesForOracle' | 'getPrintingsByArtId' | 'getPrintingByRowId'
+      >
+    >;
   /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
   scanCard: (input: ScanCardDispatchInput) => ScanStateItem | null;
   /**
@@ -114,6 +141,7 @@ export interface OcrPipelineState {
   voter: MultiFrameVoter;
   dedupLatch: CardDedupLatch;
   gateConfig: FrameGateConfig;
+  pendingPrintingHold?: PendingPrintingHoldState | null;
   pendingCollectorRefine?: PendingCollectorRefineState | null;
   lastLiveLookupAtMs?: number;
   liveInFlight?: boolean;
@@ -149,6 +177,8 @@ export interface OcrFrameOutcome {
   ocrDurationMs?: number;
   /** Wall-clock ms spent in native Stage 0.5 256-bit YCbCr perceptual art-hash matching. */
   hashDurationMs?: number;
+  /** Lightweight Art-Hash diagnostic telemetry when Stage 0.5 fell back to OCR. */
+  artHashDebug?: NativeArtHashDebug | null;
   /** True when a canonical_fallback or shared-art scan was refined in place via a collector strip read. */
   refined?: boolean;
   /** Optional error message when a Live Scryfall lookup fails or is rate-limited. */
@@ -317,6 +347,7 @@ export function processOcrFrame(
   if (!gate.pass) {
     if (gate.reason === 'motion') {
       state.voter.reset();
+      state.pendingPrintingHold = null;
     }
     return {
       status: 'gated',
@@ -337,12 +368,332 @@ export function processOcrFrame(
     };
   }
 
-  // 3.5. Stage 0.5 Native 256-bit YCbCr Perceptual Art-Hash Hybrid Path:
-  //      - Tier A: 1-frame instant commit (<5 ms)
-  //      - Tier B: fed into MultiFrameVoter (confirms in 2 frames, ~41 ms)
-  //      - Shared-art reprint (>1 printing): commits cheapest regular immediately and arms
-  //        `pendingCollectorRefine` so collector-strip OCR silently refines the exact set.
-  if (frameResult.artMatch && deps.catalogQueries.getPrintingsByArtId) {
+  // 3.25. Zero-Flash Variant Confirmation (`pendingPrintingHold`):
+  // When a multi-printing card matched via shared-art `art_hash` or title-only `canonical_fallback`,
+  // hold the HUD commit for up to 2 collector-strip passes (max ~350 ms) so we display the exact
+  // right set/variant on the FIRST flash instead of flashing a fallback printing!
+  if (state.pendingPrintingHold) {
+    const hold = state.pendingPrintingHold;
+    const rawHoldBottom = frameResult.bottomText.trim();
+    const holdParsed = !frameResult.ocrSkipped && rawHoldBottom
+      ? parseCollectorStrip(rawHoldBottom)
+      : null;
+
+    const commitHeldPrinting = (
+      chosenPrinting: Printing | null,
+      matchSource: ResolvedScanMatch['matchSource'],
+      language: string | null | undefined,
+      armLateRefine: boolean,
+    ): OcrFrameOutcome => {
+      state.pendingPrintingHold = null;
+      state.voter.reset();
+
+      const resolvedScryfallId =
+        chosenPrinting?.scryfallId ?? hold.oracleCard.canonicalScryfallId;
+      const sigForLatch =
+        frameResult.lumaSignature.length > 0 ? frameResult.lumaSignature : hold.lumaSignature;
+
+      state.dedupLatch.latch(
+        hold.oracleCard.oracleId,
+        chosenPrinting?.collectorNorm ?? null,
+        sigForLatch,
+        timestampMs,
+      );
+
+      const scannedItem = deps.scanCard({
+        scryfallId: resolvedScryfallId,
+        oracleId: hold.oracleCard.oracleId,
+        language: language ?? 'en',
+        scannedAt: new Date(timestampMs).toISOString(),
+      });
+
+      if (armLateRefine && deps.refinePrinting) {
+        state.pendingCollectorRefine = {
+          oracleId: hold.oracleCard.oracleId,
+          scryfallId: resolvedScryfallId,
+          itemKey: scannedItem?.key ?? null,
+          expiresAtMs: timestampMs + DEFAULT_COLLECTOR_REFINE_WINDOW_MS,
+          attemptsRemaining: DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
+        };
+      } else {
+        state.pendingCollectorRefine = null;
+      }
+
+      return {
+        status: 'matched',
+        gate,
+        latchCleared,
+        normalizedTitle: hold.normalizedTitle,
+        parsedCollector: holdParsed,
+        voteDecision: null,
+        oracleId: hold.oracleCard.oracleId,
+        scryfallId: resolvedScryfallId,
+        printing: chosenPrinting,
+        matchSource,
+        needsDisambiguation: matchSource === 'exact_printing' ? false : hold.needsDisambiguation,
+        candidatePrintings:
+          matchSource === 'exact_printing' && chosenPrinting
+            ? [chosenPrinting]
+            : hold.candidatePrintings,
+        scannedItem,
+        elapsedMs: Date.now() - startMs,
+        ocrDurationMs: frameResult.ocrDurationMs ?? hold.ocrDurationMs,
+        hashDurationMs: hold.hashDurationMs,
+        artHashDebug: hold.artHashDebug ?? null,
+        detectedCardRect,
+      };
+    };
+
+    if (!frameResult.ocrSkipped) {
+      let matchedPrinting: Printing | null = null;
+      let isDefinitiveMatch = false;
+
+      if (holdParsed?.setCode || holdParsed?.collectorNorm) {
+        const targetSet = holdParsed.setCode ? holdParsed.setCode.toLowerCase() : null;
+        const targetCol = holdParsed.collectorNorm
+          ? normalizeCollectorNumber(holdParsed.collectorNorm)
+          : null;
+        const pool =
+          hold.candidatePrintings.length > 0
+            ? hold.candidatePrintings
+            : deps.catalogQueries.findPrintingsForOracle(hold.oracleCard.oracleId);
+
+        if (targetSet && targetCol) {
+          let exactPrinting = deps.catalogQueries.findPrintingBySetAndCollector(
+            targetSet,
+            targetCol,
+          );
+          if (!exactPrinting || exactPrinting.oracleId !== hold.oracleCard.oracleId) {
+            exactPrinting =
+              pool.find(
+                (p) =>
+                  p.setCode.toLowerCase() === targetSet &&
+                  normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
+              ) ?? null;
+          }
+          if (exactPrinting && exactPrinting.oracleId === hold.oracleCard.oracleId) {
+            matchedPrinting = exactPrinting;
+            isDefinitiveMatch = true;
+          }
+        }
+
+        if (!matchedPrinting && targetSet) {
+          const setMatches = pool.filter((p) => p.setCode.toLowerCase() === targetSet);
+          if (setMatches.length === 1) {
+            matchedPrinting = setMatches[0]!;
+            isDefinitiveMatch = true;
+          } else if (setMatches.length > 1) {
+            const pricingProvider = deps.getPricingProvider?.() ?? 'tcgplayer';
+            const priceCentsByScryfallId = deps.catalogQueries.getPrintingPricesForOracle?.(
+              hold.oracleCard.oracleId,
+              pricingProvider,
+            );
+            const selectedInSet = selectPrinting(setMatches, {
+              setCode: targetSet,
+              collectorNorm: null,
+              setLockCodes: [],
+              canonicalScryfallId: hold.oracleCard.canonicalScryfallId,
+              quickMode: true,
+              priceCentsByScryfallId,
+            });
+            hold.candidatePrintings = setMatches;
+            hold.fallbackPrinting = selectedInSet.printing ?? setMatches[0] ?? hold.fallbackPrinting;
+          }
+        }
+
+        if (!matchedPrinting && targetCol) {
+          const colMatches = pool.filter(
+            (p) => normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
+          );
+          if (colMatches.length === 1) {
+            matchedPrinting = colMatches[0]!;
+            isDefinitiveMatch = true;
+          }
+        }
+      }
+
+      if (matchedPrinting && isDefinitiveMatch) {
+        return commitHeldPrinting(matchedPrinting, 'exact_printing', holdParsed?.language, false);
+      }
+
+      hold.attemptsRemaining -= 1;
+      if (hold.attemptsRemaining <= 0 || timestampMs >= hold.expiresAtMs) {
+        return commitHeldPrinting(
+          hold.fallbackPrinting,
+          hold.matchSource,
+          holdParsed?.language ?? null,
+          true,
+        );
+      }
+    } else if (timestampMs >= hold.expiresAtMs) {
+      return commitHeldPrinting(hold.fallbackPrinting, hold.matchSource, null, true);
+    }
+
+    return {
+      status: 'voting',
+      gate,
+      latchCleared,
+      normalizedTitle: hold.normalizedTitle,
+      parsedCollector: holdParsed,
+      voteDecision: null,
+      oracleId: hold.oracleCard.oracleId,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+      ocrDurationMs: frameResult.ocrDurationMs ?? hold.ocrDurationMs,
+      hashDurationMs: hold.hashDurationMs,
+      detectedCardRect,
+    };
+  }
+
+  // 3.5. Stage 0.5 Native 256-bit YCbCr Perceptual Hash Hybrid Path:
+  //      - Full-Card (`matchKind === 'full_card'`): resolves exact printing by `printingRowId`
+  //        and commits immediately on Frame 1 (Tier A) or Frame 2 (Tier B) with ZERO collector-strip
+  //        delay and ZERO wrong-printing flash!
+  //      - Art-Crop (`matchKind === 'art_crop'`):
+  //        - Tier A: 1-frame instant commit (<5 ms) for unique-art cards
+  //        - Tier B: fed into MultiFrameVoter (confirms in 2 frames, ~41 ms)
+  //        - Shared-art reprint (>1 printing): holds briefly (up to 3 collector passes / 900 ms)
+  //          so the collector strip resolves the exact variant on the FIRST HUD display!
+  if (
+    frameResult.artMatch &&
+    frameResult.artMatch.matchKind === 'full_card' &&
+    frameResult.artMatch.printingRowId &&
+    frameResult.artMatch.printingRowId > 0 &&
+    deps.catalogQueries.getPrintingByRowId
+  ) {
+    const fullMatch = frameResult.artMatch;
+    const exactMatch = deps.catalogQueries.getPrintingByRowId(fullMatch.printingRowId!);
+    if (exactMatch) {
+      const { card, printing } = exactMatch;
+      const fullNormTitle = normalizeOcrTitle(card.name);
+      const hashDurationMs = fullMatch.hashDurationMs;
+
+      let fullVoteDecision: MultiFrameVoteDecision | null = null;
+      if (fullMatch.tier === 'B') {
+        fullVoteDecision = state.voter.addFrame(
+          {
+            titleText: card.name,
+            titleConfidence: 0.85,
+            timestampMs,
+          },
+          [card],
+        );
+
+        if (fullVoteDecision.status === 'pending') {
+          return {
+            status: 'voting',
+            gate,
+            latchCleared,
+            normalizedTitle: fullNormTitle,
+            parsedCollector: null,
+            voteDecision: fullVoteDecision,
+            oracleId: card.oracleId,
+            scryfallId: null,
+            printing: null,
+            matchSource: null,
+            needsDisambiguation: false,
+            candidatePrintings: [],
+            scannedItem: null,
+            elapsedMs: Date.now() - startMs,
+            hashDurationMs,
+            detectedCardRect,
+          };
+        }
+
+        if (fullVoteDecision.status === 'rejected' || !fullVoteDecision.winner) {
+          state.voter.reset();
+          return {
+            status: 'no_match',
+            gate,
+            latchCleared,
+            normalizedTitle: fullNormTitle,
+            parsedCollector: null,
+            voteDecision: fullVoteDecision,
+            oracleId: null,
+            scryfallId: null,
+            printing: null,
+            matchSource: null,
+            needsDisambiguation: false,
+            candidatePrintings: [],
+            scannedItem: null,
+            elapsedMs: Date.now() - startMs,
+            hashDurationMs,
+            detectedCardRect,
+          };
+        }
+      }
+
+      if (state.dedupLatch.isDuplicate(card.oracleId, printing.collectorNorm, timestampMs)) {
+        state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+        state.voter.reset();
+        return {
+          status: 'deduped',
+          gate,
+          latchCleared,
+          normalizedTitle: fullNormTitle,
+          parsedCollector: null,
+          voteDecision: fullVoteDecision,
+          oracleId: card.oracleId,
+          scryfallId: null,
+          printing: null,
+          matchSource: null,
+          needsDisambiguation: false,
+          candidatePrintings: [],
+          scannedItem: null,
+          elapsedMs: Date.now() - startMs,
+          hashDurationMs,
+          detectedCardRect,
+        };
+      }
+
+      state.dedupLatch.latch(
+        card.oracleId,
+        printing.collectorNorm,
+        frameResult.lumaSignature,
+        timestampMs,
+      );
+      state.voter.reset();
+      state.pendingPrintingHold = null;
+      state.pendingCollectorRefine = null;
+
+      const scannedItem = deps.scanCard({
+        scryfallId: printing.scryfallId,
+        oracleId: card.oracleId,
+        language: 'en',
+        scannedAt: new Date(timestampMs).toISOString(),
+      });
+
+      return {
+        status: 'matched',
+        gate,
+        latchCleared,
+        normalizedTitle: fullNormTitle,
+        parsedCollector: null,
+        voteDecision: fullVoteDecision,
+        oracleId: card.oracleId,
+        scryfallId: printing.scryfallId,
+        printing,
+        matchSource: 'art_hash',
+        needsDisambiguation: false,
+        candidatePrintings: [printing],
+        scannedItem,
+        elapsedMs: Date.now() - startMs,
+        hashDurationMs,
+        detectedCardRect,
+      };
+    }
+  }
+
+  if (
+    frameResult.artMatch &&
+    frameResult.artMatch.matchKind !== 'full_card' &&
+    deps.catalogQueries.getPrintingsByArtId
+  ) {
     const artMatch = frameResult.artMatch;
     const artMatches = deps.catalogQueries.getPrintingsByArtId(artMatch.artId);
     if (artMatches.length > 0) {
@@ -470,6 +821,43 @@ export function processOcrFrame(
         candidatePrintings = selected.candidatePrintings;
       }
 
+      // Shared-art reprint (>1 printing in candidate pool): hold briefly (up to 2 collector passes
+      // / 350 ms) so collector-strip OCR resolves the exact set/variant on the FIRST HUD display.
+      if (candidatePool.length > 1 && deps.refinePrinting) {
+        state.voter.reset();
+        state.pendingPrintingHold = {
+          oracleCard: card,
+          normalizedTitle: artNormTitle,
+          candidatePrintings: candidatePool,
+          fallbackPrinting: resolvedPrinting,
+          matchSource: 'art_hash',
+          needsDisambiguation,
+          startedAtMs: timestampMs,
+          expiresAtMs: timestampMs + DEFAULT_PRINTING_HOLD_WINDOW_MS,
+          attemptsRemaining: DEFAULT_PRINTING_HOLD_MAX_ATTEMPTS,
+          lumaSignature: [...frameResult.lumaSignature],
+          hashDurationMs,
+        };
+        return {
+          status: 'voting',
+          gate,
+          latchCleared,
+          normalizedTitle: artNormTitle,
+          parsedCollector: null,
+          voteDecision: artVoteDecision,
+          oracleId: card.oracleId,
+          scryfallId: null,
+          printing: null,
+          matchSource: null,
+          needsDisambiguation: false,
+          candidatePrintings: [],
+          scannedItem: null,
+          elapsedMs: Date.now() - startMs,
+          hashDurationMs,
+          detectedCardRect,
+        };
+      }
+
       const resolvedScryfallId = resolvedPrinting?.scryfallId ?? card.canonicalScryfallId;
 
       state.dedupLatch.latch(
@@ -487,19 +875,7 @@ export function processOcrFrame(
         scannedAt: new Date(timestampMs).toISOString(),
       });
 
-      // Shared-art reprint (>1 printing in candidate pool): arm collector-strip refinement
-      // so the next steady collector-only pass silently refines the exact set/printing in place.
-      if (candidatePool.length > 1 && deps.refinePrinting) {
-        state.pendingCollectorRefine = {
-          oracleId: card.oracleId,
-          scryfallId: resolvedScryfallId,
-          itemKey: scannedItem?.key ?? null,
-          expiresAtMs: timestampMs + DEFAULT_COLLECTOR_REFINE_WINDOW_MS,
-          attemptsRemaining: DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
-        };
-      } else {
-        state.pendingCollectorRefine = null;
-      }
+      state.pendingCollectorRefine = null;
 
       return {
         status: 'matched',
@@ -603,8 +979,9 @@ export function processOcrFrame(
     };
 
     let matchedPrinting: Printing | null = null;
+    let isDefinitiveMatch = false;
 
-    // Signal 1: Exact (setCode + collectorNorm) match
+    // Signal 1: Exact (setCode + collectorNorm) match -> definitive
     if (targetSet && targetCol) {
       let exactPrinting = deps.catalogQueries.findPrintingBySetAndCollector(
         targetSet,
@@ -620,16 +997,21 @@ export function processOcrFrame(
       }
       if (exactPrinting && exactPrinting.oracleId === pending.oracleId) {
         matchedPrinting = exactPrinting;
+        isDefinitiveMatch = true;
       }
     }
 
-    // Signal 2: setCode-only match (e.g. "TLE" read without collector number)
+    // Signal 2: setCode-only match (e.g. "TLE" or "FRA" read without collector number).
+    // Definitive ONLY when oraclePrintings has a single printing in that setCode;
+    // when the set has multiple variants (e.g. FRA #38 regular + FRA #0324 borderless),
+    // treat it as a partial match so pendingCollectorRefine stays armed for the number!
     if (!matchedPrinting && targetSet) {
       const setMatches = getOraclePrintings().filter(
         (p) => p.setCode.toLowerCase() === targetSet,
       );
       if (setMatches.length === 1) {
         matchedPrinting = setMatches[0]!;
+        isDefinitiveMatch = true;
       } else if (setMatches.length > 1) {
         const pricingProvider = deps.getPricingProvider?.() ?? 'tcgplayer';
         const priceCentsByScryfallId = deps.catalogQueries.getPrintingPricesForOracle?.(
@@ -645,27 +1027,68 @@ export function processOcrFrame(
           priceCentsByScryfallId,
         });
         matchedPrinting = selectedInSet.printing ?? setMatches[0] ?? null;
+        isDefinitiveMatch = false;
       }
     }
 
-    // Signal 3: Unique collectorNorm-only match across pending.oracleId printings
+    // Signal 3: Unique collectorNorm-only match across pending.oracleId printings -> definitive
     if (!matchedPrinting && targetCol) {
       const colMatches = getOraclePrintings().filter(
         (p) => normalizeCollectorNumber(p.collectorNorm || p.collectorNumber) === targetCol,
       );
       if (colMatches.length === 1) {
         matchedPrinting = colMatches[0]!;
+        isDefinitiveMatch = true;
       }
     }
 
     if (matchedPrinting && matchedPrinting.oracleId === pending.oracleId) {
-      state.pendingCollectorRefine = null;
       state.voter.reset();
 
-      if (matchedPrinting.scryfallId === pending.scryfallId) {
-        state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+      if (isDefinitiveMatch) {
+        state.pendingCollectorRefine = null;
+
+        if (matchedPrinting.scryfallId === pending.scryfallId) {
+          state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+          return {
+            status: 'deduped',
+            gate,
+            latchCleared,
+            normalizedTitle,
+            parsedCollector,
+            voteDecision: null,
+            oracleId: pending.oracleId,
+            scryfallId: matchedPrinting.scryfallId,
+            printing: matchedPrinting,
+            matchSource: 'exact_printing',
+            needsDisambiguation: false,
+            candidatePrintings: [matchedPrinting],
+            scannedItem: null,
+            elapsedMs: Date.now() - startMs,
+            ocrDurationMs: frameResult.ocrDurationMs,
+            detectedCardRect,
+          };
+        }
+
+        const refinedItem = deps.refinePrinting
+          ? deps.refinePrinting({
+              scryfallId: matchedPrinting.scryfallId,
+              oracleId: pending.oracleId,
+              itemKey: pending.itemKey ?? undefined,
+              language: parsedCollector.language ?? undefined,
+            })
+          : null;
+
+        state.dedupLatch.latch(
+          pending.oracleId,
+          matchedPrinting.collectorNorm,
+          frameResult.lumaSignature,
+          timestampMs,
+        );
+
         return {
-          status: 'deduped',
+          status: 'matched',
+          refined: true,
           gate,
           latchCleared,
           normalizedTitle,
@@ -677,6 +1100,42 @@ export function processOcrFrame(
           matchSource: 'exact_printing',
           needsDisambiguation: false,
           candidatePrintings: [matchedPrinting],
+          scannedItem: refinedItem,
+          elapsedMs: Date.now() - startMs,
+          ocrDurationMs: frameResult.ocrDurationMs,
+          detectedCardRect,
+        };
+      }
+
+      // Partial multi-variant setCode-only match (setMatches.length > 1 without collectorNorm):
+      // Consume one attempt, keep pendingCollectorRefine armed while attempts remain so a
+      // subsequent frame reading the collector number can still upgrade the variant in place.
+      pending.attemptsRemaining -= 1;
+      const currentPrinting =
+        getOraclePrintings().find((p) => p.scryfallId === pending.scryfallId) ?? null;
+      const alreadyInTargetSet =
+        matchedPrinting.scryfallId === pending.scryfallId ||
+        (targetSet !== null && currentPrinting?.setCode.toLowerCase() === targetSet);
+
+      if (alreadyInTargetSet) {
+        if (pending.attemptsRemaining <= 0) {
+          state.pendingCollectorRefine = null;
+        }
+        state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+        const activePrinting = currentPrinting ?? matchedPrinting;
+        return {
+          status: 'deduped',
+          gate,
+          latchCleared,
+          normalizedTitle,
+          parsedCollector,
+          voteDecision: null,
+          oracleId: pending.oracleId,
+          scryfallId: pending.scryfallId,
+          printing: activePrinting,
+          matchSource: 'exact_printing',
+          needsDisambiguation: false,
+          candidatePrintings: [activePrinting],
           scannedItem: null,
           elapsedMs: Date.now() - startMs,
           ocrDurationMs: frameResult.ocrDurationMs,
@@ -684,6 +1143,8 @@ export function processOcrFrame(
         };
       }
 
+      // Focused printing was in a different set: refine in-place to the cheapest regular
+      // printing in targetSet, update pending.scryfallId, and keep pendingCollectorRefine armed.
       const refinedItem = deps.refinePrinting
         ? deps.refinePrinting({
             scryfallId: matchedPrinting.scryfallId,
@@ -692,6 +1153,14 @@ export function processOcrFrame(
             language: parsedCollector.language ?? undefined,
           })
         : null;
+
+      pending.scryfallId = matchedPrinting.scryfallId;
+      if (refinedItem?.key) {
+        pending.itemKey = refinedItem.key;
+      }
+      if (pending.attemptsRemaining <= 0) {
+        state.pendingCollectorRefine = null;
+      }
 
       state.dedupLatch.latch(
         pending.oracleId,
@@ -899,6 +1368,50 @@ export function processOcrFrame(
   const resolvedScryfallId =
     resolvedPrinting?.scryfallId ?? winner.canonicalScryfallId;
 
+  // Zero-Flash Variant Confirmation: when OCR matched title-only (`canonical_fallback`) on a
+  // multi-printing card, hold the HUD commit for up to 2 collector-strip passes (max ~350 ms)
+  // so we display the exact right set/variant on the FIRST flash instead of flashing a fallback!
+  if (
+    selected.matchSource === 'canonical_fallback' &&
+    printings.length > 1 &&
+    deps.refinePrinting
+  ) {
+    state.voter.reset();
+    state.pendingPrintingHold = {
+      oracleCard: winner,
+      normalizedTitle,
+      candidatePrintings: selected.candidatePrintings.length > 0 ? selected.candidatePrintings : printings,
+      fallbackPrinting: resolvedPrinting,
+      matchSource: selected.matchSource,
+      needsDisambiguation: selected.needsDisambiguation,
+      startedAtMs: timestampMs,
+      expiresAtMs: timestampMs + DEFAULT_PRINTING_HOLD_WINDOW_MS,
+      attemptsRemaining: DEFAULT_PRINTING_HOLD_MAX_ATTEMPTS,
+      lumaSignature: [...frameResult.lumaSignature],
+      ocrDurationMs: frameResult.ocrDurationMs,
+      artHashDebug: frameResult.artHashDebug ?? null,
+    };
+    return {
+      status: 'voting',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector: bestCollector,
+      voteDecision,
+      oracleId: winner.oracleId,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+      ocrDurationMs: frameResult.ocrDurationMs,
+      artHashDebug: frameResult.artHashDebug ?? null,
+      detectedCardRect,
+    };
+  }
+
   // Latch the card & reset the multi-frame voter window
   state.dedupLatch.latch(
     winner.oracleId,
@@ -916,22 +1429,7 @@ export function processOcrFrame(
     scannedAt: new Date(timestampMs).toISOString(),
   });
 
-  // Arm brief progressive collector-strip refinement when committing on title-only canonical fallback
-  if (
-    selected.matchSource === 'canonical_fallback' &&
-    printings.length > 1 &&
-    deps.refinePrinting
-  ) {
-    state.pendingCollectorRefine = {
-      oracleId: winner.oracleId,
-      scryfallId: resolvedScryfallId,
-      itemKey: scannedItem?.key ?? null,
-      expiresAtMs: timestampMs + DEFAULT_COLLECTOR_REFINE_WINDOW_MS,
-      attemptsRemaining: DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
-    };
-  } else {
-    state.pendingCollectorRefine = null;
-  }
+  state.pendingCollectorRefine = null;
 
   return {
     status: 'matched',
@@ -949,6 +1447,7 @@ export function processOcrFrame(
     scannedItem,
     elapsedMs: Date.now() - startMs,
     ocrDurationMs: frameResult.ocrDurationMs,
+    artHashDebug: frameResult.artHashDebug ?? null,
     detectedCardRect,
   };
 }
@@ -1381,6 +1880,7 @@ export class CardOcrPipeline {
         sameCardCooldownMs: options.sameCardCooldownMs,
       }),
       gateConfig: options.gateConfig ?? {},
+      pendingPrintingHold: null,
       pendingCollectorRefine: null,
       lastLiveLookupAtMs: -Infinity,
       liveInFlight: false,
@@ -1412,6 +1912,7 @@ export class CardOcrPipeline {
   clearLatch(reason: DedupLatchClearReason = 'manual_tap'): void {
     this.state.dedupLatch.clear(reason);
     this.state.voter.reset();
+    this.state.pendingPrintingHold = null;
     this.state.pendingCollectorRefine = null;
     this.state.lastLiveDedupKey = null;
     this.state.lastLiveNormalizedTitle = null;
@@ -1422,6 +1923,7 @@ export class CardOcrPipeline {
     this.state.prevSignature = null;
     this.state.dedupLatch.clear('session_reset');
     this.state.voter.reset();
+    this.state.pendingPrintingHold = null;
     this.state.pendingCollectorRefine = null;
     this.state.lastLiveLookupAtMs = -Infinity;
     this.state.liveInFlight = false;
@@ -1434,9 +1936,9 @@ export class CardOcrPipeline {
     return this.state.dedupLatch.isLatched();
   }
 
-  /** True while MultiFrameVoter is buffering Frame 1..N awaiting consensus on a card. */
+  /** True while MultiFrameVoter is buffering Frame 1..N or holding a multi-printing variant for collector confirmation. */
   isVoting(): boolean {
-    return this.state.voter.frameCount > 0;
+    return this.state.voter.frameCount > 0 || Boolean(this.state.pendingPrintingHold);
   }
 
   getLatchedSignature(): number[] | null {
@@ -1444,6 +1946,12 @@ export class CardOcrPipeline {
   }
 
   isPendingCollectorRefinement(nowMs?: number): boolean {
+    const hold = this.state.pendingPrintingHold;
+    if (hold && hold.attemptsRemaining > 0) {
+      if (nowMs === undefined || nowMs <= hold.expiresAtMs) {
+        return true;
+      }
+    }
     const pending = this.state.pendingCollectorRefine;
     if (!pending) return false;
     const latched = this.state.dedupLatch.getLatched();

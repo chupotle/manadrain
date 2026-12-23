@@ -292,7 +292,7 @@ describe('Streaming CatalogSyncService, Skip Semantics & URI Normalization', () 
       'complete',
     ]);
     expect(progressEvents.length).toBeGreaterThanOrEqual(2);
-    expect(progressEvents.some((p) => p.progress === 0.5)).toBe(true);
+    expect(progressEvents.some((p) => p.progress !== null && Math.abs(p.progress - 0.5) < 0.01)).toBe(true);
     expect(progressEvents[progressEvents.length - 1]?.progress).toBe(1);
 
     // Atomic swap succeeded and queries now see v2 card

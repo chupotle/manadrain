@@ -966,4 +966,118 @@ export class CatalogQueries {
       }
     });
   }
+
+  /**
+   * Resolves an exact `Printing` + parent `OracleCard` by `printings.rowid` in `< 0.1 ms`
+   * for native full-card perceptual hash matches (`full_card_hashes.printing_row_id`).
+   *
+   * Returns `null` if no catalog is attached, `printingRowId` is invalid, or not found.
+   */
+  getPrintingByRowId(printingRowId: number): ArtIdPrintingMatch | null {
+    if (!this.dbManager.hasCatalog() || !Number.isInteger(printingRowId) || printingRowId <= 0) {
+      return null;
+    }
+
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        interface JoinedRowIdRow extends PrintingRow {
+          oc_id: number;
+          oc_oracle_id: string;
+          oc_canonical_scryfall_id: string;
+          oc_name: string;
+          oc_front_name: string;
+          oc_name_norm: string;
+          oc_layout: string;
+          oc_edhrec_slug: string;
+          oc_edhrec_rank: number | null;
+          oc_global_num_decks: number | null;
+          oc_global_potential_decks: number | null;
+          oc_global_playrate_pct: number | null;
+          oc_salt: number | null;
+          oc_color_identity: string;
+          oc_type_line: string;
+          oc_mana_cost: string | null;
+          oc_is_legal_commander: number;
+          oc_pair_role: string;
+        }
+
+        const row = driver.queryFirst<JoinedRowIdRow>(
+          `SELECT
+             p.scryfall_id, p.oracle_id, p.set_code, p.set_name,
+             p.collector_number, p.collector_norm, p.released_at, p.rarity,
+             p.finishes_mask, p.border_color, p.frame_effects, p.promo_types,
+             p.tcgplayer_id, p.tcgplayer_etched_id, p.cardmarket_id,
+             p.image_small, p.image_normal, p.art_id,
+             o.id AS oc_id, o.oracle_id AS oc_oracle_id,
+             o.canonical_scryfall_id AS oc_canonical_scryfall_id,
+             o.name AS oc_name, o.front_name AS oc_front_name,
+             o.name_norm AS oc_name_norm, o.layout AS oc_layout,
+             o.edhrec_slug AS oc_edhrec_slug, o.edhrec_rank AS oc_edhrec_rank,
+             o.global_num_decks AS oc_global_num_decks,
+             o.global_potential_decks AS oc_global_potential_decks,
+             o.global_playrate_pct AS oc_global_playrate_pct,
+             o.salt AS oc_salt, o.color_identity AS oc_color_identity,
+             o.type_line AS oc_type_line, o.mana_cost AS oc_mana_cost,
+             o.is_legal_commander AS oc_is_legal_commander,
+             o.pair_role AS oc_pair_role
+           FROM ${CATALOG_ALIAS}.printings p
+           JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = p.oracle_id
+           WHERE p.rowid = ?
+           LIMIT 1`,
+          [printingRowId],
+        );
+
+        if (!row) {
+          return null;
+        }
+
+        return {
+          printing: mapPrinting(row),
+          card: mapOracleCard({
+            id: row.oc_id,
+            oracle_id: row.oc_oracle_id,
+            canonical_scryfall_id: row.oc_canonical_scryfall_id,
+            name: row.oc_name,
+            front_name: row.oc_front_name,
+            name_norm: row.oc_name_norm,
+            layout: row.oc_layout,
+            edhrec_slug: row.oc_edhrec_slug,
+            edhrec_rank: row.oc_edhrec_rank,
+            global_num_decks: row.oc_global_num_decks,
+            global_potential_decks: row.oc_global_potential_decks,
+            global_playrate_pct: row.oc_global_playrate_pct,
+            salt: row.oc_salt,
+            color_identity: row.oc_color_identity,
+            type_line: row.oc_type_line,
+            mana_cost: row.oc_mana_cost,
+            is_legal_commander: row.oc_is_legal_commander,
+            pair_role: row.oc_pair_role,
+          }),
+        };
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  /**
+   * Returns the number of rows in `catalog.full_card_hashes`, or `0` if the attached
+   * catalog predates the `full_card_hashes` table or no catalog is attached.
+   */
+  getFullCardHashCount(): number {
+    if (!this.dbManager.hasCatalog()) {
+      return 0;
+    }
+
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        const row = driver.queryFirst<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM ${CATALOG_ALIAS}.full_card_hashes`,
+        );
+        return row?.cnt ?? 0;
+      } catch {
+        return 0;
+      }
+    });
+  }
 }

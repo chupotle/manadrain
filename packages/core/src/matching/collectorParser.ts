@@ -178,11 +178,14 @@ export function parseCollectorStrip(bottomText: string): CollectorStripResult | 
     }
   }
 
-  // 2b. Post-2023 & Promo format: `R 0183 MKM · EN`, `M 0042 · DSK · EN`, `P 0110★ LTR`
+  // 2b. Post-2023 & Promo format: `R 0183 MKM · EN`, `M 0042 · DSK · EN`, `P 0110★ LTR`,
+  //     plus fused OCR kerning like `M0324` (leading `0` avoids colliding with set codes like `M21`).
   if (!collectorNorm) {
     const modernRegex =
       /(?:^|[\s·•\-|])([CURMPLSBT])\s+([O0-9]{1,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\s·•\-|])/;
-    const modernMatch = modernRegex.exec(cleaned);
+    const fusedModernRegex =
+      /(?:^|[\s·•\-|])([CURMPLSBT])([O0]\d{2,3}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\s·•\-|])/;
+    const modernMatch = modernRegex.exec(cleaned) ?? fusedModernRegex.exec(cleaned);
     if (modernMatch) {
       const rCode = modernMatch[1]!.toUpperCase();
       const rawNum = fixCollectorOcrDigits(modernMatch[2]!);

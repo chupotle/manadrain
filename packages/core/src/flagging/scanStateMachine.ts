@@ -488,7 +488,9 @@ export function scanStateReducer(
         focusedKey: destKey,
         // Leave defaultNextFinish unchanged unless foilLock is enabled
         defaultNextFinish: state.foilLock ? 'foil' : state.defaultNextFinish,
-        clearDedupLatch: true,
+        // Preserve dedup latch so toggling Foil/Etched on a card sitting in the chute
+        // updates its finish & price in place without rescanning it as a new copy.
+        clearDedupLatch: state.clearDedupLatch,
         lastCue: {
           itemKey: destKey,
           audioCue: evaluation.audioCue,

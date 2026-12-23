@@ -24,6 +24,30 @@ public struct ArtHashMatchResult {
   public let tier: String
   public let orientation: Int
   public let hashDurationMs: Double
+  public let matchKind: String
+  public let printingRowId: Int
+
+  public init(
+    artId: Int,
+    oracleRowId: Int,
+    distance: Int,
+    margin: Int,
+    tier: String,
+    orientation: Int,
+    hashDurationMs: Double,
+    matchKind: String = "art_crop",
+    printingRowId: Int = 0
+  ) {
+    self.artId = artId
+    self.oracleRowId = oracleRowId
+    self.distance = distance
+    self.margin = margin
+    self.tier = tier
+    self.orientation = orientation
+    self.hashDurationMs = hashDurationMs
+    self.matchKind = matchKind
+    self.printingRowId = printingRowId
+  }
 }
 
 public struct ComputedArtHash {
@@ -32,6 +56,12 @@ public struct ComputedArtHash {
   public let h2: UInt64
   public let h3: UInt64
   public let isMonochrome: Bool
+}
+
+public struct DetectedCardBounds {
+  public let rect: CGRect
+  public let isLandscape: Bool
+  public let source: String
 }
 
 private final class ArtHashTable {
@@ -46,6 +76,30 @@ private final class ArtHashTable {
     self.artIds = artIds
     self.oracleRowIds = oracleRowIds
   }
+}
+
+private final class FullCardHashTable {
+  let count: Int
+  let hashes: [UInt64]
+  let printingRowIds: [Int32]
+  let oracleRowIds: [Int32]
+
+  init(count: Int, hashes: [UInt64], printingRowIds: [Int32], oracleRowIds: [Int32]) {
+    self.count = count
+    self.hashes = hashes
+    self.printingRowIds = printingRowIds
+    self.oracleRowIds = oracleRowIds
+  }
+}
+
+public struct ArtHashDebugInfo {
+  public let loadedCount: Int
+  public let fullCount: Int
+  public let usedBounds: Bool
+  public let boundsSource: String
+  public let bestDist: Int
+  public let margin: Int
+  public let rect: CGRect?
 }
 
 public final class ArtHashIndex {
@@ -63,8 +117,11 @@ public final class ArtHashIndex {
   private static let monoMaxDist = 16
   private static let monoMinMargin = 7
 
-  private static let cardAspectMin = 0.62
-  private static let cardAspectMax = 0.82
+  private static let cardAspectMin = 0.58
+  private static let cardAspectMax = 0.86
+  private static let landscapeAspectMin = 1.16
+  private static let landscapeAspectMax = 1.72
+  private static let fullCardInsetRatio = 0.03
   private static let boundsGridSize = 64
 
   public static let defaultCardGuideRect = CGRect(x: 0.08, y: 0.14, width: 0.84, height: 0.66)
@@ -82,12 +139,21 @@ public final class ArtHashIndex {
 
   private let lock = NSLock()
   private var table: ArtHashTable?
+  private var fullTable: FullCardHashTable?
+  private var _lastDebugInfo: ArtHashDebugInfo?
 
   private init() {}
 
+  public func getLastDebugInfo() -> ArtHashDebugInfo? {
+    lock.lock()
+    let info = _lastDebugInfo
+    lock.unlock()
+    return info
+  }
+
   public func isLoaded() -> Bool {
     lock.lock()
-    let loaded = (table?.count ?? 0) > 0
+    let loaded = (table?.count ?? 0) > 0 || (fullTable?.count ?? 0) > 0
     lock.unlock()
     return loaded
   }
@@ -99,9 +165,17 @@ public final class ArtHashIndex {
     return c
   }
 
+  public func getFullCardLoadedCount() -> Int {
+    lock.lock()
+    let c = fullTable?.count ?? 0
+    lock.unlock()
+    return c
+  }
+
   public func clear() {
     lock.lock()
     table = nil
+    fullTable = nil
     lock.unlock()
   }
 
@@ -147,9 +221,9 @@ public final class ArtHashIndex {
       (UInt64(ptr[offset + 7]) << 56)
   }
 
-  /// Loads `art_hashes(art_id, oracle_row_id, hash)` from a read-only SQLite catalog DB
-  /// into flat arrays and atomically swaps the active index.
-  /// Returns `0` gracefully on legacy pre-art-hash catalogs or missing files.
+  /// Loads `art_hashes(art_id, oracle_row_id, hash)` and `full_card_hashes(printing_row_id, oracle_row_id, hash)`
+  /// (when present) from a read-only SQLite catalog DB into flat arrays and atomically swaps both active indexes.
+  /// Returns total loaded count (`0` gracefully on legacy catalogs or missing files).
   public func loadFromCatalogDb(_ dbPath: String) -> Int {
     let path = normalizePath(dbPath)
     guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
@@ -165,70 +239,109 @@ public final class ArtHashIndex {
     }
     defer { sqlite3_close(handle) }
 
-    // Check if `art_hashes` table exists (graceful 0 on legacy catalogs)
-    var checkStmt: OpaquePointer?
-    let checkSql = "SELECT name FROM sqlite_master WHERE type='table' AND name='art_hashes'"
-    guard sqlite3_prepare_v2(handle, checkSql, -1, &checkStmt, nil) == SQLITE_OK else {
-      clear()
-      return 0
-    }
-    let hasTable = (sqlite3_step(checkStmt) == SQLITE_ROW)
-    sqlite3_finalize(checkStmt)
-    guard hasTable else {
-      clear()
-      return 0
-    }
-
-    // Count rows for exact pre-allocation
-    var countStmt: OpaquePointer?
-    var expectedCount = 0
-    if sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM art_hashes", -1, &countStmt, nil) == SQLITE_OK {
-      if sqlite3_step(countStmt) == SQLITE_ROW {
-        expectedCount = Int(sqlite3_column_int(countStmt, 0))
+    func hasTable(_ tableName: String) -> Bool {
+      var checkStmt: OpaquePointer?
+      let sql = "SELECT name FROM sqlite_master WHERE type='table' AND name='\(tableName)'"
+      guard sqlite3_prepare_v2(handle, sql, -1, &checkStmt, nil) == SQLITE_OK else {
+        return false
       }
-      sqlite3_finalize(countStmt)
-    }
-    guard expectedCount > 0 else {
-      clear()
-      return 0
+      let exists = (sqlite3_step(checkStmt) == SQLITE_ROW)
+      sqlite3_finalize(checkStmt)
+      return exists
     }
 
-    var hashes = [UInt64](repeating: 0, count: expectedCount * 4)
-    var artIds = [Int32](repeating: 0, count: expectedCount)
-    var oracleRowIds = [Int32](repeating: 0, count: expectedCount)
-    var idx = 0
-
-    var stmt: OpaquePointer?
-    let selectSql = "SELECT art_id, oracle_row_id, hash FROM art_hashes ORDER BY art_id"
-    guard sqlite3_prepare_v2(handle, selectSql, -1, &stmt, nil) == SQLITE_OK else {
-      clear()
-      return 0
-    }
-    defer { sqlite3_finalize(stmt) }
-
-    while sqlite3_step(stmt) == SQLITE_ROW && idx < expectedCount {
-      let byteCount = sqlite3_column_bytes(stmt, 2)
-      guard byteCount == 32, let rawBlob = sqlite3_column_blob(stmt, 2) else {
-        continue
+    func countRows(_ tableName: String) -> Int {
+      var countStmt: OpaquePointer?
+      var cnt = 0
+      if sqlite3_prepare_v2(handle, "SELECT COUNT(*) FROM \(tableName)", -1, &countStmt, nil) == SQLITE_OK {
+        if sqlite3_step(countStmt) == SQLITE_ROW {
+          cnt = Int(sqlite3_column_int(countStmt, 0))
+        }
+        sqlite3_finalize(countStmt)
       }
-      let ptr = rawBlob.assumingMemoryBound(to: UInt8.self)
-      artIds[idx] = sqlite3_column_int(stmt, 0)
-      oracleRowIds[idx] = sqlite3_column_int(stmt, 1)
-      let base = idx << 2
-      hashes[base] = readLeUInt64(ptr, offset: 0)
-      hashes[base + 1] = readLeUInt64(ptr, offset: 8)
-      hashes[base + 2] = readLeUInt64(ptr, offset: 16)
-      hashes[base + 3] = readLeUInt64(ptr, offset: 24)
-      idx += 1
+      return cnt
     }
 
-    let newTable: ArtHashTable? = idx > 0
-      ? ArtHashTable(count: idx, hashes: hashes, artIds: artIds, oracleRowIds: oracleRowIds)
-      : nil
+    // 1. Load art_hashes if present
+    var newArtTable: ArtHashTable? = nil
+    var artIdx = 0
+    if hasTable("art_hashes") {
+      let expectedArt = countRows("art_hashes")
+      if expectedArt > 0 {
+        var hashes = [UInt64](repeating: 0, count: expectedArt * 4)
+        var artIds = [Int32](repeating: 0, count: expectedArt)
+        var oracleRowIds = [Int32](repeating: 0, count: expectedArt)
+        var stmt: OpaquePointer?
+        let selectSql = "SELECT art_id, oracle_row_id, hash FROM art_hashes ORDER BY art_id"
+        if sqlite3_prepare_v2(handle, selectSql, -1, &stmt, nil) == SQLITE_OK {
+          defer { sqlite3_finalize(stmt) }
+          while sqlite3_step(stmt) == SQLITE_ROW && artIdx < expectedArt {
+            let byteCount = sqlite3_column_bytes(stmt, 2)
+            guard byteCount == 32, let rawBlob = sqlite3_column_blob(stmt, 2) else {
+              continue
+            }
+            let ptr = rawBlob.assumingMemoryBound(to: UInt8.self)
+            artIds[artIdx] = sqlite3_column_int(stmt, 0)
+            oracleRowIds[artIdx] = sqlite3_column_int(stmt, 1)
+            let base = artIdx << 2
+            hashes[base] = readLeUInt64(ptr, offset: 0)
+            hashes[base + 1] = readLeUInt64(ptr, offset: 8)
+            hashes[base + 2] = readLeUInt64(ptr, offset: 16)
+            hashes[base + 3] = readLeUInt64(ptr, offset: 24)
+            artIdx += 1
+          }
+          if artIdx > 0 {
+            newArtTable = ArtHashTable(count: artIdx, hashes: hashes, artIds: artIds, oracleRowIds: oracleRowIds)
+          }
+        }
+      }
+    }
+
+    // 2. Load full_card_hashes if present
+    var newFullTable: FullCardHashTable? = nil
+    var fullIdx = 0
+    if hasTable("full_card_hashes") {
+      let expectedFull = countRows("full_card_hashes")
+      if expectedFull > 0 {
+        var fullHashes = [UInt64](repeating: 0, count: expectedFull * 4)
+        var printingRowIds = [Int32](repeating: 0, count: expectedFull)
+        var fullOracleRowIds = [Int32](repeating: 0, count: expectedFull)
+        var stmt: OpaquePointer?
+        let selectSql = "SELECT printing_row_id, oracle_row_id, hash FROM full_card_hashes ORDER BY printing_row_id"
+        if sqlite3_prepare_v2(handle, selectSql, -1, &stmt, nil) == SQLITE_OK {
+          defer { sqlite3_finalize(stmt) }
+          while sqlite3_step(stmt) == SQLITE_ROW && fullIdx < expectedFull {
+            let byteCount = sqlite3_column_bytes(stmt, 2)
+            guard byteCount == 32, let rawBlob = sqlite3_column_blob(stmt, 2) else {
+              continue
+            }
+            let ptr = rawBlob.assumingMemoryBound(to: UInt8.self)
+            printingRowIds[fullIdx] = sqlite3_column_int(stmt, 0)
+            fullOracleRowIds[fullIdx] = sqlite3_column_int(stmt, 1)
+            let base = fullIdx << 2
+            fullHashes[base] = readLeUInt64(ptr, offset: 0)
+            fullHashes[base + 1] = readLeUInt64(ptr, offset: 8)
+            fullHashes[base + 2] = readLeUInt64(ptr, offset: 16)
+            fullHashes[base + 3] = readLeUInt64(ptr, offset: 24)
+            fullIdx += 1
+          }
+          if fullIdx > 0 {
+            newFullTable = FullCardHashTable(
+              count: fullIdx,
+              hashes: fullHashes,
+              printingRowIds: printingRowIds,
+              oracleRowIds: fullOracleRowIds
+            )
+          }
+        }
+      }
+    }
+
     lock.lock()
-    table = newTable
+    table = newArtTable
+    fullTable = newFullTable
     lock.unlock()
-    return idx
+    return artIdx + fullIdx
   }
 
   /// Computes canonical 256-bit YCbCr perceptual art-hash words (`h0, h1, h2, h3`) + monochrome
@@ -341,6 +454,13 @@ public final class ArtHashIndex {
     return ComputedArtHash(h0: h0, h1: h1, h2: h2, h3: h3, isMonochrome: isMonochrome)
   }
 
+  private struct MatchScanResult {
+    let match: ArtHashMatchResult?
+    let loadedCount: Int
+    let bestDist: Int
+    let margin: Int
+  }
+
   /// Scans the loaded art-hash table in a tight loop using `UInt64.nonzeroBitCount`.
   public func match(
     h0: UInt64,
@@ -351,12 +471,32 @@ public final class ArtHashIndex {
     orientation: Int = 0,
     hashDurationMs: Double = 0.0
   ) -> ArtHashMatchResult? {
+    return matchWithStats(
+      h0: h0,
+      h1: h1,
+      h2: h2,
+      h3: h3,
+      isMonochrome: isMonochrome,
+      orientation: orientation,
+      hashDurationMs: hashDurationMs
+    ).match
+  }
+
+  private func matchWithStats(
+    h0: UInt64,
+    h1: UInt64,
+    h2: UInt64,
+    h3: UInt64,
+    isMonochrome: Bool,
+    orientation: Int = 0,
+    hashDurationMs: Double = 0.0
+  ) -> MatchScanResult {
     lock.lock()
     let activeTable = table
     lock.unlock()
 
     guard let activeTable = activeTable, activeTable.count > 0 else {
-      return nil
+      return MatchScanResult(match: nil, loadedCount: 0, bestDist: Int.max, margin: 0)
     }
 
     let count = activeTable.count
@@ -407,36 +547,144 @@ public final class ArtHashIndex {
       }
     }
 
-    guard bestIdx >= 0 else { return nil }
+    guard bestIdx >= 0 else {
+      return MatchScanResult(match: nil, loadedCount: count, bestDist: Int.max, margin: 0)
+    }
 
     let maxBits = isMonochrome ? 128 : 256
     let effectiveSecond = (secondDiffOracleDist == Int.max) ? maxBits : secondDiffOracleDist
     let margin = effectiveSecond - bestDist
 
-    let tier: String
+    let tier: String?
     if isMonochrome {
-      guard bestDist <= Self.monoMaxDist && margin >= Self.monoMinMargin else { return nil }
-      tier = "B"
+      tier = (bestDist <= Self.monoMaxDist && margin >= Self.monoMinMargin) ? "B" : nil
     } else if bestDist <= Self.tierAMaxDist && margin >= Self.tierAMinMargin {
       tier = "A"
     } else if bestDist <= Self.tierBMaxDist && margin >= Self.tierBMinMargin {
       tier = "B"
     } else {
-      return nil
+      tier = nil
     }
 
-    return ArtHashMatchResult(
-      artId: Int(activeTable.artIds[bestIdx]),
-      oracleRowId: Int(bestOracle),
-      distance: bestDist,
-      margin: margin,
-      tier: tier,
-      orientation: orientation,
-      hashDurationMs: hashDurationMs
-    )
+    let hit: ArtHashMatchResult? = tier.map {
+      ArtHashMatchResult(
+        artId: Int(activeTable.artIds[bestIdx]),
+        oracleRowId: Int(bestOracle),
+        distance: bestDist,
+        margin: margin,
+        tier: $0,
+        orientation: orientation,
+        hashDurationMs: hashDurationMs,
+        matchKind: "art_crop",
+        printingRowId: 0
+      )
+    }
+
+    return MatchScanResult(match: hit, loadedCount: count, bestDist: bestDist, margin: margin)
   }
 
-  /// Zero-copy Stage 0.5 art-hash extraction & matching directly from a locked `CVPixelBuffer`.
+  private func matchFullCardWithStats(
+    h0: UInt64,
+    h1: UInt64,
+    h2: UInt64,
+    h3: UInt64,
+    isMonochrome: Bool,
+    orientation: Int = 0,
+    hashDurationMs: Double = 0.0
+  ) -> MatchScanResult {
+    lock.lock()
+    let activeTable = fullTable
+    lock.unlock()
+
+    guard let activeTable = activeTable, activeTable.count > 0 else {
+      return MatchScanResult(match: nil, loadedCount: 0, bestDist: Int.max, margin: 0)
+    }
+
+    let count = activeTable.count
+    var bestDist = Int.max
+    var bestIdx = -1
+    var bestOracle: Int32 = -1
+    var secondDiffOracleDist = Int.max
+
+    activeTable.hashes.withUnsafeBufferPointer { hashPtr in
+      activeTable.oracleRowIds.withUnsafeBufferPointer { oraclePtr in
+        if isMonochrome {
+          for i in 0..<count {
+            let base = i << 2
+            let d = (h0 ^ hashPtr[base]).nonzeroBitCount +
+              (h1 ^ hashPtr[base + 1]).nonzeroBitCount
+            let oracle = oraclePtr[i]
+            if d < bestDist {
+              if bestIdx >= 0 && oracle != bestOracle {
+                secondDiffOracleDist = bestDist
+              }
+              bestDist = d
+              bestIdx = i
+              bestOracle = oracle
+            } else if oracle != bestOracle && d < secondDiffOracleDist {
+              secondDiffOracleDist = d
+            }
+          }
+        } else {
+          for i in 0..<count {
+            let base = i << 2
+            let d = (h0 ^ hashPtr[base]).nonzeroBitCount +
+              (h1 ^ hashPtr[base + 1]).nonzeroBitCount +
+              (h2 ^ hashPtr[base + 2]).nonzeroBitCount +
+              (h3 ^ hashPtr[base + 3]).nonzeroBitCount
+            let oracle = oraclePtr[i]
+            if d < bestDist {
+              if bestIdx >= 0 && oracle != bestOracle {
+                secondDiffOracleDist = bestDist
+              }
+              bestDist = d
+              bestIdx = i
+              bestOracle = oracle
+            } else if oracle != bestOracle && d < secondDiffOracleDist {
+              secondDiffOracleDist = d
+            }
+          }
+        }
+      }
+    }
+
+    guard bestIdx >= 0 else {
+      return MatchScanResult(match: nil, loadedCount: count, bestDist: Int.max, margin: 0)
+    }
+
+    let maxBits = isMonochrome ? 128 : 256
+    let effectiveSecond = (secondDiffOracleDist == Int.max) ? maxBits : secondDiffOracleDist
+    let margin = effectiveSecond - bestDist
+
+    let tier: String?
+    if isMonochrome {
+      tier = (bestDist <= Self.monoMaxDist && margin >= Self.monoMinMargin) ? "B" : nil
+    } else if bestDist <= Self.tierAMaxDist && margin >= Self.tierAMinMargin {
+      tier = "A"
+    } else if bestDist <= Self.tierBMaxDist && margin >= Self.tierBMinMargin {
+      tier = "B"
+    } else {
+      tier = nil
+    }
+
+    let hit: ArtHashMatchResult? = tier.map {
+      ArtHashMatchResult(
+        artId: 0,
+        oracleRowId: Int(bestOracle),
+        distance: bestDist,
+        margin: margin,
+        tier: $0,
+        orientation: orientation,
+        hashDurationMs: hashDurationMs,
+        matchKind: "full_card",
+        printingRowId: Int(activeTable.printingRowIds[bestIdx])
+      )
+    }
+
+    return MatchScanResult(match: hit, loadedCount: count, bestDist: bestDist, margin: margin)
+  }
+
+  /// Zero-copy Stage 0.5 dual-index hash extraction & matching directly from a locked `CVPixelBuffer`.
   /// Supports bi-planar YCbCr (`420v`/`420f`, plane 0 = Y, plane 1 = interleaved CbCr)
   /// as well as non-planar BGRA fallback.
   public func computeAndMatchFromPixelBuffer(
@@ -534,22 +782,20 @@ public final class ArtHashIndex {
       return (128.0, 128.0)
     }
 
-    let detected = detectCardBoundsOnLightBg(
+    let bounds = detectCardBounds(
       uprightWidth: uprightWidth,
       uprightHeight: uprightHeight,
       sampleLuma: { Int(sampleY($0, $1)) }
     )
-    let cardRect: CGRect = {
-      if let det = detected {
-        let aspect = (Double(det.width) * Double(uprightWidth)) / max(1.0, Double(det.height) * Double(uprightHeight))
-        if aspect >= Self.cardAspectMin && aspect <= Self.cardAspectMax {
-          return det
-        }
-      }
-      return Self.defaultCardGuideRect
-    }()
+    let usedBounds = bounds != nil
+    let boundsSource = bounds?.source ?? "guide"
+    let isLandscape = bounds?.isLandscape ?? false
+    let cardRect: CGRect = bounds?.rect ?? Self.defaultCardGuideRect
 
-    func computeForArtRect(_ artRect: CGRect, flip180: Bool) -> ComputedArtHash {
+    let artCount = getLoadedCount()
+    let fullCount = getFullCardLoadedCount()
+
+    func computeForRect(_ artRect: CGRect, cardRotation: Int) -> ComputedArtHash {
       let cropX0 = min(max(Int(Double(artRect.minX) * Double(uprightWidth)), 0), uprightWidth - 1)
       let cropY0 = min(max(Int(Double(artRect.minY) * Double(uprightHeight)), 0), uprightHeight - 1)
       let cropXMax = min(max(Int(Double(artRect.maxX) * Double(uprightWidth)), cropX0 + 1), uprightWidth)
@@ -562,17 +808,49 @@ public final class ArtHashIndex {
       var cb8 = [Float](repeating: 128, count: 8 * 8)
       var cr8 = [Float](repeating: 128, count: 8 * 8)
 
+      let rot = (cardRotation == 90 || cardRotation == 180 || cardRotation == 270) ? cardRotation : 0
+
+      func cellBounds(dr: Int, dc: Int, outRows: Int, outCols: Int) -> (Int, Int, Int, Int) {
+        switch rot {
+        case 180:
+          let srcDr = outRows - 1 - dr
+          let srcDc = outCols - 1 - dc
+          let x0 = cropX0 + (srcDc * cropW) / outCols
+          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((srcDc + 1) * cropW) / outCols))
+          let y0 = cropY0 + (srcDr * cropH) / outRows
+          let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((srcDr + 1) * cropH) / outRows))
+          return (x0, x1, y0, y1)
+        case 90:
+          let srcXIdx = outRows - 1 - dr
+          let srcYIdx = dc
+          let x0 = cropX0 + (srcXIdx * cropW) / outRows
+          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((srcXIdx + 1) * cropW) / outRows))
+          let y0 = cropY0 + (srcYIdx * cropH) / outCols
+          let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((srcYIdx + 1) * cropH) / outCols))
+          return (x0, x1, y0, y1)
+        case 270:
+          let srcXIdx = dr
+          let srcYIdx = outCols - 1 - dc
+          let x0 = cropX0 + (srcXIdx * cropW) / outRows
+          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((srcXIdx + 1) * cropW) / outRows))
+          let y0 = cropY0 + (srcYIdx * cropH) / outCols
+          let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((srcYIdx + 1) * cropH) / outCols))
+          return (x0, x1, y0, y1)
+        default:
+          let x0 = cropX0 + (dc * cropW) / outCols
+          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((dc + 1) * cropW) / outCols))
+          let y0 = cropY0 + (dr * cropH) / outRows
+          let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((dr + 1) * cropH) / outRows))
+          return (x0, x1, y0, y1)
+        }
+      }
+
       // 1. 32x32 Y
       for dr in 0..<32 {
-        let srcDr = flip180 ? (31 - dr) : dr
-        let y0 = cropY0 + (srcDr * cropH) / 32
-        let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((srcDr + 1) * cropH) / 32))
-        let stepY = max(1, (y1 - y0) / 4)
         for dc in 0..<32 {
-          let srcDc = flip180 ? (31 - dc) : dc
-          let x0 = cropX0 + (srcDc * cropW) / 32
-          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((srcDc + 1) * cropW) / 32))
+          let (x0, x1, y0, y1) = cellBounds(dr: dr, dc: dc, outRows: 32, outCols: 32)
           let stepX = max(1, (x1 - x0) / 4)
+          let stepY = max(1, (y1 - y0) / 4)
           var sum = 0.0
           var cnt = 0
           var py = y0
@@ -591,15 +869,10 @@ public final class ArtHashIndex {
 
       // 2. 9x8 Y
       for dr in 0..<8 {
-        let srcDr = flip180 ? (7 - dr) : dr
-        let y0 = cropY0 + (srcDr * cropH) / 8
-        let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((srcDr + 1) * cropH) / 8))
-        let stepY = max(1, (y1 - y0) / 6)
         for dc in 0..<9 {
-          let srcDc = flip180 ? (8 - dc) : dc
-          let x0 = cropX0 + (srcDc * cropW) / 9
-          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((srcDc + 1) * cropW) / 9))
+          let (x0, x1, y0, y1) = cellBounds(dr: dr, dc: dc, outRows: 8, outCols: 9)
           let stepX = max(1, (x1 - x0) / 6)
+          let stepY = max(1, (y1 - y0) / 6)
           var sum = 0.0
           var cnt = 0
           var py = y0
@@ -618,15 +891,10 @@ public final class ArtHashIndex {
 
       // 3. 8x8 Cb & Cr
       for dr in 0..<8 {
-        let srcDr = flip180 ? (7 - dr) : dr
-        let y0 = cropY0 + (srcDr * cropH) / 8
-        let y1 = min(cropYMax, max(y0 + 1, cropY0 + ((srcDr + 1) * cropH) / 8))
-        let stepY = max(2, (y1 - y0) / 6)
         for dc in 0..<8 {
-          let srcDc = flip180 ? (7 - dc) : dc
-          let x0 = cropX0 + (srcDc * cropW) / 8
-          let x1 = min(cropXMax, max(x0 + 1, cropX0 + ((srcDc + 1) * cropW) / 8))
+          let (x0, x1, y0, y1) = cellBounds(dr: dr, dc: dc, outRows: 8, outCols: 8)
           let stepX = max(2, (x1 - x0) / 6)
+          let stepY = max(2, (y1 - y0) / 6)
           var cbSum = 0.0
           var crSum = 0.0
           var cnt = 0
@@ -651,45 +919,140 @@ public final class ArtHashIndex {
       return computeHashWordsFromYCbCr(y32x32: y32, y9x8: y9x8, cb8x8: cb8, cr8x8: cr8)
     }
 
-    // 0° Upright art box: x: 9.5%..90.5%, y: 12.5%..54.5%
-    let uprightArtRect = CGRect(
-      x: cardRect.minX + cardRect.width * 0.095,
-      y: cardRect.minY + cardRect.height * 0.125,
-      width: cardRect.width * 0.81,
-      height: cardRect.height * 0.42
-    )
-    let uprightHash = computeForArtRect(uprightArtRect, flip180: false)
-    let uprightMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-    if let uprightMatch = match(
-      h0: uprightHash.h0,
-      h1: uprightHash.h1,
-      h2: uprightHash.h2,
-      h3: uprightHash.h3,
-      isMonochrome: uprightHash.isMonochrome,
-      orientation: 0,
-      hashDurationMs: uprightMs
-    ) {
-      return uprightMatch
+    var bestDebugDist = Int.max
+    var bestDebugMargin = 0
+
+    // 1. Full-Card Hash Pass (when full_card_hashes is populated)
+    if fullCount > 0 {
+      let insetX = Double(cardRect.width) * Self.fullCardInsetRatio
+      let insetY = Double(cardRect.height) * Self.fullCardInsetRatio
+      let fullRect = CGRect(
+        x: Double(cardRect.minX) + insetX,
+        y: Double(cardRect.minY) + insetY,
+        width: max(0.01, Double(cardRect.width) - 2.0 * insetX),
+        height: max(0.01, Double(cardRect.height) - 2.0 * insetY)
+      )
+      let orientations = isLandscape ? [90, 270, 0, 180] : [0, 180, 90, 270]
+      for ori in orientations {
+        let fullHash = computeForRect(fullRect, cardRotation: ori)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        let scan = matchFullCardWithStats(
+          h0: fullHash.h0,
+          h1: fullHash.h1,
+          h2: fullHash.h2,
+          h3: fullHash.h3,
+          isMonochrome: fullHash.isMonochrome,
+          orientation: ori,
+          hashDurationMs: elapsedMs
+        )
+        if scan.bestDist < bestDebugDist {
+          bestDebugDist = scan.bestDist
+          bestDebugMargin = scan.margin
+        }
+        if let hit = scan.match {
+          lock.lock()
+          _lastDebugInfo = ArtHashDebugInfo(
+            loadedCount: artCount,
+            fullCount: fullCount,
+            usedBounds: usedBounds,
+            boundsSource: boundsSource,
+            bestDist: scan.bestDist,
+            margin: scan.margin,
+            rect: usedBounds ? cardRect : nil
+          )
+          lock.unlock()
+          return hit
+        }
+      }
     }
 
-    // 180° Upside-Down art box (only if 0° misses): x: 9.5%..90.5%, y: 45.5%..87.5%
-    let invertedArtRect = CGRect(
-      x: cardRect.minX + cardRect.width * 0.095,
-      y: cardRect.minY + cardRect.height * 0.455,
-      width: cardRect.width * 0.81,
-      height: cardRect.height * 0.42
+    // 2. Art-Crop Hash Pass (when full-card misses or isn't seeded yet)
+    if artCount > 0 && !isLandscape {
+      // 0° Upright art box: x: 9.5%..90.5%, y: 12.5%..54.5%
+      let uprightArtRect = CGRect(
+        x: cardRect.minX + cardRect.width * 0.095,
+        y: cardRect.minY + cardRect.height * 0.125,
+        width: cardRect.width * 0.81,
+        height: cardRect.height * 0.42
+      )
+      let uprightHash = computeForRect(uprightArtRect, cardRotation: 0)
+      let uprightMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+      let uprightScan = matchWithStats(
+        h0: uprightHash.h0,
+        h1: uprightHash.h1,
+        h2: uprightHash.h2,
+        h3: uprightHash.h3,
+        isMonochrome: uprightHash.isMonochrome,
+        orientation: 0,
+        hashDurationMs: uprightMs
+      )
+      if uprightScan.bestDist < bestDebugDist {
+        bestDebugDist = uprightScan.bestDist
+        bestDebugMargin = uprightScan.margin
+      }
+      if let uprightMatch = uprightScan.match {
+        lock.lock()
+        _lastDebugInfo = ArtHashDebugInfo(
+          loadedCount: artCount,
+          fullCount: fullCount,
+          usedBounds: usedBounds,
+          boundsSource: boundsSource,
+          bestDist: uprightScan.bestDist,
+          margin: uprightScan.margin,
+          rect: usedBounds ? cardRect : nil
+        )
+        lock.unlock()
+        return uprightMatch
+      }
+
+      // 180° Upside-Down art box (only if 0° misses): x: 9.5%..90.5%, y: 45.5%..87.5%
+      let invertedArtRect = CGRect(
+        x: cardRect.minX + cardRect.width * 0.095,
+        y: cardRect.minY + cardRect.height * 0.455,
+        width: cardRect.width * 0.81,
+        height: cardRect.height * 0.42
+      )
+      let invertedHash = computeForRect(invertedArtRect, cardRotation: 180)
+      let totalMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+      let invertedScan = matchWithStats(
+        h0: invertedHash.h0,
+        h1: invertedHash.h1,
+        h2: invertedHash.h2,
+        h3: invertedHash.h3,
+        isMonochrome: invertedHash.isMonochrome,
+        orientation: 180,
+        hashDurationMs: totalMs
+      )
+      if invertedScan.bestDist < bestDebugDist {
+        bestDebugDist = invertedScan.bestDist
+        bestDebugMargin = invertedScan.margin
+      }
+      lock.lock()
+      _lastDebugInfo = ArtHashDebugInfo(
+        loadedCount: artCount,
+        fullCount: fullCount,
+        usedBounds: usedBounds,
+        boundsSource: boundsSource,
+        bestDist: bestDebugDist,
+        margin: bestDebugMargin,
+        rect: usedBounds ? cardRect : nil
+      )
+      lock.unlock()
+      return invertedScan.match
+    }
+
+    lock.lock()
+    _lastDebugInfo = ArtHashDebugInfo(
+      loadedCount: artCount,
+      fullCount: fullCount,
+      usedBounds: usedBounds,
+      boundsSource: boundsSource,
+      bestDist: bestDebugDist,
+      margin: bestDebugMargin,
+      rect: usedBounds ? cardRect : nil
     )
-    let invertedHash = computeForArtRect(invertedArtRect, flip180: true)
-    let totalMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-    return match(
-      h0: invertedHash.h0,
-      h1: invertedHash.h1,
-      h2: invertedHash.h2,
-      h3: invertedHash.h3,
-      isMonochrome: invertedHash.isMonochrome,
-      orientation: 180,
-      hashDurationMs: totalMs
-    )
+    lock.unlock()
+    return nil
   }
 
   private func findLongestSpan(_ active: [Bool]) -> (Int, Int)? {
@@ -732,7 +1095,64 @@ public final class ArtHashIndex {
     return bestStart >= 0 ? (bestStart, bestEnd) : nil
   }
 
-  private func detectCardBoundsOnLightBg(
+  /// Unified `< 0.35 ms` 64x64 card bounds detector:
+  /// 1. Tries fast light-background dual-strip chute BFS (`source = "light_bg"`).
+  /// 2. Falls back to background-agnostic Sobel/gradient edge-quad detection (`source = "edge_quad"`).
+  /// Both accept portrait (`[0.58, 0.86]`) and landscape/sideways (`[1.16, 1.72]`) aspects.
+  func detectCardBounds(
+    uprightWidth: Int,
+    uprightHeight: Int,
+    sampleLuma: (Int, Int) -> Int
+  ) -> DetectedCardBounds? {
+    guard uprightWidth >= 64 && uprightHeight >= 64 else { return nil }
+    let g = Self.boundsGridSize
+    var grid = [Int](repeating: 0, count: g * g)
+    var lrHist = [Int](repeating: 0, count: 256)
+    var lrCount = 0
+    var tbHist = [Int](repeating: 0, count: 256)
+    var tbCount = 0
+
+    for gy in 0..<g {
+      let uy = min(max(Int(((Double(gy) + 0.5) * Double(uprightHeight)) / Double(g)), 0), uprightHeight - 1)
+      let rowOffset = gy * g
+      let inLrY = gy >= 12 && gy < 48
+      let inTbY = (gy >= 2 && gy < 10) || (gy >= 54 && gy < 62)
+      for gx in 0..<g {
+        let ux = min(max(Int(((Double(gx) + 0.5) * Double(uprightWidth)) / Double(g)), 0), uprightWidth - 1)
+        let luma = min(max(sampleLuma(ux, uy), 0), 255)
+        grid[rowOffset + gx] = luma
+        if inLrY && ((gx >= 4 && gx < 12) || (gx >= 52 && gx < 60)) {
+          lrHist[luma] += 1
+          lrCount += 1
+        }
+        if inTbY && gx >= 12 && gx < 52 {
+          tbHist[luma] += 1
+          tbCount += 1
+        }
+      }
+    }
+
+    if let lightBg = detectCardBoundsOnLightBgFromGrid(
+      grid: grid,
+      lrHist: lrHist,
+      lrCount: lrCount,
+      tbHist: tbHist,
+      tbCount: tbCount,
+      uprightWidth: uprightWidth,
+      uprightHeight: uprightHeight
+    ) {
+      return lightBg
+    }
+
+    return detectCardBoundsByEdgesFromGrid(
+      grid: grid,
+      uprightWidth: uprightWidth,
+      uprightHeight: uprightHeight
+    )
+  }
+
+  /// Fast `< 0.25 ms` 64x64 light-background card bounds detector (portrait only for legacy callers).
+  func detectCardBoundsOnLightBg(
     uprightWidth: Int,
     uprightHeight: Int,
     sampleLuma: (Int, Int) -> Int
@@ -740,123 +1160,367 @@ public final class ArtHashIndex {
     guard uprightWidth >= 64 && uprightHeight >= 64 else { return nil }
     let g = Self.boundsGridSize
     var grid = [Int](repeating: 0, count: g * g)
-    var borderHist = [Int](repeating: 0, count: 256)
-    var borderCount = 0
-    var centerSum = 0
-    var centerCount = 0
+    var lrHist = [Int](repeating: 0, count: 256)
+    var lrCount = 0
+    var tbHist = [Int](repeating: 0, count: 256)
+    var tbCount = 0
 
     for gy in 0..<g {
       let uy = min(max(Int(((Double(gy) + 0.5) * Double(uprightHeight)) / Double(g)), 0), uprightHeight - 1)
       let rowOffset = gy * g
-      let isBorderRow = gy < 3 || gy >= g - 3
-      let isCenterRow = gy >= 20 && gy <= 43
+      let inLrY = gy >= 12 && gy < 48
+      let inTbY = (gy >= 2 && gy < 10) || (gy >= 54 && gy < 62)
       for gx in 0..<g {
         let ux = min(max(Int(((Double(gx) + 0.5) * Double(uprightWidth)) / Double(g)), 0), uprightWidth - 1)
         let luma = min(max(sampleLuma(ux, uy), 0), 255)
         grid[rowOffset + gx] = luma
-        if isBorderRow || gx < 3 || gx >= g - 3 {
-          borderHist[luma] += 1
-          borderCount += 1
+        if inLrY && ((gx >= 4 && gx < 12) || (gx >= 52 && gx < 60)) {
+          lrHist[luma] += 1
+          lrCount += 1
         }
-        if isCenterRow && gx >= 20 && gx <= 43 {
-          centerSum += luma
-          centerCount += 1
+        if inTbY && gx >= 12 && gx < 52 {
+          tbHist[luma] += 1
+          tbCount += 1
         }
       }
     }
 
-    guard borderCount > 0 && centerCount > 0 else { return nil }
-    let p75Target = (borderCount * 3) / 4
-    var acc = 0
-    var bgLuma = 0
-    for i in 0..<256 {
-      acc += borderHist[i]
-      if acc >= p75Target {
-        bgLuma = i
-        break
-      }
+    guard let detected = detectCardBoundsOnLightBgFromGrid(
+      grid: grid,
+      lrHist: lrHist,
+      lrCount: lrCount,
+      tbHist: tbHist,
+      tbCount: tbCount,
+      uprightWidth: uprightWidth,
+      uprightHeight: uprightHeight
+    ), !detected.isLandscape else {
+      return nil
     }
-    let centerLuma = Double(centerSum) / Double(centerCount)
-    guard bgLuma >= 120 && (Double(bgLuma) - centerLuma) >= 18.0 else { return nil }
+    return detected.rect
+  }
 
-    let darkCutoff = bgLuma - 28
-    let edgeLumaCutoff = bgLuma - 8
+  private func detectCardBoundsOnLightBgFromGrid(
+    grid: [Int],
+    lrHist: [Int],
+    lrCount: Int,
+    tbHist: [Int],
+    tbCount: Int,
+    uprightWidth: Int,
+    uprightHeight: Int
+  ) -> DetectedCardBounds? {
+    let g = Self.boundsGridSize
+    guard lrCount > 0 || tbCount > 0 else { return nil }
+
+    func histP25(_ hist: [Int], _ count: Int) -> Int {
+      guard count > 0 else { return 0 }
+      let target = (count * 25) / 100
+      var acc = 0
+      for i in 0..<256 {
+        acc += hist[i]
+        if acc >= target { return i }
+      }
+      return 255
+    }
+
+    let lrP25 = histP25(lrHist, lrCount)
+    let tbP25 = histP25(tbHist, tbCount)
+    let chuteP25 = max(lrP25, tbP25)
+    guard chuteP25 >= 48 else { return nil }
+
+    let darkCutoff = min(92, (chuteP25 * 72) / 100)
     var isCard = [Bool](repeating: false, count: g * g)
-    for gy in 1..<(g - 1) {
+    for gy in 2..<(g - 2) {
       let rowOffset = gy * g
       for gx in 1..<(g - 1) {
         let idx = rowOffset + gx
-        let c = grid[idx]
-        if c < darkCutoff {
+        if grid[idx] < darkCutoff {
           isCard[idx] = true
-        } else if c < edgeLumaCutoff {
-          let maxGrad = max(
-            max(abs(c - grid[idx - 1]), abs(c - grid[idx + 1])),
-            max(abs(c - grid[idx - g]), abs(c - grid[idx + g]))
-          )
-          if maxGrad >= 18 {
-            isCard[idx] = true
+        }
+      }
+    }
+
+    var visited = [Bool](repeating: false, count: g * g)
+    var queue = [Int](repeating: 0, count: g * g)
+    var bestCount = 0
+    var bestMinX = g
+    var bestMaxX = -1
+    var bestMinY = g
+    var bestMaxY = -1
+
+    for sy in 16...42 {
+      let rowOff = sy * g
+      for sx in 18...46 {
+        let seedIdx = rowOff + sx
+        if !isCard[seedIdx] || visited[seedIdx] { continue }
+
+        var head = 0
+        var tail = 0
+        queue[tail] = seedIdx
+        tail += 1
+        visited[seedIdx] = true
+
+        var compCount = 0
+        var minX = sx
+        var maxX = sx
+        var minY = sy
+        var maxY = sy
+
+        while head < tail {
+          let cur = queue[head]
+          head += 1
+          let cy = cur / g
+          let cx = cur - cy * g
+          compCount += 1
+          if cx < minX { minX = cx }
+          if cx > maxX { maxX = cx }
+          if cy < minY { minY = cy }
+          if cy > maxY { maxY = cy }
+
+          if cx > 1 {
+            let nIdx = cur - 1
+            if isCard[nIdx] && !visited[nIdx] {
+              visited[nIdx] = true
+              queue[tail] = nIdx
+              tail += 1
+            }
+          }
+          if cx < g - 2 {
+            let nIdx = cur + 1
+            if isCard[nIdx] && !visited[nIdx] {
+              visited[nIdx] = true
+              queue[tail] = nIdx
+              tail += 1
+            }
+          }
+          if cy > 2 {
+            let nIdx = cur - g
+            if isCard[nIdx] && !visited[nIdx] {
+              visited[nIdx] = true
+              queue[tail] = nIdx
+              tail += 1
+            }
+          }
+          if cy < g - 3 {
+            let nIdx = cur + g
+            if isCard[nIdx] && !visited[nIdx] {
+              visited[nIdx] = true
+              queue[tail] = nIdx
+              tail += 1
+            }
+          }
+        }
+
+        if compCount > bestCount {
+          bestCount = compCount
+          bestMinX = minX
+          bestMaxX = maxX
+          bestMinY = minY
+          bestMaxY = maxY
+        }
+      }
+    }
+
+    guard bestCount >= 120, bestMaxX >= bestMinX, bestMaxY >= bestMinY else { return nil }
+
+    let x = Double(bestMinX) / Double(g)
+    let y = Double(bestMinY) / Double(g)
+    let width = Double(bestMaxX - bestMinX + 1) / Double(g)
+    let height = Double(bestMaxY - bestMinY + 1) / Double(g)
+    guard width >= 0.25 && width <= 0.97 && height >= 0.22 && height <= 0.95 else { return nil }
+
+    let physAspect = (width * Double(uprightWidth)) / max(1.0, height * Double(uprightHeight))
+    let isPortrait = physAspect >= Self.cardAspectMin && physAspect <= Self.cardAspectMax
+    let isLandscape = physAspect >= Self.landscapeAspectMin && physAspect <= Self.landscapeAspectMax
+    guard isPortrait || isLandscape else { return nil }
+
+    let clampedX = min(max(x, 0.0), 0.9)
+    let clampedY = min(max(y, 0.0), 0.9)
+    let clampedW = min(max(width, 0.25), 1.0 - clampedX)
+    let clampedH = min(max(height, 0.22), 1.0 - clampedY)
+    return DetectedCardBounds(
+      rect: CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH),
+      isLandscape: isLandscape,
+      source: "light_bg"
+    )
+  }
+
+  /// Background-agnostic `< 0.35 ms` card edge-quad detector on the 64x64 Y grid.
+  func detectCardBoundsByEdges(
+    uprightWidth: Int,
+    uprightHeight: Int,
+    sampleLuma: (Int, Int) -> Int
+  ) -> DetectedCardBounds? {
+    guard uprightWidth >= 64 && uprightHeight >= 64 else { return nil }
+    let g = Self.boundsGridSize
+    var grid = [Int](repeating: 0, count: g * g)
+    for gy in 0..<g {
+      let uy = min(max(Int(((Double(gy) + 0.5) * Double(uprightHeight)) / Double(g)), 0), uprightHeight - 1)
+      let rowOffset = gy * g
+      for gx in 0..<g {
+        let ux = min(max(Int(((Double(gx) + 0.5) * Double(uprightWidth)) / Double(g)), 0), uprightWidth - 1)
+        grid[rowOffset + gx] = min(max(sampleLuma(ux, uy), 0), 255)
+      }
+    }
+    return detectCardBoundsByEdgesFromGrid(
+      grid: grid,
+      uprightWidth: uprightWidth,
+      uprightHeight: uprightHeight
+    )
+  }
+
+  private func detectCardBoundsByEdgesFromGrid(
+    grid: [Int],
+    uprightWidth: Int,
+    uprightHeight: Int
+  ) -> DetectedCardBounds? {
+    let g = Self.boundsGridSize
+    var gxGrad = [Int](repeating: 0, count: g * g)
+    var gyGrad = [Int](repeating: 0, count: g * g)
+    var colEnergy = [Int](repeating: 0, count: g)
+    var rowEnergy = [Int](repeating: 0, count: g)
+
+    var totalGradSum: Int64 = 0
+    var totalGradCount = 0
+
+    for y in 1..<(g - 1) {
+      let rowOff = y * g
+      for x in 1..<(g - 1) {
+        let idx = rowOff + x
+        let hx = abs(grid[idx + 1] - grid[idx - 1])
+        let vy = abs(grid[idx + g] - grid[idx - g])
+        gxGrad[idx] = hx
+        gyGrad[idx] = vy
+        if y >= 4 && y < g - 4 && x >= 4 && x < g - 4 {
+          totalGradSum += Int64(hx + vy)
+          totalGradCount += 2
+        }
+        if y >= 6 && y < g - 6 {
+          colEnergy[x] += hx
+        }
+        if x >= 6 && x < g - 6 {
+          rowEnergy[y] += vy
+        }
+      }
+    }
+
+    let noiseFloor = totalGradCount > 0 ? Double(totalGradSum) / Double(totalGradCount) : 0.0
+
+    func topKIndices(_ energy: [Int], start: Int, endInclusive: Int, k: Int) -> [Int] {
+      var bestIdx = [Int](repeating: -1, count: k)
+      var bestVal = [Int](repeating: -1, count: k)
+      for i in start...endInclusive {
+        let v = energy[i]
+        if v <= 0 { continue }
+        var pos = -1
+        for j in 0..<k {
+          if v > bestVal[j] {
+            pos = j
+            break
+          }
+        }
+        if pos >= 0 {
+          if k - 1 > pos {
+            for j in stride(from: k - 1, through: pos + 1, by: -1) {
+              bestVal[j] = bestVal[j - 1]
+              bestIdx[j] = bestIdx[j - 1]
+            }
+          }
+          bestVal[pos] = v
+          bestIdx[pos] = i
+        }
+      }
+      return bestIdx
+    }
+
+    let leftCandidates = topKIndices(colEnergy, start: 2, endInclusive: 28, k: 5)
+    let rightCandidates = topKIndices(colEnergy, start: 35, endInclusive: g - 3, k: 5)
+    let topCandidates = topKIndices(rowEnergy, start: 2, endInclusive: 28, k: 5)
+    let bottomCandidates = topKIndices(rowEnergy, start: 35, endInclusive: g - 3, k: 5)
+
+    let minSideThreshold = max(14.0, noiseFloor * 1.35)
+    let minMeanThreshold = max(20.0, noiseFloor * 1.65)
+
+    var bestScore = -1.0
+    var bestL = -1
+    var bestR = -1
+    var bestT = -1
+    var bestB = -1
+    var bestIsLandscape = false
+
+    for l in leftCandidates where l >= 0 {
+      for r in rightCandidates where r >= 0 {
+        let wCells = r - l
+        if wCells < 16 || wCells > g - 4 { continue }
+        let normW = Double(wCells) / Double(g)
+        for t in topCandidates where t >= 0 {
+          for b in bottomCandidates where b >= 0 {
+            let hCells = b - t
+            if hCells < 14 || hCells > g - 4 { continue }
+            let normH = Double(hCells) / Double(g)
+            let physAspect =
+              (normW * Double(uprightWidth)) / max(1.0, normH * Double(uprightHeight))
+            let isPortrait = physAspect >= Self.cardAspectMin && physAspect <= Self.cardAspectMax
+            let isLandscape = physAspect >= Self.landscapeAspectMin && physAspect <= Self.landscapeAspectMax
+            if !isPortrait && !isLandscape { continue }
+
+            var leftSum = 0
+            var rightSum = 0
+            for y in t...b {
+              let rowOff = y * g
+              leftSum += gxGrad[rowOff + l]
+              rightSum += gxGrad[rowOff + r]
+            }
+            let leftMean = Double(leftSum) / Double(hCells + 1)
+            let rightMean = Double(rightSum) / Double(hCells + 1)
+
+            var topSum = 0
+            var bottomSum = 0
+            let topOff = t * g
+            let botOff = b * g
+            for x in l...r {
+              topSum += gyGrad[topOff + x]
+              bottomSum += gyGrad[botOff + x]
+            }
+            let topMean = Double(topSum) / Double(wCells + 1)
+            let bottomMean = Double(bottomSum) / Double(wCells + 1)
+
+            let minSide = min(min(leftMean, rightMean), min(topMean, bottomMean))
+            if minSide < minSideThreshold { continue }
+            let perimMean = (leftMean + rightMean + topMean + bottomMean) * 0.25
+            if perimMean < minMeanThreshold { continue }
+
+            let cx = Double(l + r) * 0.5 / Double(g)
+            let cy = Double(t + b) * 0.5 / Double(g)
+            let centerDist = abs(cx - 0.5) + abs(cy - 0.5)
+            let targetAspect = isLandscape ? 1.40 : 0.714
+            let aspectErr = abs(physAspect - targetAspect) / targetAspect
+            let score = (perimMean * 0.65 + minSide * 0.35) * (1.0 - centerDist * 0.25) * (1.0 - aspectErr * 0.2)
+
+            if score > bestScore {
+              bestScore = score
+              bestL = l
+              bestR = r
+              bestT = t
+              bestB = b
+              bestIsLandscape = isLandscape
+            }
           }
         }
       }
     }
 
-    var rowActive = [Bool](repeating: false, count: g)
-    for gy in 1..<(g - 1) {
-      let rowOffset = gy * g
-      var count = 0
-      for gx in 2..<(g - 2) {
-        if isCard[rowOffset + gx] { count += 1 }
-      }
-      rowActive[gy] = count >= 15
-    }
-    guard let initialRowSpan = findLongestSpan(rowActive) else { return nil }
-    var topRow = initialRowSpan.0
-    var bottomRow = initialRowSpan.1
-    let initialRowCount = bottomRow - topRow + 1
-    guard initialRowCount >= 16 else { return nil }
-
-    let colThreshold = max(4, Int(Double(initialRowCount) * 0.25))
-    var colActive = [Bool](repeating: false, count: g)
-    for gx in 1..<(g - 1) {
-      var count = 0
-      for gy in topRow...bottomRow {
-        if isCard[gy * g + gx] { count += 1 }
-      }
-      colActive[gx] = count >= colThreshold
-    }
-    guard let colSpan = findLongestSpan(colActive) else { return nil }
-    let leftCol = colSpan.0
-    let rightCol = colSpan.1
-    let colCount = rightCol - leftCol + 1
-    guard colCount >= 14 else { return nil }
-
-    let refinedRowThreshold = max(4, Int(Double(colCount) * 0.25))
-    var refinedRowActive = [Bool](repeating: false, count: g)
-    for gy in 1..<(g - 1) {
-      let rowOffset = gy * g
-      var count = 0
-      for gx in leftCol...rightCol {
-        if isCard[rowOffset + gx] { count += 1 }
-      }
-      refinedRowActive[gy] = count >= refinedRowThreshold
-    }
-    if let refinedSpan = findLongestSpan(refinedRowActive),
-       refinedSpan.1 - refinedSpan.0 + 1 >= 16 {
-      topRow = refinedSpan.0
-      bottomRow = refinedSpan.1
+    guard bestScore > 0.0, bestL >= 0, bestR > bestL, bestT >= 0, bestB > bestT else {
+      return nil
     }
 
-    let x = Double(leftCol) / Double(g)
-    let y = Double(topRow) / Double(g)
-    let width = Double(rightCol - leftCol + 1) / Double(g)
-    let height = Double(bottomRow - topRow + 1) / Double(g)
-    guard width >= 0.3 && width <= 0.95 && height >= 0.35 && height <= 0.92 else { return nil }
-
-    let clampedX = min(max(x, 0.0), 0.9)
-    let clampedY = min(max(y, 0.0), 0.9)
-    let clampedW = min(max(width, 0.3), 1.0 - clampedX)
-    let clampedH = min(max(height, 0.35), 1.0 - clampedY)
-    return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+    let x = min(max(Double(bestL) / Double(g), 0.0), 0.9)
+    let y = min(max(Double(bestT) / Double(g), 0.0), 0.9)
+    let width = min(max(Double(bestR - bestL) / Double(g), 0.25), 1.0 - x)
+    let height = min(max(Double(bestB - bestT) / Double(g), 0.22), 1.0 - y)
+    return DetectedCardBounds(
+      rect: CGRect(x: x, y: y, width: width, height: height),
+      isLandscape: bestIsLandscape,
+      source: "edge_quad"
+    )
   }
 }

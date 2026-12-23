@@ -823,7 +823,8 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(useScanSessionStore.getState().machine.itemsByKey[nonfoilKey]?.quantity).toBe(2);
 
     // 4. Tap Finish -> splits ONLY 1 copy into Foil ($2.50), re-routes Bulk -> Sell/Trade,
-    //    fires value chime (haptics disabled by default), and sets clearDedupLatch = true without mutating defaultNextFinish!
+    //    fires value chime (haptics disabled by default), and PRESERVES dedup latch so the card
+    //    sitting in the chute is NOT rescanned as a new copy!
     playedAudio.length = 0;
     playedHaptics.length = 0;
     const splitFoil = useScanSessionStore.getState().cycleFinish(nonfoilKey);
@@ -836,14 +837,13 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     const storeAfterSplit = useScanSessionStore.getState();
     expect(storeAfterSplit.machine.itemsByKey[nonfoilKey]?.quantity).toBe(1);
     expect(storeAfterSplit.machine.itemsByKey[foilKey]?.quantity).toBe(1);
-    expect(storeAfterSplit.machine.clearDedupLatch).toBe(true);
+    expect(storeAfterSplit.machine.clearDedupLatch).toBe(false);
     expect(storeAfterSplit.machine.defaultNextFinish).toBe('nonfoil');
     expect(playedAudio).toContain('value_tier_1');
     expect(playedHaptics).toEqual([]);
 
-    // 5. Immediately scan a fresh non-foil copy of the SAME card without removing card:
-    //    pipeline honors clearDedupLatch, resets Stage 0 latch, and increments non-foil stack!
-    const freshNonFoil = pipeline.processFrame(
+    // 5. Same card still sitting under the lens stays deduped (no phantom rescan after marking Foil!)
+    const stillInChute = pipeline.processFrame(
       makeFrame({
         titleText: 'Novice Inspector',
         bottomText: 'C 0029 MKM · EN',
@@ -852,14 +852,12 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         timestampMs: 10180,
       }),
     );
-    expect(freshNonFoil.latchCleared).toBe(true);
-    expect(freshNonFoil.status).toBe('matched');
-    expect(freshNonFoil.scannedItem?.finish).toBe('nonfoil');
-    expect(freshNonFoil.scannedItem?.quantity).toBe(2);
+    expect(stillInChute.latchCleared).toBe(false);
+    expect(stillInChute.status).toBe('deduped');
 
     const finalMachine = useScanSessionStore.getState().machine;
     expect(finalMachine.clearDedupLatch).toBe(false);
-    expect(finalMachine.itemsByKey[nonfoilKey]?.quantity).toBe(2);
+    expect(finalMachine.itemsByKey[nonfoilKey]?.quantity).toBe(1);
     expect(finalMachine.itemsByKey[foilKey]?.quantity).toBe(1);
     expect(finalMachine.itemsByKey[foilKey]?.triageBucket).toBe('sell');
     expect(finalMachine.itemsByKey[nonfoilKey]?.triageBucket).toBe('bulk');
@@ -1188,8 +1186,8 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(peekingRes.normalizedTitle).toBe('rhystic study');
 
     // 2. Partial-frame card: only top half of "Sol Ring" is in frame -> bottom collector strip cut off (`bottomText = ''`)!
-    //    Still matches and commits cleanly on Frame 1 via exact-title fast commit!
-    const partialRes = pipeline.processFrame(
+    //    Multi-printing card enters Zero-Flash hold on Frame 1, then commits cleanly once the 900ms hold window expires!
+    const partialHold = pipeline.processFrame(
       makeFrame({
         titleText: 'Sol Ring',
         candidateLines: ['Sol Ring'],
@@ -1199,18 +1197,29 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         timestampMs: 5200,
       }),
     );
+    expect(partialHold.status).toBe('voting');
+    expect(partialHold.oracleId).toBe('orc-sol-ring');
+    expect(partialHold.voteDecision?.reason).toBe('fast_commit');
+    expect(partialHold.voteDecision?.framesSeen).toBe(1);
+
+    const partialRes = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        ocrSkipped: true,
+        lumaSignature: makeSignature(0.42),
+        timestampMs: 6150,
+      }),
+    );
     expect(partialRes.status).toBe('matched');
     expect(partialRes.oracleId).toBe('orc-sol-ring');
-    expect(partialRes.voteDecision?.reason).toBe('fast_commit');
-    expect(partialRes.voteDecision?.framesSeen).toBe(1);
   });
 
-  it('progressively refines focused item in place (CHANGE_PRINTING, zero duplicate copy) when Frame 1 commits regular printing on exact title and Frame 2 reads R 0402 / MSH · EN', () => {
+  it('holds Agent Phil Coulson on title-only Frame 1 and commits ONCE with Extended Art MSH #402 on Frame 2 (Zero-Flash, zero duplicate copy)', () => {
     const pipeline = createBoundPipeline();
     const cardSig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
 
-    // Frame 1: exact title read (`Agent Phil Coulson`) with missing collector strip.
-    // Even though catalog canonical_scryfall_id was extended-art #402, selectPrinting prefers regular #112!
+    // Frame 1: exact title read (`Agent Phil Coulson`) with missing collector strip -> enters Zero-Flash hold!
     const f1 = pipeline.processFrame(
       makeFrame({
         titleText: 'Agent Phil Coulson',
@@ -1222,19 +1231,13 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
       }),
     );
 
-    expect(f1.status).toBe('matched');
+    expect(f1.status).toBe('voting');
     expect(f1.oracleId).toBe('orc-agent-coulson');
-    expect(f1.scryfallId).toBe('sf-coulson-msh-112');
-    expect(f1.matchSource).toBe('canonical_fallback');
-    expect(f1.scannedItem?.quantity).toBe(1);
-    expect(f1.scannedItem?.priceCents).toBe(45);
-    expect(f1.scannedItem?.triageBucket).toBe('bulk');
-    expect(pipeline.isLatched()).toBe(true);
     expect(pipeline.isPendingCollectorRefinement(6100)).toBe(true);
-    expect(pipeline.getPendingCollectorRefineOracleId()).toBe('orc-agent-coulson');
+    expect(useScanSessionStore.getState().getItems()).toHaveLength(0);
 
-    // Frame 2 (200 ms later): next steady async OCR pass reads `R 0402\nMSH · EN`
-    // Refines the focused item IN PLACE to Extended Art `MSH #402` ($8.50 -> SELL) with ZERO duplicate copy!
+    // Frame 2 (200 ms later): next steady async OCR pass reads `R 0402\nMSH · EN` ->
+    // commits ONCE directly to Extended Art `MSH #402` ($8.50 -> SELL) with ZERO fallback flash!
     const f2 = pipeline.processFrame(
       makeFrame({
         titleText: 'Agent Phil Coulson',
@@ -1248,7 +1251,6 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     );
 
     expect(f2.status).toBe('matched');
-    expect(f2.refined).toBe(true);
     expect(f2.scryfallId).toBe('sf-coulson-msh-402');
     expect(f2.matchSource).toBe('exact_printing');
     expect(f2.scannedItem?.setCode).toBe('msh');
@@ -1398,8 +1400,8 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     const pipeline = createBoundPipeline();
     const cardSig = makeSignature(0.41);
 
-    // 1. Frame 1 commits Agent Phil Coulson on title-only canonical fallback -> arms pending refinement & latches
-    const f1 = pipeline.processFrame(
+    // 1. Frame 1 enters Zero-Flash hold on title-only match; hold timeout commits canonical fallback -> arms pending refinement & latches
+    const hold1 = pipeline.processFrame(
       makeFrame({
         titleText: 'Agent Phil Coulson',
         bottomText: '',
@@ -1408,10 +1410,21 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         timestampMs: 20000,
       }),
     );
+    expect(hold1.status).toBe('voting');
+
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        ocrSkipped: true,
+        lumaSignature: cardSig,
+        timestampMs: 20950,
+      }),
+    );
     expect(f1.status).toBe('matched');
     expect(f1.scryfallId).toBe('sf-coulson-msh-112');
     expect(pipeline.isLatched()).toBe(true);
-    expect(pipeline.isPendingCollectorRefinement(20050)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(21000)).toBe(true);
 
     // 2. User manually selects extended-art #402 in QuickActionPill printing picker (no explicit preserveDedupLatch needed!)
     const updated = useScanSessionStore
@@ -1519,10 +1532,10 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     const pipeline = createBoundPipeline();
     const sig = makeSignature(0.42);
 
-    // Frame 1: Fast Title-First pass returns ONLY title (bottomText: "") + ocrDurationMs
+    // Frame 1: Fast Title-First pass returns ONLY title (bottomText: "") + ocrDurationMs -> enters Zero-Flash hold!
     const f1 = pipeline.processFrame(
       makeFrame({
-        titleText: 'Rhystic 5tudy', // 1-char typo >= 0.92 with clear margin >= 0.12 -> Frame-1 fast commit!
+        titleText: 'Rhystic 5tudy', // 1-char typo >= 0.92 with clear margin >= 0.12 -> Frame-1 fast commit into hold!
         bottomText: '',
         titleConfidence: 0.96,
         lumaSignature: sig,
@@ -1531,14 +1544,13 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         ocrDurationMs: 22.4,
       }),
     );
-    expect(f1.status).toBe('matched');
+    expect(f1.status).toBe('voting');
     expect(f1.voteDecision?.reason).toBe('fast_commit');
     expect(f1.ocrDurationMs).toBe(22.4);
-    expect(pipeline.isLatched()).toBe(true);
     expect(pipeline.isPendingCollectorRefinement(1050)).toBe(true);
-    expect(pipeline.isVoting()).toBe(false);
+    expect(pipeline.isVoting()).toBe(true);
 
-    // Frame 2: Decoupled collector-only pass returns unreadable noise (titleText: "") -> does NOT pollute voter!
+    // Frame 2: Decoupled collector-only pass returns unreadable noise (titleText: "") -> stays in hold (1 attempt left)!
     const f2 = pipeline.processFrame(
       makeFrame({
         titleText: '',
@@ -1551,11 +1563,11 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         ocrDurationMs: 38.0,
       }),
     );
-    expect(f2.status).toBe('empty_ocr');
-    expect(pipeline.isVoting()).toBe(false);
+    expect(f2.status).toBe('voting');
     expect(pipeline.isPendingCollectorRefinement(1080)).toBe(true);
 
-    // Frame 3: Decoupled collector-only pass reads exact printing (titleText: "", bottomText: "R 0183 MKM · EN")
+    // Frame 3: Decoupled collector-only pass reads exact printing (titleText: "", bottomText: "R 0183 MKM · EN") ->
+    // commits ONCE directly to MKM #183 (zero fallback flash!)
     const f3 = pipeline.processFrame(
       makeFrame({
         titleText: '',
@@ -1569,7 +1581,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
       }),
     );
     expect(f3.status).toBe('matched');
-    expect(f3.refined).toBe(true);
+    expect(f3.matchSource).toBe('exact_printing');
     expect(f3.scryfallId).toBe('sf-rhystic-mkm-183');
     expect(f3.ocrDurationMs).toBe(41.2);
     expect(pipeline.isPendingCollectorRefinement(1150)).toBe(false);
@@ -2234,6 +2246,444 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(settledEval.motionDelta).toBeCloseTo(0.04, 3);
     expect(settledEval.wakeFromMotionSettled).toBe(true);
     expect(settledEval.latchedIdle).toBe(false);
+  });
+
+  it('holds multi-printing commit for collector confirmation (Zero-Flash) and keeps pendingCollectorRefine armed on multi-variant setCode-only matches (Seasoned Cryomancer FRA #38 -> FRA #0324)', () => {
+    const cryomancerOracle = {
+      id: 1,
+      oracleId: 'orc-seasoned-cryomancer',
+      name: 'Seasoned Cryomancer',
+      nameNorm: 'seasoned cryomancer',
+      frontName: 'Seasoned Cryomancer',
+      layout: 'normal',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Creature — Human Wizard',
+      colors: ['U'],
+      colorIdentity: ['U'],
+      legalities: { commander: 'legal' },
+      edhrecRank: 1200,
+      edhrecSlug: 'seasoned-cryomancer',
+      globalNumDecks: 500,
+      globalPotentialDecks: 10000,
+      globalPlayratePct: 5,
+      salt: 0.1,
+      isGameChanger: false,
+      isReserved: false,
+      comboCount: 0,
+      hasHighImpactCombo: false,
+      canonicalScryfallId: 'sf-cryo-fra-38',
+    };
+
+    const printingFra38 = {
+      scryfallId: 'sf-cryo-fra-38',
+      oracleId: cryomancerOracle.oracleId,
+      setCode: 'fra',
+      setName: 'Final Fantasy Remastered',
+      collectorNumber: '38',
+      collectorNorm: '38',
+      rarity: 'mythic' as const,
+      finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      releasedAt: '2025-06-13',
+      frameEffects: [],
+      isPromo: false,
+      isFullArt: false,
+      imageSmall: null,
+      imageNormal: null,
+      artId: 77701,
+    };
+
+    const printingFra324 = {
+      scryfallId: 'sf-cryo-fra-324',
+      oracleId: cryomancerOracle.oracleId,
+      setCode: 'fra',
+      setName: 'Final Fantasy Remastered',
+      collectorNumber: '0324',
+      collectorNorm: '324',
+      rarity: 'mythic' as const,
+      finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      releasedAt: '2025-06-13',
+      frameEffects: ['borderless'],
+      isPromo: false,
+      isFullArt: true,
+      imageSmall: null,
+      imageNormal: null,
+      artId: 77701,
+    };
+
+    const printingTle19 = {
+      scryfallId: 'sf-cryo-tle-19',
+      oracleId: cryomancerOracle.oracleId,
+      setCode: 'tle',
+      setName: 'Single Printing Set',
+      collectorNumber: '19',
+      collectorNorm: '19',
+      rarity: 'mythic' as const,
+      finishesMask: FINISH_MASK_NONFOIL,
+      releasedAt: '2025-11-21',
+      frameEffects: [],
+      isPromo: false,
+      isFullArt: false,
+      imageSmall: null,
+      imageNormal: null,
+      artId: 77701,
+    };
+
+    const allPrintings = [printingFra38, printingFra324, printingTle19];
+    const refinedCalls: Array<{ scryfallId: string; oracleId: string; itemKey?: string }> = [];
+    const scannedCalls: Array<{ scryfallId: string; oracleId: string }> = [];
+
+    const mockCatalogQueries = {
+      findByNameNorm: (norm: string) =>
+        norm === cryomancerOracle.nameNorm ? cryomancerOracle : null,
+      findOracleCandidatesByFts: () => [cryomancerOracle],
+      findPrintingsForOracle: (oracleId: string) =>
+        oracleId === cryomancerOracle.oracleId ? allPrintings : [],
+      findPrintingBySetAndCollector: (setCode: string, collectorNorm: string) =>
+        allPrintings.find(
+          (p) =>
+            p.setCode.toLowerCase() === setCode.toLowerCase() &&
+            p.collectorNorm === collectorNorm,
+        ) ?? null,
+      findOracleById: (oracleId: string) =>
+        oracleId === cryomancerOracle.oracleId ? cryomancerOracle : null,
+      getPrintingPricesForOracle: (): Record<string, number | null> => ({
+        'sf-cryo-fra-38': 450,
+        'sf-cryo-fra-324': 1800,
+        'sf-cryo-tle-19': 900,
+      }),
+      getPrintingsByArtId: (artId: number) =>
+        artId === 77701
+          ? allPrintings.map((printing) => ({ card: cryomancerOracle, printing }))
+          : [],
+    };
+
+    const makeMockItem = (scryfallId: string) =>
+      ({
+        key: makeScanItemKey(scryfallId, 'nonfoil', 'en'),
+        scryfallId,
+        oracleId: cryomancerOracle.oracleId,
+        quantity: 1,
+      }) as never;
+
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: mockCatalogQueries as never,
+      scanCard: (input) => {
+        scannedCalls.push({ scryfallId: input.scryfallId, oracleId: input.oracleId });
+        return makeMockItem(input.scryfallId);
+      },
+      refinePrinting: (input) => {
+        refinedCalls.push({
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          itemKey: input.itemKey,
+        });
+        return makeMockItem(input.scryfallId);
+      },
+    });
+
+    const sig = makeSignature(0.45);
+
+    // 1. Zero-Flash Variant Confirmation: shared-art commit holds instead of flashing FRA #38!
+    const holdFrame = pipeline.processFrame(
+      makeFrame({
+        lumaSignature: sig,
+        timestampMs: 1000,
+        artMatch: {
+          artId: 77701,
+          oracleRowId: 1,
+          distance: 8,
+          margin: 18,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.2,
+        },
+      }),
+    );
+    expect(holdFrame.status).toBe('voting');
+    expect(scannedCalls).toHaveLength(0);
+    expect(pipeline.isPendingCollectorRefinement(1050)).toBe(true);
+
+    // Pass 1 reads "FRA · EN" (multi-variant setCode-only) -> narrows hold to FRA and waits 1 more pass!
+    const holdPass1 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: 'FRA · EN',
+        lumaSignature: sig,
+        timestampMs: 1120,
+        asyncResult: true,
+      }),
+    );
+    expect(holdPass1.status).toBe('voting');
+    expect(scannedCalls).toHaveLength(0);
+    expect(pipeline.isPendingCollectorRefinement(1150)).toBe(true);
+
+    // Pass 2 reads "M 0324\nFRA · EN" -> commits ONCE with exact FRA #0324 (zero flash!)
+    const holdPass2 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: 'M 0324\nFRA · EN',
+        lumaSignature: sig,
+        timestampMs: 1220,
+        asyncResult: true,
+      }),
+    );
+    expect(holdPass2.status).toBe('matched');
+    expect(holdPass2.scryfallId).toBe('sf-cryo-fra-324');
+    expect(holdPass2.matchSource).toBe('exact_printing');
+    expect(scannedCalls).toHaveLength(1);
+    expect(refinedCalls).toHaveLength(0);
+    expect(pipeline.isPendingCollectorRefinement(1250)).toBe(false);
+
+    // 2. Fallback after hold timeout -> commits cheapest regular (FRA #38) AND arms pendingCollectorRefine;
+    //    then multi-variant setCode-only ("FRA · EN") keeps pendingCollectorRefine armed until "M 0324\nFRA · EN" arrives!
+    pipeline.reset();
+    scannedCalls.length = 0;
+    refinedCalls.length = 0;
+
+    const hold2 = pipeline.processFrame(
+      makeFrame({
+        lumaSignature: sig,
+        timestampMs: 2000,
+        artMatch: {
+          artId: 77701,
+          oracleRowId: 1,
+          distance: 8,
+          margin: 18,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.1,
+        },
+      }),
+    );
+    expect(hold2.status).toBe('voting');
+    expect(scannedCalls).toHaveLength(0);
+
+    // Timeout (>900ms) with unreadable collector strip commits fallback FRA #38 and arms pendingCollectorRefine
+    const fallbackCommit = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        ocrSkipped: true,
+        lumaSignature: sig,
+        timestampMs: 2950,
+      }),
+    );
+    expect(fallbackCommit.status).toBe('matched');
+    expect(fallbackCommit.scryfallId).toBe('sf-cryo-fra-38');
+    expect(pipeline.isPendingCollectorRefinement(3000)).toBe(true);
+    expect(scannedCalls).toHaveLength(1);
+
+    // Post-commit Pass 1: "FRA · EN" (multi-variant setCode-only) MUST keep pendingCollectorRefine armed!
+    const refinePass1 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: 'FRA · EN',
+        lumaSignature: sig,
+        timestampMs: 3100,
+        asyncResult: true,
+      }),
+    );
+    expect(refinePass1.status).toBe('deduped');
+    expect(refinePass1.scryfallId).toBe('sf-cryo-fra-38');
+    expect(pipeline.isPendingCollectorRefinement(3150)).toBe(true);
+    expect(refinedCalls).toHaveLength(0);
+
+    // Post-commit Pass 2: "M 0324\nFRA · EN" refines in-place to FRA #0324 and clears!
+    const refinePass2 = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: 'M 0324\nFRA · EN',
+        lumaSignature: sig,
+        timestampMs: 3250,
+        asyncResult: true,
+      }),
+    );
+    expect(refinePass2.status).toBe('matched');
+    expect(refinePass2.refined).toBe(true);
+    expect(refinePass2.scryfallId).toBe('sf-cryo-fra-324');
+    expect(pipeline.isPendingCollectorRefinement(3300)).toBe(false);
+    expect(refinedCalls).toHaveLength(1);
+    expect(refinedCalls[0]?.scryfallId).toBe('sf-cryo-fra-324');
+
+    // 3. Single-printing setCode-only ("TLE · EN") STILL clears pendingCollectorRefine immediately!
+    pipeline.reset();
+    scannedCalls.length = 0;
+    refinedCalls.length = 0;
+
+    pipeline.processFrame(
+      makeFrame({
+        lumaSignature: sig,
+        timestampMs: 4000,
+        artMatch: {
+          artId: 77701,
+          oracleRowId: 1,
+          distance: 8,
+          margin: 18,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.0,
+        },
+      }),
+    );
+    pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: '',
+        ocrSkipped: true,
+        lumaSignature: sig,
+        timestampMs: 4950,
+      }),
+    );
+    expect(pipeline.isPendingCollectorRefinement(5000)).toBe(true);
+
+    const singleSetPass = pipeline.processFrame(
+      makeFrame({
+        titleText: '',
+        bottomText: 'TLE · EN',
+        lumaSignature: sig,
+        timestampMs: 5100,
+        asyncResult: true,
+      }),
+    );
+    expect(singleSetPass.status).toBe('matched');
+    expect(singleSetPass.refined).toBe(true);
+    expect(singleSetPass.scryfallId).toBe('sf-cryo-tle-19');
+    expect(pipeline.isPendingCollectorRefinement(5150)).toBe(false);
+  });
+
+  it('resolves icon/punctuation-corrupted "N QUENCH YAI" to "It\'ll Quench Ya!" via token FTS fallback + distinctive-token boost in 2 agreeing frames', () => {
+    const quenchYaCard = {
+      oracleId: 'orc-quench-ya',
+      name: "It'll Quench Ya!",
+      nameNorm: 'itll quench ya',
+      frontName: null,
+      canonicalScryfallId: 'sf-quench-ya-tla-58',
+      layout: 'normal',
+      manaCost: '{1}{U}',
+      typeLine: 'Instant — Lesson',
+      oracleText: 'Counter target spell unless its controller pays {2}.',
+      colorIdentity: ['U'],
+      edhrecRank: 12000,
+    };
+    const quenchCard = {
+      oracleId: 'orc-quench',
+      name: 'Quench',
+      nameNorm: 'quench',
+      frontName: null,
+      canonicalScryfallId: 'sf-quench-rna-48',
+      layout: 'normal',
+      manaCost: '{1}{U}',
+      typeLine: 'Instant',
+      oracleText: 'Counter target spell unless its controller pays {2}.',
+      colorIdentity: ['U'],
+      edhrecRank: 9000,
+    };
+    const printingTla = {
+      scryfallId: 'sf-quench-ya-tla-58',
+      oracleId: 'orc-quench-ya',
+      setCode: 'tla',
+      setName: 'Avatar: The Last Airbender',
+      collectorNumber: '58',
+      collectorNorm: '58',
+      rarity: 'common',
+      finishes: ['nonfoil'],
+      frameEffects: [],
+      borderColor: 'black',
+      fullArt: false,
+      promo: false,
+      releasedAt: '2025-11-21',
+      imageUriSmall: null,
+      imageUriNormal: null,
+      tcgplayerId: null,
+      cardmarketId: null,
+    };
+
+    const scanned: string[] = [];
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: {
+        findByNameNorm: () => null,
+        findOracleCandidatesByFts: (query: string) => {
+          // Simulate FTS5 AND-query: full "n quench yai" returns 0, single token "quench" returns both cards
+          if (query.trim().toLowerCase() === 'quench') {
+            return [quenchCard, quenchYaCard];
+          }
+          return [];
+        },
+        findOracleById: (id: string) => (id === 'orc-quench-ya' ? quenchYaCard : null),
+        findPrintingsForOracle: (id: string) => (id === 'orc-quench-ya' ? [printingTla] : []),
+        findPrintingBySetAndCollector: () => null,
+        getPrintingPricesForOracle: () => ({ 'sf-quench-ya-tla-58': 25 }),
+      } as never,
+      scanCard: (input) => {
+        scanned.push(input.scryfallId);
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          quantity: 1,
+        } as never;
+      },
+    });
+
+    const sig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'N QUENCH YAI',
+        candidateLines: ['N QUENCH YAI'],
+        bottomText: '',
+        titleConfidence: 0.9,
+        lumaSignature: sig,
+        timestampMs: 1000,
+      }),
+    );
+    expect(f1.status).toBe('voting');
+    expect(f1.oracleId).toBe('orc-quench-ya');
+    expect(scanned).toHaveLength(0);
+
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'N QUENCH YAI',
+        candidateLines: ['N QUENCH YAI'],
+        bottomText: '',
+        titleConfidence: 0.9,
+        lumaSignature: sig,
+        timestampMs: 1120,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.oracleId).toBe('orc-quench-ya');
+    expect(f2.scryfallId).toBe('sf-quench-ya-tla-58');
+    expect(scanned).toEqual(['sf-quench-ya-tla-58']);
+  });
+
+  it('coerces artHashDebug.rect rounded to 3 decimals in coerceNativeOcrResult', () => {
+    const coerced = coerceNativeOcrResult({
+      titleText: 'Consider',
+      bottomText: '',
+      titleConfidence: 0.9,
+      bottomConfidence: 0,
+      meanLuma: 120,
+      sharpness: 30,
+      glareRatio: 0,
+      lumaSignature: [],
+      ocrSkipped: false,
+      nativeMs: 1.2,
+      artHashDebug: {
+        loadedCount: 51420,
+        usedBounds: true,
+        bestDist: 24,
+        margin: 19,
+        rect: { x: 0.140625, y: 0.21875, width: 0.71875, height: 0.5625 },
+      },
+    });
+    expect(coerced?.artHashDebug).toEqual({
+      loadedCount: 51420,
+      usedBounds: true,
+      bestDist: 24,
+      margin: 19,
+      rect: { x: 0.141, y: 0.219, width: 0.719, height: 0.563 },
+    });
   });
 });
 

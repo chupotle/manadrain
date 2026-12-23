@@ -20,6 +20,8 @@ export const ART_HASH_VERSION = 1;
 export const ART_HASH_BYTE_LENGTH = 32;
 export const ART_HASH_BIT_LENGTH = 256;
 export const ART_HASH_DEFAULT_INSET_RATIO = 0.02;
+export const FULL_CARD_HASH_VERSION = 1;
+export const FULL_CARD_HASH_INSET_RATIO = 0.03;
 
 // Canonical acceptance thresholds (computed against best match with a DIFFERENT oracle_row_id)
 /** Tier A: 1-frame instant commit (<5 ms) max 256-bit Hamming distance. */

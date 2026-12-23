@@ -11,7 +11,7 @@ Cues:
   - value_tier_1.wav  (~180 ms) Bright single coin/bell chime (E5)
   - value_tier_2.wav  (~280 ms) Crisp ascending two-note coin chime (E5 -> A5)
   - value_tier_3.wav  (~420 ms) Sparkling ascending treasure arpeggio (E5 -> G#5 -> B5 -> E6)
-  - staple.wav        (~240 ms) Clean crystalline fifth chime (C5 -> G5)
+  - staple.wav        (~150 ms) Soft warm woody marimba pluck (D4 + gentle G4 overtone, low amplitude)
   - commander.wav     (~280 ms) Distinctive arcane shimmer two-tone (D5 -> A5, warm 3rd harmonic)
   - combo.wav         (~420 ms) Rich celebratory ascending sparkle (C5 -> E5 -> G5 -> D6)
 """
@@ -28,6 +28,7 @@ TWO_PI = 2.0 * math.pi
 
 # Equal-temperament note frequencies (Hz)
 NOTE_FREQ = {
+    "D4": 293.665,
     "G4": 392.00,
     "C5": 523.251,
     "D5": 587.330,
@@ -173,16 +174,17 @@ def render_value_tier_3() -> list[float]:
 
 
 def render_staple() -> list[float]:
-    """EDHREC global staple: clean crystalline fifth chime (C5 -> G5, ~240 ms)."""
-    buf = [0.0] * int(round(0.240 * SAMPLE_RATE))
-    harmonics = [
+    """EDHREC global staple: soft warm woody marimba pluck (D4 + gentle G4 warmth, ~150 ms, low amplitude)."""
+    buf = [0.0] * int(round(0.150 * SAMPLE_RATE))
+    # Mellow marimba-like partials: dominant fundamental, fast-decaying woody 2nd/4th overtones
+    woody_harmonics = [
         (1.0, 1.00, 1.0),
-        (2.0, 0.28, 1.6),
-        (3.0, 0.06, 2.5),
+        (2.0, 0.14, 2.6),
+        (4.0, 0.05, 4.2),
     ]
-    render_chime_note(buf, 0.000, 0.140, NOTE_FREQ["C5"], 0.85, harmonics, attack_sec=0.003, decay_rate=15.0)
-    render_chime_note(buf, 0.078, 0.162, NOTE_FREQ["G5"], 1.00, harmonics, attack_sec=0.003, decay_rate=13.5)
-    return normalize_buffer(buf, target_peak=0.68)
+    render_chime_note(buf, 0.000, 0.150, NOTE_FREQ["D4"], 1.00, woody_harmonics, attack_sec=0.004, decay_rate=22.0)
+    render_chime_note(buf, 0.004, 0.130, NOTE_FREQ["G4"], 0.35, woody_harmonics, attack_sec=0.005, decay_rate=26.0)
+    return normalize_buffer(buf, target_peak=0.45)
 
 
 def render_commander() -> list[float]:

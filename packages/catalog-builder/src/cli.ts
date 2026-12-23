@@ -19,6 +19,10 @@ export interface CatalogCliArgs {
   skipArtHashes: boolean;
   artHashConcurrency?: number;
   maxNewArtHashes?: number;
+  fullCardHashCachePath?: string;
+  skipFullCardHashes: boolean;
+  fullCardHashConcurrency?: number;
+  maxNewFullCardHashes?: number;
   downloadUrlBase?: string;
   productionChecks: boolean;
   keepUncompressedDb: boolean;
@@ -45,6 +49,7 @@ export function parseCliArgs(argv: readonly string[]): CatalogCliArgs {
     skipOverlays: false,
     skipEdhrec: false,
     skipArtHashes: false,
+    skipFullCardHashes: false,
     productionChecks: false,
     keepUncompressedDb: true,
     help: false,
@@ -110,6 +115,28 @@ export function parseCliArgs(argv: readonly string[]): CatalogCliArgs {
       );
     } else if (token === '--skip-art-hashes') {
       args.skipArtHashes = true;
+    } else if (token === '--full-card-hash-cache') {
+      const next = argv[++i];
+      if (!next) throw new Error('Missing value for --full-card-hash-cache');
+      args.fullCardHashCachePath = path.resolve(next);
+    } else if (token.startsWith('--full-card-hash-cache=')) {
+      args.fullCardHashCachePath = path.resolve(token.slice('--full-card-hash-cache='.length));
+    } else if (token === '--full-card-hash-concurrency') {
+      args.fullCardHashConcurrency = parseIntArg('--full-card-hash-concurrency', argv[++i]);
+    } else if (token.startsWith('--full-card-hash-concurrency=')) {
+      args.fullCardHashConcurrency = parseIntArg(
+        '--full-card-hash-concurrency',
+        token.slice('--full-card-hash-concurrency='.length),
+      );
+    } else if (token === '--max-new-full-card-hashes') {
+      args.maxNewFullCardHashes = parseIntArg('--max-new-full-card-hashes', argv[++i]);
+    } else if (token.startsWith('--max-new-full-card-hashes=')) {
+      args.maxNewFullCardHashes = parseIntArg(
+        '--max-new-full-card-hashes',
+        token.slice('--max-new-full-card-hashes='.length),
+      );
+    } else if (token === '--skip-full-card-hashes') {
+      args.skipFullCardHashes = true;
     } else if (token === '--skip-overlays') {
       args.skipOverlays = true;
     } else if (token === '--skip-edhrec') {
@@ -132,21 +159,25 @@ Usage:
   pnpm build:catalog -- [options]
 
 Options:
-  --out-dir <path>                Output directory for catalog-v{N}.db, .sqlite.gz, manifest.json
-  --catalog-version <number>      Explicit integer catalog version (default: YYYYMMDD)
-  --top-pages <number>            EDHREC top/year-past2years pages after page 0 (default: 50)
-  --commander-pages <number>      EDHREC commanders/year-past2years pages after page 0 (default: 15)
-  --edhrec-delay-ms <number>      Delay between EDHREC requests in ms (default: 334, ~3 req/s)
-  --art-hash-cache <path>         Path to incremental art-hashes-cache.sqlite
-  --art-hash-concurrency <num>    Concurrent art_crop downloads (default: 10)
-  --max-new-art-hashes <num>      Optional cap on newly fetched art hashes per build
-  --skip-art-hashes               Skip perceptual art-hash computation/indexing
-  --skip-overlays                 Skip Card Kingdom and Mana Pool live overlays
-  --skip-edhrec                   Skip EDHREC top cards and commanders sync
-  --download-url-base <url>       Base URL prefix for manifest.json downloadUrl
-  --production-checks             Enable strict production row-count sanity thresholds
-  --remove-uncompressed-db        Delete uncompressed .db after gzipping
-  -h, --help                      Show this help message
+  --out-dir <path>                    Output directory for catalog-v{N}.db, .sqlite.gz, manifest.json
+  --catalog-version <number>          Explicit integer catalog version (default: YYYYMMDD)
+  --top-pages <number>                EDHREC top/year-past2years pages after page 0 (default: 50)
+  --commander-pages <number>          EDHREC commanders/year-past2years pages after page 0 (default: 15)
+  --edhrec-delay-ms <number>          Delay between EDHREC requests in ms (default: 334, ~3 req/s)
+  --art-hash-cache <path>             Path to incremental art-hashes-cache.sqlite
+  --art-hash-concurrency <num>        Concurrent art_crop downloads (default: 10)
+  --max-new-art-hashes <num>          Optional cap on newly fetched art hashes per build
+  --skip-art-hashes                   Skip perceptual art-hash computation/indexing
+  --full-card-hash-cache <path>       Path to incremental full-card-hashes-cache.sqlite
+  --full-card-hash-concurrency <num>  Concurrent small full-card downloads (default: 10)
+  --max-new-full-card-hashes <num>    Optional cap on newly fetched full-card hashes per build
+  --skip-full-card-hashes             Skip perceptual full-card hash computation/indexing
+  --skip-overlays                     Skip Card Kingdom and Mana Pool live overlays
+  --skip-edhrec                       Skip EDHREC top cards and commanders sync
+  --download-url-base <url>           Base URL prefix for manifest.json downloadUrl
+  --production-checks                 Enable strict production row-count sanity thresholds
+  --remove-uncompressed-db            Delete uncompressed .db after gzipping
+  -h, --help                          Show this help message
 `;
 
 export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<BuildCatalogResult | null> {
@@ -168,6 +199,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     skipArtHashes: parsed.skipArtHashes,
     artHashConcurrency: parsed.artHashConcurrency,
     maxNewArtHashes: parsed.maxNewArtHashes,
+    fullCardHashCachePath: parsed.fullCardHashCachePath,
+    skipFullCardHashes: parsed.skipFullCardHashes,
+    fullCardHashConcurrency: parsed.fullCardHashConcurrency,
+    maxNewFullCardHashes: parsed.maxNewFullCardHashes,
     downloadUrlBase: parsed.downloadUrlBase,
     keepUncompressedDb: parsed.keepUncompressedDb,
     verify: true,

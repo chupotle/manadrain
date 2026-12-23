@@ -176,6 +176,7 @@ export interface ParsedScryfallCard {
   cardmarketId: number | null;
   imageSmall: string | null;
   imageNormal: string | null;
+  smallImageUrl?: string | null;
   illustrationId: string | null;
   artCropUrl: string | null;
   fallbackPrices: ScryfallFallbackPrices;
@@ -362,6 +363,7 @@ export function parseScryfallCard(
     cardmarketId: parseOptionalInt(raw.cardmarket_id),
     imageSmall,
     imageNormal,
+    smallImageUrl: raw.image_uris?.small ?? raw.card_faces?.[0]?.image_uris?.small ?? null,
     illustrationId,
     artCropUrl,
     fallbackPrices,

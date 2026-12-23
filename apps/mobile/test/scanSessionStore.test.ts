@@ -187,14 +187,14 @@ describe('scanSessionStore & collectionStore end-to-end', () => {
     // 5. Tap CYCLE_FINISH on the qty=2 Bulk stack:
     //    - Splits ONLY 1 copy into foil ($2.50 -> Sell/Trade!)
     //    - Keeps 1 nonfoil copy in Bulk
-    //    - Sets clearDedupLatch = true while keeping defaultNextFinish = 'nonfoil'
+    //    - Preserves dedup latch (clearDedupLatch = false) while keeping defaultNextFinish = 'nonfoil'
     const foilSplit = useScanSessionStore.getState().cycleFinish();
     expect(foilSplit).not.toBeNull();
     expect(foilSplit!.finish).toBe('foil');
     expect(foilSplit!.quantity).toBe(1);
     expect(foilSplit!.priceCents).toBe(250);
     expect(foilSplit!.triageBucket).toBe('sell');
-    expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(true);
+    expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(false);
     expect(useScanSessionStore.getState().machine.defaultNextFinish).toBe('nonfoil');
     expect(playedAudio.at(-1)).toBe('value_tier_1');
 

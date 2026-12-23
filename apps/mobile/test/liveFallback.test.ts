@@ -341,7 +341,7 @@ describe('Offline/Live Lookup Mode & Automatic Scryfall Fallback', () => {
     expect(foilItem!.triageBucket).toBe('sell');
     expect(foilItem!.evaluation.isComboHit).toBe(true);
     expect(foilItem!.evaluation.audioCue).toBe('combo');
-    expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(true);
+    expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(false);
 
     // Remaining nonfoil row still has qty 1
     const allItems = useScanSessionStore.getState().getItems();
