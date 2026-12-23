@@ -250,6 +250,7 @@ class ManadrainCrashReportActivity : Activity() {
   }
 
   private fun buildStandaloneReport(freshCrashExtra: String): String {
+    val cleanFreshCrash = TombstoneProtoDecoder.sanitizeControlChars(freshCrashExtra)
     val (appVersion, versionCode) = ManadrainDiagnosticsModule.readAppVersionInfo(this)
     val clearedAtMs = ManadrainDiagnosticsModule.readClearedAtMs(this)
     val nativeCrashLog = ManadrainDiagnosticsModule.readNativeCrashLog(this)
@@ -259,9 +260,9 @@ class ManadrainCrashReportActivity : Activity() {
     )
     val jsLog = ManadrainDiagnosticsModule.readJsDiagnosticsLog(this, maxBytes = 24 * 1024)
 
-    val hasNativeCrash = nativeCrashLog.isNotBlank() || freshCrashExtra.isNotBlank()
+    val hasNativeCrash = nativeCrashLog.isNotBlank() || cleanFreshCrash.isNotBlank()
 
-    return buildString {
+    val assembled = buildString {
       append("=== MANADRAIN CRASH RECOVERY REPORT ===\n")
       append("Generated: ").append(ManadrainDiagnosticsModule.formatUtcIso(System.currentTimeMillis())).append('\n')
       append("App Version: ").append(appVersion).append(" (build ").append(versionCode).append(")\n")
@@ -274,9 +275,9 @@ class ManadrainCrashReportActivity : Activity() {
         .append(if (hasNativeCrash || hasCrashExit) "YES" else "CHECK LOGS BELOW")
         .append('\n')
 
-      if (freshCrashExtra.isNotBlank() && !nativeCrashLog.contains(freshCrashExtra.take(120))) {
+      if (cleanFreshCrash.isNotBlank() && !nativeCrashLog.contains(cleanFreshCrash.take(120))) {
         append("\n=== LATEST CRASH (JUST CAPTURED) ===\n")
-        append(freshCrashExtra).append('\n')
+        append(cleanFreshCrash).append('\n')
       }
 
       append("\n=== NATIVE CRASH LOG ===\n")
@@ -288,10 +289,13 @@ class ManadrainCrashReportActivity : Activity() {
       append("\n=== JS ERRORS & BREADCRUMBS ===\n")
       append(jsLog.ifBlank { "(No JS logs recorded yet)" }).append('\n')
     }
+    return TombstoneProtoDecoder.sanitizeControlChars(assembled)
   }
 
   private fun getBinderSafeReportText(): String {
-    val text = fullReportText.ifBlank { logTextView.text?.toString().orEmpty() }
+    val text = TombstoneProtoDecoder.sanitizeControlChars(
+      fullReportText.ifBlank { logTextView.text?.toString().orEmpty() },
+    )
     val bytes = text.toByteArray(StandardCharsets.UTF_8)
     if (bytes.size <= MAX_BINDER_SHARE_BYTES) {
       return text

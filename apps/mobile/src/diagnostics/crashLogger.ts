@@ -98,6 +98,16 @@ const CRASH_CATEGORIES = new Set([
   'AppBoot',
 ]);
 
+/**
+ * Strips NUL (`\u0000`) and non-whitespace ASCII control characters (`0x00..0x08`,
+ * `0x0B`, `0x0C`, `0x0E..0x1F`, `0x7F`) while preserving `\t`, `\n`, `\r`, and
+ * Unicode text so Android Clipboard & Share payloads can never be truncated.
+ */
+export function sanitizeDiagnosticText(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+}
+
 export function utf8ByteLength(value: string): number {
   if (typeof TextEncoder !== 'undefined') {
     return new TextEncoder().encode(value).byteLength;
@@ -256,13 +266,13 @@ export function formatDiagnosticEntry(entry: DiagnosticEntry): string {
       : '';
   const header = `[${entry.timestamp}] [${levelTag}] [${entry.category}] ${entry.message}${dataSuffix}`;
   if (!entry.stack) {
-    return header;
+    return sanitizeDiagnosticText(header);
   }
   const indentedStack = entry.stack
     .split('\n')
     .map((line) => `  ${line}`)
     .join('\n');
-  return `${header}\n${indentedStack}`;
+  return sanitizeDiagnosticText(`${header}\n${indentedStack}`);
 }
 
 function entryIndicatesJsCrash(entry: DiagnosticEntry): boolean {
@@ -640,10 +650,11 @@ export class CrashLogger {
   }
 
   async copyReportToClipboard(text: string): Promise<boolean> {
+    const cleanText = sanitizeDiagnosticText(text);
     const native = this.resolveNativeBridge();
     if (native?.copyToClipboard) {
       try {
-        await native.copyToClipboard(text);
+        await native.copyToClipboard(cleanText);
         return true;
       } catch {
         return false;
@@ -652,7 +663,7 @@ export class CrashLogger {
     const nav = (globalThis as { navigator?: { clipboard?: { writeText?: (t: string) => Promise<void> } } }).navigator;
     if (nav?.clipboard?.writeText) {
       try {
-        await nav.clipboard.writeText(text);
+        await nav.clipboard.writeText(cleanText);
         return true;
       } catch {
         return false;
@@ -662,12 +673,13 @@ export class CrashLogger {
   }
 
   async saveDiagnosticsToDownloads(text: string): Promise<string | null> {
+    const cleanText = sanitizeDiagnosticText(text);
     const native = this.resolveNativeBridge();
     if (!native?.saveDiagnosticsToDownloads) {
       return null;
     }
     try {
-      const savedPath = await native.saveDiagnosticsToDownloads(text);
+      const savedPath = await native.saveDiagnosticsToDownloads(cleanText);
       return typeof savedPath === 'string' && savedPath.trim().length > 0
         ? savedPath.trim()
         : null;
@@ -747,15 +759,21 @@ export class CrashLogger {
       ...(nativeFetchError ? [`Native Diagnostics Error: ${nativeFetchError}`] : []),
     ];
 
-    const headerSection = headerLines.join('\n');
-    const nativeCrashSectionBody = native
-      ? native.nativeCrashLog.trim() || '(No native JVM crashes recorded)'
-      : '(Native diagnostics module unavailable on this runtime)';
-    const exitReasonsSectionBody = native
-      ? native.exitReasonsText.trim() || '(No process exit reasons recorded)'
-      : '(Native diagnostics module unavailable on this runtime)';
-    const jsSectionBody = combinedJsText.trim() || '(No JS errors or breadcrumbs recorded)';
-    const logcatSectionBody = native?.logcatTail?.trim() || '';
+    const headerSection = sanitizeDiagnosticText(headerLines.join('\n'));
+    const nativeCrashSectionBody = sanitizeDiagnosticText(
+      native
+        ? native.nativeCrashLog.trim() || '(No native JVM crashes recorded)'
+        : '(Native diagnostics module unavailable on this runtime)',
+    );
+    const exitReasonsSectionBody = sanitizeDiagnosticText(
+      native
+        ? native.exitReasonsText.trim() || '(No process exit reasons recorded)'
+        : '(Native diagnostics module unavailable on this runtime)',
+    );
+    const jsSectionBody = sanitizeDiagnosticText(
+      combinedJsText.trim() || '(No JS errors or breadcrumbs recorded)',
+    );
+    const logcatSectionBody = sanitizeDiagnosticText(native?.logcatTail?.trim() || '');
 
     const assemble = (
       nativeCrashBody: string,
@@ -790,7 +808,8 @@ export class CrashLogger {
     let reportText = assemble(curNativeCrash, curExit, curJs, curLogcat);
     const noticeBytes = utf8ByteLength(TRUNCATION_NOTICE);
 
-    // Progressively trim lowest-priority verbose tails first so critical crash traces stay intact
+    // Progressively trim lowest-priority verbose tails first so critical crash traces
+    // AND recent JS breadcrumbs (camera enumeration, lens switches) stay intact.
     if (utf8ByteLength(reportText) > maxBytes) {
       truncated = true;
       const targetBytes = Math.max(512, maxBytes - noticeBytes);
@@ -811,7 +830,7 @@ export class CrashLogger {
         reportText = assemble(curNativeCrash, curExit, curJs, curLogcat);
       }
 
-      // Step 2: Trim older JS breadcrumbs if still over budget
+      // Step 2: Trim older JS breadcrumbs if still over budget (always reserving room for recent events)
       if (utf8ByteLength(reportText) > targetBytes) {
         const withoutJs = assemble(curNativeCrash, curExit, '', curLogcat);
         const remainingForJs = targetBytes - utf8ByteLength(withoutJs) - 32;
@@ -822,7 +841,7 @@ export class CrashLogger {
             '[Earlier JS events trimmed]\n',
           ).text;
         } else {
-          curJs = trimTextTailToBytes(curJs, Math.max(128, Math.floor(targetBytes * 0.35))).text;
+          curJs = trimTextTailToBytes(curJs, Math.max(256, Math.floor(targetBytes * 0.35))).text;
         }
         reportText = assemble(curNativeCrash, curExit, curJs, curLogcat);
       }
@@ -831,10 +850,24 @@ export class CrashLogger {
       if (utf8ByteLength(reportText) > targetBytes) {
         const withoutExit = assemble(curNativeCrash, '', curJs, curLogcat);
         const remainingForExit = targetBytes - utf8ByteLength(withoutExit) - 32;
-        if (remainingForExit > 256) {
-          curExit = `${sliceUtf8Head(curExit, remainingForExit - 32)}\n[Exit trace trimmed]`;
+        const exitBudget =
+          remainingForExit > 256
+            ? remainingForExit - 32
+            : Math.max(256, Math.floor(targetBytes * 0.35));
+        if (utf8ByteLength(curExit) > exitBudget) {
+          curExit = `${sliceUtf8Head(curExit, exitBudget)}\n[Exit trace trimmed]`;
         }
         reportText = assemble(curNativeCrash, curExit, curJs, curLogcat);
+      }
+
+      // Step 3b: Trim native crash log if still over budget so JS events stay visible
+      if (utf8ByteLength(reportText) > targetBytes) {
+        const withoutNative = assemble('', curExit, curJs, curLogcat);
+        const remainingForNative = targetBytes - utf8ByteLength(withoutNative) - 32;
+        if (remainingForNative > 256) {
+          curNativeCrash = `${sliceUtf8Head(curNativeCrash, remainingForNative - 32)}\n[Native crash log trimmed]`;
+          reportText = assemble(curNativeCrash, curExit, curJs, curLogcat);
+        }
       }
 
       // Step 4: Final hard cap so reportText strictly respects maxBytes
@@ -844,6 +877,8 @@ export class CrashLogger {
 
       reportText = `${reportText}${TRUNCATION_NOTICE}`;
     }
+
+    reportText = sanitizeDiagnosticText(reportText);
 
     return {
       generatedAt,

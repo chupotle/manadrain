@@ -3,6 +3,7 @@ import {
   CrashLogger,
   formatDiagnosticEntry,
   safeSerializeData,
+  sanitizeDiagnosticText,
   utf8ByteLength,
   type NativeDiagnosticsBridge,
   type NativeDiagnosticsSnapshot,
@@ -338,5 +339,89 @@ describe('CrashLogger', () => {
         globalObj.ErrorUtils = originalErrorUtils;
       }
     }
+  });
+
+  it('strips NUL and control characters from diagnostics reports so Clipboard/Share never truncates', async () => {
+    expect(sanitizeDiagnosticText('abc\u0000def\u0007\u001B\u007F\t\n\r日本語')).toBe(
+      'abcdef\t\n\r日本語',
+    );
+
+    const copyToClipboard = vi.fn(async () => true);
+    const saveDiagnosticsToDownloads = vi.fn(async () => 'Downloads/ManaDrain/report.txt');
+    const nativeBridge: NativeDiagnosticsBridge = {
+      getNativeDiagnostics: vi.fn(async () =>
+        makeNativeSnapshot({
+          model: 'Pixel 11 Pro',
+          osVersion: 'Android 17',
+          sdkInt: 37,
+          hasCrashExitReason: true,
+          exitReasonsText:
+            '[#2] reason=CRASH_NATIVE (5) | status=6\n  tombstone:\n    Ggoogle/grizzly\u0000\u0001\u001F\u007FSignal: SIGABRT (6)',
+          nativeCrashLog: 'JVM\u0000log\u0008entry',
+          logcatTail: '12-23 01:55:00.000 I/VisionCamera: \u0000Camera ready',
+        }),
+      ),
+      copyToClipboard,
+      saveDiagnosticsToDownloads,
+    };
+
+    const logger = new CrashLogger({
+      logDirectory: null,
+      nativeDiagnostics: nativeBridge,
+      now: () => new Date('2026-12-23T02:30:00.000Z'),
+    });
+
+    logger.logBreadcrumb('Camera', 'Enumerated\u0000 3 rear devices', { model: 'grizzly\u0000' });
+    const report = await logger.buildDiagnosticsReport();
+
+    // No NUL or C0/DEL control characters (other than \t, \n, \r) remain anywhere
+    // eslint-disable-next-line no-control-regex
+    expect(report.reportText).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/);
+    // Subsequent sections after the binary-tainted exit reason remain completely intact
+    expect(report.reportText).toContain('=== PROCESS EXIT REASONS ===');
+    expect(report.reportText).toContain('Signal: SIGABRT (6)');
+    expect(report.reportText).toContain('=== JS ERRORS & BREADCRUMBS ===');
+    expect(report.reportText).toContain('Enumerated 3 rear devices');
+    expect(report.reportText).toContain('=== NATIVE LOGCAT TAIL (OWN PID) ===');
+    expect(report.reportText).toContain('Camera ready');
+
+    await logger.copyReportToClipboard('before\u0000after\u0007');
+    expect(copyToClipboard).toHaveBeenCalledWith('beforeafter');
+
+    await logger.saveDiagnosticsToDownloads('head\u0000tail\u001B');
+    expect(saveDiagnosticsToDownloads).toHaveBeenCalledWith('headtail');
+  });
+
+  it('preserves JS camera enumeration breadcrumbs even when native crash and exit traces are huge', async () => {
+    const hugeNativeCrash = `JVM_CRASH_HEAD\n${'A'.repeat(6000)}`;
+    const hugeExitTrace = `TOMBSTONE_HEAD: SIGABRT (6)\n${'B'.repeat(6000)}`;
+    const nativeBridge: NativeDiagnosticsBridge = {
+      getNativeDiagnostics: vi.fn(async () =>
+        makeNativeSnapshot({
+          hasNativeCrashLog: true,
+          nativeCrashLog: hugeNativeCrash,
+          hasCrashExitReason: true,
+          exitReasonsText: hugeExitTrace,
+          logcatTail: 'C'.repeat(4000),
+        }),
+      ),
+    };
+
+    const logger = new CrashLogger({
+      logDirectory: null,
+      nativeDiagnostics: nativeBridge,
+      now: () => new Date('2026-12-23T02:32:00.000Z'),
+    });
+
+    logger.logBreadcrumb('Camera', 'PIXEL_11_CAMERA_ENUMERATION_MARKER', { rearCount: 4 });
+    const maxBytes = 4096;
+    const report = await logger.buildDiagnosticsReport({ maxBytes });
+
+    expect(report.truncated).toBe(true);
+    expect(utf8ByteLength(report.reportText)).toBeLessThanOrEqual(maxBytes);
+    expect(report.reportText).toContain('JVM_CRASH_HEAD');
+    expect(report.reportText).toContain('TOMBSTONE_HEAD: SIGABRT (6)');
+    expect(report.reportText).toContain('=== JS ERRORS & BREADCRUMBS ===');
+    expect(report.reportText).toContain('PIXEL_11_CAMERA_ENUMERATION_MARKER');
   });
 });
