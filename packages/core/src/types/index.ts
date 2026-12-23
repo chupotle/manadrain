@@ -480,7 +480,7 @@ export interface ResolvedScanMatch {
   setCode: string;
   collectorNumber: string;
   confidence: number;
-  matchSource: 'exact_printing' | 'set_lock_fallback' | 'canonical_fallback' | 'ambiguous';
+  matchSource: 'exact_printing' | 'art_hash' | 'set_lock_fallback' | 'canonical_fallback' | 'ambiguous';
   parsedCollector: ParsedCollectorStrip | null;
   candidatePrintingsCount: number;
   candidates: OcrMatchCandidate[];

@@ -10,4 +10,8 @@ RCT_EXTERN_METHOD(verifyAndGunzip:(NSString *)sourceGzPath
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(loadArtHashIndex:(NSString *)catalogPath
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 @end

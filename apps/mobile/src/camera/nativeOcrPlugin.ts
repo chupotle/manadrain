@@ -63,9 +63,9 @@ export const FULL_CARD_OCR_REGION: NormalizedCardRect = {
 /** Sharper high-res bottom-left dark-inverted collector OCR crop (Task B, always inverted + 2x upscale). */
 export const COLLECTOR_OCR_REGION: NormalizedCardRect = {
   x: 0.0,
-  y: 0.58,
-  width: 0.65,
-  height: 0.4,
+  y: 0.55,
+  width: 0.85,
+  height: 0.45,
 };
 
 /** Async dark-borderless title fallback crop (inverted) when fast title pass finds no candidate lines. */
@@ -127,6 +127,16 @@ export interface NativeOcrCallOptions {
   forceWakeOcr?: boolean;
 }
 
+export interface NativeArtHashMatch {
+  artId: number;
+  oracleRowId: number;
+  distance: number;
+  margin: number;
+  tier: 'A' | 'B';
+  orientation: 0 | 180;
+  hashDurationMs: number;
+}
+
 export interface NativeOcrFrameResult {
   titleText: string;
   bottomText: string;
@@ -147,6 +157,8 @@ export interface NativeOcrFrameResult {
   detectedCardRect?: NormalizedCardRect;
   /** True when delivered asynchronously from a completed background ML Kit / Vision pass. */
   asyncResult?: boolean;
+  /** Native Stage 0.5 sub-2ms 256-bit YCbCr perceptual art-hash match, when hit. */
+  artMatch?: NativeArtHashMatch;
 }
 
 let cachedPlugin: FrameProcessorPlugin | null | undefined;
@@ -302,6 +314,36 @@ export function coerceNativeOcrResult(
     dict.ocrDurationMs > 0
   ) {
     result.ocrDurationMs = dict.ocrDurationMs;
+  }
+
+  const rawArt = dict.artMatch;
+  if (rawArt && typeof rawArt === 'object') {
+    const a = rawArt as Record<string, unknown>;
+    const artId = Number(a.artId);
+    const oracleRowId = Number(a.oracleRowId);
+    const distance = Number(a.distance);
+    const margin = Number(a.margin);
+    const tier = a.tier === 'A' ? 'A' : a.tier === 'B' ? 'B' : null;
+    const orientation = Number(a.orientation) === 180 ? 180 : 0;
+    const hashDurationMs = Number(a.hashDurationMs);
+    if (
+      Number.isFinite(artId) &&
+      artId > 0 &&
+      Number.isFinite(oracleRowId) &&
+      Number.isFinite(distance) &&
+      Number.isFinite(margin) &&
+      tier !== null
+    ) {
+      result.artMatch = {
+        artId: Math.trunc(artId),
+        oracleRowId: Math.trunc(oracleRowId),
+        distance: Math.trunc(distance),
+        margin: Math.trunc(margin),
+        tier,
+        orientation,
+        hashDurationMs: Number.isFinite(hashDurationMs) && hashDurationMs >= 0 ? hashDurationMs : 0,
+      };
+    }
   }
 
   return result;

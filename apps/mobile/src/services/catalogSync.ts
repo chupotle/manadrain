@@ -120,6 +120,7 @@ interface NativeManadrainCatalogIo {
     expectedGzSha256: string,
     expectedUncompressedSha256: string | null,
   ): Promise<VerifyAndGunzipResult>;
+  loadArtHashIndex?(catalogPath: string): Promise<number>;
 }
 
 class CatalogSyncCancelledError extends Error {

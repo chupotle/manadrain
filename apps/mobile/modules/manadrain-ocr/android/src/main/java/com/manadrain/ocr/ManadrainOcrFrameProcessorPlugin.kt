@@ -75,7 +75,7 @@ class ManadrainOcrFrameProcessorPlugin(
     private val FULL_FRAME_STATS_RECT = NormalizedRect(0.05, 0.05, 0.90, 0.90)
     private val FAST_TITLE_OCR_RECT = NormalizedRect(0.0, 0.04, 1.0, 0.48)
     private val LOWER_FALLBACK_OCR_RECT = NormalizedRect(0.0, 0.48, 1.0, 0.52)
-    private val LOWER_COLLECTOR_OCR_RECT = NormalizedRect(0.0, 0.58, 0.65, 0.40)
+    private val LOWER_COLLECTOR_OCR_RECT = NormalizedRect(0.0, 0.55, 0.85, 0.45)
 
     private val KNOWN_LANG_PATTERN =
       "(?:EN|JP|JA|DE|FR|IT|ES|SP|PT|KO|KR|RU|CS|CT|ZHS|ZHT|PH)"
@@ -358,6 +358,61 @@ class ManadrainOcrFrameProcessorPlugin(
           stats.sharpness >= minSharpness &&
           stats.glareRatio <= maxGlareRatio)
 
+    val collectorOnlyPass =
+      isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+
+    // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    if (
+      ArtHashIndex.isLoaded() &&
+      runOcr &&
+      !latchedIdle &&
+      gatesPass &&
+      !ocrInFlight.get() &&
+      !collectorOnlyPass &&
+      planes.size >= 3
+    ) {
+      val artMatch = try {
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        ArtHashIndex.computeAndMatchFromYuvPlanes(
+          yBuffer = yBuffer,
+          yRowStride = rowStride,
+          yPixelStride = pixelStride,
+          uBuffer = uPlane.buffer,
+          uRowStride = uPlane.rowStride,
+          uPixelStride = uPlane.pixelStride,
+          vBuffer = vPlane.buffer,
+          vRowStride = vPlane.rowStride,
+          vPixelStride = vPlane.pixelStride,
+          srcWidth = srcWidth,
+          srcHeight = srcHeight,
+          rotationDegrees = rotationDegrees,
+          uprightWidth = uprightWidth,
+          uprightHeight = uprightHeight
+        )
+      } catch (_: Throwable) {
+        null
+      }
+
+      if (artMatch != null) {
+        if (wakeFromMotionSettled && motionWakeRetriesRemaining > 0) {
+          motionWakeRetriesRemaining -= 1
+        }
+        return buildResultMap(
+          titleText = "",
+          bottomText = "",
+          titleConfidence = 0.0,
+          bottomConfidence = 0.0,
+          candidateLines = emptyList(),
+          stats = stats,
+          ocrSkipped = false,
+          asyncResult = false,
+          startNs = startNs,
+          artMatch = artMatch
+        )
+      }
+    }
+
     // 3. Launch non-blocking async decoupled ML Kit OCR:
     //    - Collector-Only Refine Pass when latched + pendingRefine + steady (skips title pass!)
     //    - Fast Title-First Pass (480px upper half) otherwise, with smart fallback ONLY on 0 lines
@@ -368,11 +423,9 @@ class ManadrainOcrFrameProcessorPlugin(
           motionWakeRetriesRemaining -= 1
         }
 
-        val collectorOnlyPass =
-          isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
-
         if (collectorOnlyPass) {
           var collectorBitmap: Bitmap? = null
+          var collectorNormalBitmap: Bitmap? = null
           var launchedAsync = false
           try {
             collectorBitmap = cropUprightGrayscaleBitmap(
@@ -393,11 +446,33 @@ class ManadrainOcrFrameProcessorPlugin(
               bandCols = 2
             )
 
+            // Normal-polarity fallback crop prepared while mediaImage is open; only sent to ML Kit
+            // if the inverted pass returns no usable collector lines.
+            collectorNormalBitmap = cropUprightGrayscaleBitmap(
+              yBuffer = yBuffer,
+              srcWidth = srcWidth,
+              srcHeight = srcHeight,
+              rowStride = rowStride,
+              pixelStride = pixelStride,
+              rotationDegrees = rotationDegrees,
+              uprightWidth = uprightWidth,
+              uprightHeight = uprightHeight,
+              roi = LOWER_COLLECTOR_OCR_RECT,
+              maxTargetWidth = 640,
+              enhanceContrast = enhanceContrast,
+              forceInvert = false,
+              upscaleIfNarrow = true,
+              bandRows = 2,
+              bandCols = 2
+            )
+
             val cBmp = collectorBitmap
             if (cBmp != null && cBmp.width >= 8 && cBmp.height >= 8) {
+              val capturedNormalBmp = collectorNormalBitmap
               val capturedStats = stats
               val collectorTask = recognizer.process(InputImage.fromBitmap(cBmp, 0))
               collectorTask.addOnCompleteListener(ocrExecutor) { completedTask ->
+                var handedOffToNormalFallback = false
                 try {
                   val linesB = extractDetectedLines(completedTask, cBmp.width, cBmp.height)
                   val combinedCollector = combineCollectorLines(
@@ -407,33 +482,87 @@ class ManadrainOcrFrameProcessorPlugin(
                     taskACollectorLines = emptyList(),
                     taskACollectorConfidence = 0.0
                   )
-                  val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
-                  completedOcr.set(
-                    CompletedOcrPayload(
-                      titleText = "",
-                      bottomText = combinedCollector.text,
-                      titleConfidence = 0.0,
-                      bottomConfidence = combinedCollector.confidence,
-                      candidateLines = emptyList(),
-                      stats = capturedStats,
-                      ocrDurationMs = ocrDurationMs
+
+                  if (
+                    combinedCollector.text.isEmpty() &&
+                    capturedNormalBmp != null &&
+                    !capturedNormalBmp.isRecycled &&
+                    capturedNormalBmp.width >= 8 &&
+                    capturedNormalBmp.height >= 8
+                  ) {
+                    val normalTask = recognizer.process(InputImage.fromBitmap(capturedNormalBmp, 0))
+                    normalTask.addOnCompleteListener(ocrExecutor) { completedNormalTask ->
+                      try {
+                        val normalLines = extractDetectedLines(
+                          completedNormalTask,
+                          capturedNormalBmp.width,
+                          capturedNormalBmp.height
+                        )
+                        val fallbackCollector = combineCollectorLines(
+                          taskBLines = normalLines,
+                          taskBImgW = capturedNormalBmp.width,
+                          taskBImgH = capturedNormalBmp.height,
+                          taskACollectorLines = emptyList(),
+                          taskACollectorConfidence = 0.0
+                        )
+                        val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
+                        completedOcr.set(
+                          CompletedOcrPayload(
+                            titleText = "",
+                            bottomText = fallbackCollector.text,
+                            titleConfidence = 0.0,
+                            bottomConfidence = fallbackCollector.confidence,
+                            candidateLines = emptyList(),
+                            stats = capturedStats,
+                            ocrDurationMs = ocrDurationMs
+                          )
+                        )
+                      } catch (_: Throwable) {
+                        // Never allow background ML Kit exceptions to crash ocrExecutor
+                      } finally {
+                        if (!cBmp.isRecycled) cBmp.recycle()
+                        if (!capturedNormalBmp.isRecycled) capturedNormalBmp.recycle()
+                        ocrInFlight.set(false)
+                      }
+                    }
+                    handedOffToNormalFallback = true
+                  } else {
+                    val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
+                    completedOcr.set(
+                      CompletedOcrPayload(
+                        titleText = "",
+                        bottomText = combinedCollector.text,
+                        titleConfidence = 0.0,
+                        bottomConfidence = combinedCollector.confidence,
+                        candidateLines = emptyList(),
+                        stats = capturedStats,
+                        ocrDurationMs = ocrDurationMs
+                      )
                     )
-                  )
+                  }
                 } catch (_: Throwable) {
                   // Never allow background ML Kit exceptions to crash ocrExecutor
                 } finally {
-                  if (!cBmp.isRecycled) cBmp.recycle()
-                  ocrInFlight.set(false)
+                  if (!handedOffToNormalFallback) {
+                    if (!cBmp.isRecycled) cBmp.recycle()
+                    if (capturedNormalBmp != null && !capturedNormalBmp.isRecycled) {
+                      capturedNormalBmp.recycle()
+                    }
+                    ocrInFlight.set(false)
+                  }
                 }
               }
               launchedAsync = true
             }
           } catch (_: Throwable) {
-            // Ensure ocrInFlight and bitmap are always released below
+            // Ensure ocrInFlight and bitmaps are always released below
           } finally {
             if (!launchedAsync) {
               if (collectorBitmap != null && !collectorBitmap.isRecycled) {
                 collectorBitmap.recycle()
+              }
+              if (collectorNormalBitmap != null && !collectorNormalBitmap.isRecycled) {
+                collectorNormalBitmap.recycle()
               }
               ocrInFlight.set(false)
             }
@@ -1569,10 +1698,11 @@ class ManadrainOcrFrameProcessorPlugin(
     ocrSkipped: Boolean,
     asyncResult: Boolean,
     startNs: Long,
-    ocrDurationMs: Double = 0.0
+    ocrDurationMs: Double = 0.0,
+    artMatch: ArtHashMatchResult? = null
   ): Map<String, Any> {
     val nativeMs = (System.nanoTime() - startNs) / 1_000_000.0
-    val map = HashMap<String, Any>(13)
+    val map = HashMap<String, Any>(14)
     map["titleText"] = titleText
     map["bottomText"] = bottomText
     map["titleConfidence"] = titleConfidence
@@ -1591,6 +1721,17 @@ class ManadrainOcrFrameProcessorPlugin(
     }
     if (asyncResult) {
       map["asyncResult"] = true
+    }
+    if (artMatch != null) {
+      val artMap = HashMap<String, Any>(7)
+      artMap["artId"] = artMatch.artId
+      artMap["oracleRowId"] = artMatch.oracleRowId
+      artMap["distance"] = artMatch.distance
+      artMap["margin"] = artMatch.margin
+      artMap["tier"] = artMatch.tier
+      artMap["orientation"] = artMatch.orientation
+      artMap["hashDurationMs"] = artMatch.hashDurationMs
+      map["artMatch"] = artMap
     }
     return map
   }

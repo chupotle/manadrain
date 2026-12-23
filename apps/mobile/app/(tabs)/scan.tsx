@@ -493,6 +493,10 @@ export default function ScanScreen() {
             outcome.ocrDurationMs !== undefined
               ? Math.round(outcome.ocrDurationMs * 10) / 10
               : null,
+          hashDurationMs:
+            outcome.hashDurationMs !== undefined
+              ? Math.round(outcome.hashDurationMs * 100) / 100
+              : null,
           pipelineMs: outcome.elapsedMs,
         });
         triggerBorderFlash(outcome.scannedItem.triageBucket);

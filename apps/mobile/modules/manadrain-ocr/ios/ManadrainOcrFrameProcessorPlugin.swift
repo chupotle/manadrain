@@ -47,7 +47,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
   private static let fullFrameStatsRect = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
   private static let fastTitleOcrRect = CGRect(x: 0.0, y: 0.04, width: 1.0, height: 0.48)
   private static let lowerFallbackOcrRect = CGRect(x: 0.0, y: 0.48, width: 1.0, height: 0.52)
-  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.58, width: 0.65, height: 0.40)
+  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.55, width: 0.85, height: 0.45)
 
   private static let knownLangPattern =
     "(?:EN|JP|JA|DE|FR|IT|ES|SP|PT|KO|KR|RU|CS|CT|ZHS|ZHT|PH)"
@@ -360,6 +360,40 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         stats.glareRatio <= maxGlareRatio
       )
 
+    let collectorOnlyPass =
+      isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+
+    // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    if ArtHashIndex.shared.isLoaded() && runOcr && !latchedIdle && gatesPass && !collectorOnlyPass {
+      stateLock.lock()
+      let isBusy = ocrInFlight
+      stateLock.unlock()
+
+      if !isBusy,
+         let artMatch = ArtHashIndex.shared.computeAndMatchFromPixelBuffer(
+           pixelBuffer,
+           rotationDegrees: rotationDegrees,
+           uprightWidth: uprightWidth,
+           uprightHeight: uprightHeight
+         ) {
+        if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
+          motionWakeRetriesRemaining -= 1
+        }
+        return buildResult(
+          titleText: "",
+          bottomText: "",
+          titleConfidence: 0.0,
+          bottomConfidence: 0.0,
+          candidateLines: [],
+          stats: stats,
+          ocrSkipped: false,
+          asyncResult: false,
+          startTime: startTime,
+          artMatch: artMatch
+        )
+      }
+    }
+
     // 3. Crop compact upright grayscale buffers & dispatch decoupled Apple Vision asynchronously:
     //    - Collector-Only Refine Pass when latched + pendingRefine + steady (skips title pass!)
     //    - Fast Title-First Pass (480px upper half) otherwise, with smart fallback ONLY on 0 lines
@@ -378,9 +412,6 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
           motionWakeRetriesRemaining -= 1
         }
 
-        let collectorOnlyPass =
-          isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
-
         if collectorOnlyPass {
           let collectorCrop = cropUprightGrayscale(
             uprightWidth: uprightWidth,
@@ -389,6 +420,21 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
             maxTargetWidth: 640,
             enhanceContrast: enhanceContrast,
             forceInvert: true,
+            upscaleIfNarrow: true,
+            bandRows: 2,
+            bandCols: 2,
+            sampleLuma: sampleUprightLuma
+          )
+
+          // Normal-polarity fallback crop prepared while CVPixelBuffer is locked; only sent to
+          // Apple Vision if the inverted pass returns no usable collector lines.
+          let collectorNormalCrop = cropUprightGrayscale(
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight,
+            roi: Self.lowerCollectorOcrRect,
+            maxTargetWidth: 640,
+            enhanceContrast: enhanceContrast,
+            forceInvert: false,
             upscaleIfNarrow: true,
             bandRows: 2,
             bandCols: 2,
@@ -412,13 +458,34 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
                 linesB = self.extractDetectedLines(from: req, imgW: cc.width, imgH: cc.height)
               }
 
-              let combinedCollector = self.combineCollectorLines(
+              var combinedCollector = self.combineCollectorLines(
                 taskBLines: linesB,
                 taskBImgW: cc.width,
                 taskBImgH: cc.height,
                 taskACollectorLines: [],
                 taskACollectorConfidence: 0.0
               )
+
+              if combinedCollector.text.isEmpty, let normalCrop = collectorNormalCrop {
+                var normalLines: [DetectedLine] = []
+                let normalReq = self.makeTextRequest(level: recognitionLevel)
+                let normalHandler = VNImageRequestHandler(cgImage: normalCrop.image, orientation: .up, options: [:])
+                if (try? normalHandler.perform([normalReq])) != nil {
+                  normalLines = self.extractDetectedLines(
+                    from: normalReq,
+                    imgW: normalCrop.width,
+                    imgH: normalCrop.height
+                  )
+                }
+                combinedCollector = self.combineCollectorLines(
+                  taskBLines: normalLines,
+                  taskBImgW: normalCrop.width,
+                  taskBImgH: normalCrop.height,
+                  taskACollectorLines: [],
+                  taskACollectorConfidence: 0.0
+                )
+              }
+
               let ocrDurationMs = (CFAbsoluteTimeGetCurrent() - ocrStartTime) * 1000.0
               let payload = CompletedOcrPayload(
                 titleText: "",
@@ -1512,7 +1579,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     ocrSkipped: Bool,
     asyncResult: Bool,
     startTime: CFAbsoluteTime,
-    ocrDurationMs: Double = 0.0
+    ocrDurationMs: Double = 0.0,
+    artMatch: ArtHashMatchResult? = nil
   ) -> [String: Any] {
     let nativeMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
     var dict: [String: Any] = [
@@ -1535,6 +1603,17 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     }
     if asyncResult {
       dict["asyncResult"] = true
+    }
+    if let match = artMatch {
+      dict["artMatch"] = [
+        "artId": match.artId,
+        "oracleRowId": match.oracleRowId,
+        "distance": match.distance,
+        "margin": match.margin,
+        "tier": match.tier,
+        "orientation": match.orientation,
+        "hashDurationMs": match.hashDurationMs,
+      ]
     }
     return dict
   }
