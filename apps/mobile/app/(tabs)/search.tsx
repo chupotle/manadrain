@@ -20,7 +20,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
-  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -28,6 +27,7 @@ import {
   View,
 } from 'react-native';
 import { CardDetailSheet } from '../../src/components/cards/CardDetailSheet';
+import { CardArtImage } from '../../src/components/common/CardArtImage';
 import {
   formatCatalogSyncStatusText,
   resolveCatalogManifestUrl,
@@ -319,29 +319,15 @@ export default function SearchScreen() {
           setSelectedOracleId(card.oracleId);
         }}
       >
-        {result.canonicalImageSmall ? (
-          <Image
-            source={{ uri: result.canonicalImageSmall }}
-            style={[
-              styles.thumb,
-              { backgroundColor: scheme.surfaceContainerHigh },
-            ]}
-            resizeMode="cover"
-          />
-        ) : (
-          <View
-            style={[
-              styles.thumbPlaceholder,
-              { backgroundColor: scheme.surfaceContainerHigh },
-            ]}
-          >
-            <Ionicons
-              name="albums-outline"
-              size={18}
-              color={scheme.onSurfaceVariant}
-            />
-          </View>
-        )}
+        <CardArtImage
+          primaryUri={result.canonicalImageSmall}
+          scryfallId={card.canonicalScryfallId}
+          preferredSize="small"
+          variant="thumb"
+          style={styles.thumb}
+          borderRadius={tokens.corner.xs}
+          accessibilityLabel={card.name}
+        />
 
         <View style={styles.rowBody}>
           <View style={styles.rowTopLine}>

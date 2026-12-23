@@ -30,6 +30,7 @@ import {
   formatCompactCount,
   formatPriceCents,
   formatSignedSynergy,
+  parseManaCostSymbols,
   shortenCommanderName,
 } from '../../utils';
 
@@ -473,6 +474,95 @@ export function ColorIdentityPips({
 }
 
 // ---------------------------------------------------------------------------
+// 8. Scryfall Mana Cost Pips (`{2}{W}{U}`, `{1}`, `{W/U}`, `{1}{G} // {2}{R}`)
+// ---------------------------------------------------------------------------
+
+export interface ManaCostPipsProps {
+  manaCost: string | null | undefined;
+  size?: 'sm' | 'md';
+  style?: StyleProp<ViewStyle>;
+}
+
+const COLORED_MANA_KEYS = new Set(['W', 'U', 'B', 'R', 'G']);
+
+export function ManaCostPips({
+  manaCost,
+  size = 'sm',
+  style,
+}: ManaCostPipsProps) {
+  const { scheme, isDark } = useTheme();
+  const symbols = parseManaCostSymbols(manaCost);
+
+  if (symbols.length === 0) {
+    return null;
+  }
+
+  const dim = size === 'sm' ? 16 : 20;
+  const fontSize = size === 'sm' ? 10 : 11;
+  const coloredPipInk = isDark ? scheme.surfaceContainerLowest : scheme.onPrimary;
+
+  const symbolCounts = new Map<string, number>();
+  const keyedSymbols = symbols.map((symbol) => {
+    const next = (symbolCounts.get(symbol) ?? 0) + 1;
+    symbolCounts.set(symbol, next);
+    return { symbol, key: `${symbol}#${next}` };
+  });
+
+  return (
+    <View
+      style={[styles.pipRow, style]}
+      accessibilityLabel={`Mana cost ${symbols.join(' ')}`}
+    >
+      {keyedSymbols.map(({ symbol, key }) => {
+        if (symbol === '//') {
+          return (
+            <Text
+              key={key}
+              style={[styles.manaSeparator, { color: scheme.onSurfaceVariant }]}
+            >
+              {'//'}
+            </Text>
+          );
+        }
+
+        const upper = symbol.toUpperCase();
+        const isColoredSingle = COLORED_MANA_KEYS.has(upper);
+        const isWide = upper.length > 1;
+        const bg = isColoredSingle
+          ? scheme.mana[upper as 'W' | 'U' | 'B' | 'R' | 'G']
+          : scheme.surfaceContainerHighest;
+        const fg = isColoredSingle ? coloredPipInk : scheme.onSurface;
+
+        return (
+          <View
+            key={key}
+            style={[
+              styles.manaPip,
+              {
+                minWidth: dim,
+                height: dim,
+                paddingHorizontal: isWide ? 4 : 0,
+                borderRadius: dim / 2,
+                backgroundColor: bg,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.manaPipText,
+                { fontSize: isWide ? fontSize - 1 : fontSize, color: fg },
+              ]}
+            >
+              {upper}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Styles
 // ---------------------------------------------------------------------------
 
@@ -544,5 +634,10 @@ const styles = StyleSheet.create({
   manaPipText: {
     fontWeight: '600',
     lineHeight: 13,
+  },
+  manaSeparator: {
+    fontSize: 10,
+    fontWeight: '600',
+    marginHorizontal: 1,
   },
 });

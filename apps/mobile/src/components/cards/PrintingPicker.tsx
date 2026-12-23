@@ -18,7 +18,6 @@ import {
 import { useMemo, useState } from 'react';
 import {
   FlatList,
-  Image,
   Modal,
   Pressable,
   SafeAreaView,
@@ -35,6 +34,7 @@ import {
   PROVIDER_SHORT_LABELS,
   formatPriceCents,
 } from '../../utils';
+import { CardArtImage } from '../common/CardArtImage';
 
 export interface PrintingPickerProps {
   visible: boolean;
@@ -123,13 +123,16 @@ export function PrintingPicker({
         onPress={() => handlePick(item, rowDefaultFinish)}
       >
         <View style={styles.rowTop}>
-          {item.imageSmall ? (
-            <Image source={{ uri: item.imageSmall }} style={styles.thumb} resizeMode="cover" />
-          ) : (
-            <View style={styles.thumbPlaceholder}>
-              <Ionicons name="image-outline" size={18} color={scheme.onSurfaceVariant} />
-            </View>
-          )}
+          <CardArtImage
+            primaryUri={item.imageSmall}
+            fallbackUri={item.imageNormal}
+            scryfallId={item.scryfallId}
+            preferredSize="small"
+            variant="thumb"
+            style={styles.thumb}
+            borderRadius={tokens.corner.xs}
+            accessibilityLabel={`${cardName} ${item.setCode.toUpperCase()} #${item.collectorNumber}`}
+          />
 
           <View style={styles.rowMeta}>
             <View style={styles.setHeader}>

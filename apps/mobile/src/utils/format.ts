@@ -115,3 +115,83 @@ export function parseSettingInt(value: string | undefined, fallback: number): nu
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
+
+const EDHREC_CATEGORY_LABELS: Record<string, string> = {
+  newcards: 'New Cards',
+  highsynergycards: 'High Synergy',
+  topcards: 'Top Cards',
+  gamechangers: 'Game Changers',
+  creatures: 'Creatures',
+  instants: 'Instants',
+  sorceries: 'Sorceries',
+  utilityartifacts: 'Utility Artifacts',
+  manaartifacts: 'Mana Artifacts',
+  artifacts: 'Artifacts',
+  enchantments: 'Enchantments',
+  planeswalkers: 'Planeswalkers',
+  battles: 'Battles',
+  utilitylands: 'Utility Lands',
+  lands: 'Lands',
+  commander: 'Commander',
+};
+
+/**
+ * Splits a Scryfall mana cost string (e.g. `"{2}{W}{U}"`, `"{W/U}{B/P}"`,
+ * `"{1}{G} // {2}{R}"`) into ordered symbol tokens (`['2', 'W', 'U']`,
+ * `['1', 'G', '//', '2', 'R']`).
+ */
+export function parseManaCostSymbols(manaCost: string | null | undefined): string[] {
+  if (!manaCost) {
+    return [];
+  }
+  const trimmed = manaCost.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const parts = trimmed.split(/\s*\/\/\s*/);
+  const tokens: string[] = [];
+
+  for (let i = 0; i < parts.length; i += 1) {
+    if (i > 0 && tokens.length > 0) {
+      tokens.push('//');
+    }
+    const part = parts[i] ?? '';
+    const matches = part.match(/\{[^}]+\}/g);
+    if (matches) {
+      for (const raw of matches) {
+        const inner = raw.slice(1, -1).trim();
+        if (inner) {
+          tokens.push(inner);
+        }
+      }
+    }
+  }
+
+  return tokens;
+}
+
+/**
+ * Maps raw EDHREC cardlist tags (e.g. `manaartifacts`, `highsynergycards`)
+ * into clean human-readable labels.
+ */
+export function formatEdhrecCategory(category: string | null | undefined): string {
+  if (!category) {
+    return 'Recommended';
+  }
+  const trimmed = category.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') {
+    return 'Recommended';
+  }
+  const mapped = EDHREC_CATEGORY_LABELS[trimmed.toLowerCase()];
+  if (mapped) {
+    return mapped;
+  }
+  return trimmed
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .filter((word) => word.length > 0)
+    .map((word) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`)
+    .join(' ');
+}

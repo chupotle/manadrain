@@ -23,15 +23,15 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
+  Linking,
   Modal,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { CardDetailResult } from '../../db/catalogQueries';
 import { EMPTY_OWNERSHIP } from '../../db/userRepository';
 import { useCollectionStore } from '../../store/collectionStore';
@@ -39,11 +39,21 @@ import { getAppServices, hasAppServices } from '../../store/serviceRegistry';
 import { shouldUseLiveLookup, useSettingsStore } from '../../store/settingsStore';
 import { useWatchlistStore } from '../../store/watchlistStore';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
-import { FINISH_DISPLAY_LABELS, PROVIDER_DEFAULT_CURRENCY } from '../../utils';
+import {
+  FINISH_DISPLAY_LABELS,
+  PROVIDER_DEFAULT_CURRENCY,
+  type CardLinkInput,
+  buildCardKingdomBuylistUrl,
+  buildEdhrecCardUrl,
+  buildMarketplaceCardUrl,
+  buildScryfallCardUrl,
+} from '../../utils';
+import { CardArtImage } from '../common/CardArtImage';
 import {
   BucketBadge,
   ColorIdentityPips,
   EdhrecPill,
+  ManaCostPips,
   OwnershipPill,
   PricePill,
   sortCommanderHitsForDisplay,
@@ -72,6 +82,7 @@ export function CardDetailSheet({
   onClose,
   onPrintingChanged,
 }: CardDetailSheetProps) {
+  const insets = useSafeAreaInsets();
   const { scheme, tokens } = useTheme();
   const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
 
@@ -97,6 +108,7 @@ export function CardDetailSheet({
     initialFinish ?? 'nonfoil',
   );
   const [printingPickerOpen, setPrintingPickerOpen] = useState(false);
+  const [artPreviewOpen, setArtPreviewOpen] = useState(false);
   const [selectedBinderId, setSelectedBinderId] = useState<number | null>(null);
   const [selectedListId, setSelectedListId] = useState<number | null>(null);
   const [actionToast, setActionToast] = useState<string | null>(null);
@@ -111,6 +123,7 @@ export function CardDetailSheet({
   useEffect(() => {
     if (!visible) {
       setPrintingPickerOpen(false);
+      setArtPreviewOpen(false);
       setActionToast(null);
       setLivePrintings([]);
       setLiveLoading(false);
@@ -119,6 +132,7 @@ export function CardDetailSheet({
     }
     setSelectedScryfallId(initialScryfallId ?? liveCardData?.printing.scryfallId ?? null);
     setSelectedFinish(initialFinish ?? 'nonfoil');
+    setArtPreviewOpen(false);
     setActionToast(null);
   }, [visible, oracleId, initialScryfallId, initialFinish, liveCardData?.printing.scryfallId]);
 
@@ -390,17 +404,58 @@ export function CardDetailSheet({
     onPrintingChanged?.(printing, finish);
   };
 
-  const artUri = activePrinting?.imageNormal ?? activePrinting?.imageSmall ?? null;
+  const handleOpenUrl = (url: string) => {
+    void Linking.openURL(url).catch(() => {});
+  };
+
+  const cardLinkInput: CardLinkInput | null = useMemo(() => {
+    if (!detail) {
+      return null;
+    }
+    return {
+      name: detail.card.name,
+      frontName: detail.card.frontName,
+      edhrecSlug: detail.card.edhrecSlug,
+      setCode: activePrinting?.setCode ?? null,
+      collectorNumber: activePrinting?.collectorNumber ?? null,
+      tcgplayerId: activePrinting?.tcgplayerId ?? null,
+      tcgplayerEtchedId: activePrinting?.tcgplayerEtchedId ?? null,
+      cardmarketId: activePrinting?.cardmarketId ?? null,
+      finish: effectiveFinish,
+    };
+  }, [detail, activePrinting, effectiveFinish]);
+
+  const rarityDotColor = useMemo(() => {
+    switch (activePrinting?.rarity) {
+      case 'rare':
+        return scheme.signals.gold.fg;
+      case 'mythic':
+        return scheme.error;
+      case 'special':
+      case 'bonus':
+        return scheme.primary;
+      case 'uncommon':
+        return scheme.onSurface;
+      default:
+        return scheme.onSurfaceVariant;
+    }
+  }, [activePrinting?.rarity, scheme]);
 
   return (
     <Modal
       visible={visible}
       animationType="slide"
       presentationStyle="pageSheet"
+      statusBarTranslucent
       onRequestClose={onClose}
     >
-      <SafeAreaView style={styles.container}>
-        <View style={styles.header}>
+      <View style={styles.container}>
+        <View
+          style={[
+            styles.header,
+            { paddingTop: Math.max(insets.top, tokens.space.md) },
+          ]}
+        >
           <View style={styles.headerLeft}>
             <Text style={styles.heading} numberOfLines={1}>
               {detail?.card.name ?? 'Card Detail'}
@@ -409,7 +464,10 @@ export function CardDetailSheet({
               <View style={styles.headerSubRow}>
                 <ColorIdentityPips colorIdentity={detail.card.colorIdentity} size="sm" />
                 {detail.card.manaCost ? (
-                  <Text style={styles.manaCostText}>{detail.card.manaCost}</Text>
+                  <>
+                    <Text style={styles.headerSubDot}>·</Text>
+                    <ManaCostPips manaCost={detail.card.manaCost} size="sm" />
+                  </>
                 ) : null}
                 {evaluation ? (
                   <BucketBadge
@@ -428,7 +486,8 @@ export function CardDetailSheet({
           </View>
           <Pressable
             onPress={onClose}
-            style={styles.closeBtn}
+            android_ripple={{ color: scheme.ripple, borderless: true }}
+            style={({ pressed }) => [styles.closeBtn, pressed && styles.btnPressed]}
             accessibilityLabel="Close card detail"
           >
             <Ionicons name="close" size={22} color={scheme.onSurface} />
@@ -458,109 +517,170 @@ export function CardDetailSheet({
         ) : (
           <ScrollView
             style={styles.scroll}
-            contentContainerStyle={styles.scrollContent}
+            contentContainerStyle={[
+              styles.scrollContent,
+              { paddingBottom: Math.max(insets.bottom, tokens.space.xl) + tokens.space.md },
+            ]}
             showsVerticalScrollIndicator={false}
           >
             {/* Hero: Front-face art + card identity + printing switcher */}
             <View style={styles.heroCard}>
-              {artUri ? (
-                <Image source={{ uri: artUri }} style={styles.cardArt} resizeMode="contain" />
-              ) : (
-                <View style={styles.cardArtPlaceholder}>
-                  <Ionicons name="image-outline" size={32} color={scheme.onSurfaceVariant} />
-                  <Text style={styles.micro}>Offline Art</Text>
-                </View>
-              )}
+              <View style={styles.heroTopRow}>
+                <CardArtImage
+                  primaryUri={activePrinting?.imageNormal}
+                  fallbackUri={activePrinting?.imageSmall}
+                  scryfallId={activePrinting?.scryfallId}
+                  preferredSize="normal"
+                  variant="hero"
+                  style={styles.cardArt}
+                  borderRadius={tokens.corner.md}
+                  accessibilityLabel={
+                    activePrinting
+                      ? `${detail.card.name} ${activePrinting.setCode.toUpperCase()} #${activePrinting.collectorNumber} card art`
+                      : `${detail.card.name} card art`
+                  }
+                  onPress={() => setArtPreviewOpen(true)}
+                />
 
-              <View style={styles.heroMeta}>
-                <Text style={styles.typeLine}>{detail.card.typeLine}</Text>
+                <View style={styles.heroMeta}>
+                  <Text style={styles.typeLine}>{detail.card.typeLine}</Text>
 
-                {activePrinting ? (
-                  <View style={styles.printingSummary}>
-                    <View style={styles.printingBadgeRow}>
-                      <View style={styles.setCodePill}>
-                        <Text style={styles.setCodeText}>
-                          {activePrinting.setCode.toUpperCase()} #{activePrinting.collectorNumber}
+                  {activePrinting ? (
+                    <View style={styles.printingSummary}>
+                      <View style={styles.printingBadgeRow}>
+                        <View style={styles.setCodePill}>
+                          <Text style={styles.setCodeText}>
+                            {activePrinting.setCode.toUpperCase()} #{activePrinting.collectorNumber}
+                          </Text>
+                        </View>
+                        <View style={styles.rarityInline}>
+                          <View
+                            style={[
+                              styles.rarityDot,
+                              { backgroundColor: rarityDotColor },
+                            ]}
+                          />
+                          <Text style={styles.rarityCapitalized}>
+                            {activePrinting.rarity}
+                          </Text>
+                        </View>
+                        <Text style={styles.releaseYear}>
+                          {activePrinting.releasedAt}
                         </Text>
                       </View>
-                      <Text style={styles.rarityCapitalized}>
-                        {activePrinting.rarity}
-                      </Text>
-                      <Text style={styles.releaseYear}>
-                        {activePrinting.releasedAt}
+                      <Text style={styles.setNameText} numberOfLines={2}>
+                        {activePrinting.setName}
                       </Text>
                     </View>
-                    <Text style={styles.setNameText} numberOfLines={2}>
-                      {activePrinting.setName}
-                    </Text>
+                  ) : null}
+
+                  {/* Active price + EDHREC pills */}
+                  <View style={styles.heroSignals}>
+                    <PricePill
+                      cents={activeProviderPrice?.marketCents}
+                      currency={
+                        activeProviderPrice?.currency ??
+                        PROVIDER_DEFAULT_CURRENCY[pricingProvider]
+                      }
+                      provider={pricingProvider}
+                      finish={effectiveFinish}
+                      buylistCents={ckPriceForSelectedFinish?.buylistCents}
+                      buylistQty={ckPriceForSelectedFinish?.buylistQty}
+                    />
+                    <EdhrecPill
+                      rank={detail.card.edhrecRank}
+                      playratePct={detail.card.globalPlayratePct}
+                    />
                   </View>
-                ) : null}
 
-                {/* Active price + EDHREC pills */}
-                <View style={styles.heroSignals}>
-                  <PricePill
-                    cents={activeProviderPrice?.marketCents}
-                    currency={
-                      activeProviderPrice?.currency ??
-                      PROVIDER_DEFAULT_CURRENCY[pricingProvider]
-                    }
-                    provider={pricingProvider}
-                    finish={effectiveFinish}
-                    buylistCents={ckPriceForSelectedFinish?.buylistCents}
-                    buylistQty={ckPriceForSelectedFinish?.buylistQty}
-                  />
-                  <EdhrecPill
-                    rank={detail.card.edhrecRank}
-                    playratePct={detail.card.globalPlayratePct}
-                  />
-                </View>
-
-                {/* Finish switcher pills from finishes_mask */}
-                <View style={styles.finishSelectorRow}>
-                  {availableFinishes.map((finish) => {
-                    const isSelected = finish === effectiveFinish;
-                    return (
-                      <Pressable
-                        key={finish}
-                        onPress={() => setSelectedFinish(finish)}
-                        style={[
-                          styles.finishToggle,
-                          isSelected && styles.finishToggleActive,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.finishToggleText,
-                            isSelected && styles.finishToggleTextActive,
+                  {/* Finish switcher pills from finishes_mask */}
+                  <View style={styles.finishSelectorRow}>
+                    {availableFinishes.map((finish) => {
+                      const isSelected = finish === effectiveFinish;
+                      return (
+                        <Pressable
+                          key={finish}
+                          onPress={() => setSelectedFinish(finish)}
+                          android_ripple={{ color: scheme.ripple }}
+                          style={({ pressed }) => [
+                            styles.finishToggle,
+                            isSelected && styles.finishToggleActive,
+                            pressed && styles.btnPressed,
                           ]}
                         >
-                          {FINISH_DISPLAY_LABELS[finish]}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+                          <Text
+                            style={[
+                              styles.finishToggleText,
+                              isSelected && styles.finishToggleTextActive,
+                            ]}
+                          >
+                            {FINISH_DISPLAY_LABELS[finish]}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
 
-                {/* Switch Printing Trigger */}
-                <Pressable
-                  onPress={() => setPrintingPickerOpen(true)}
-                  style={({ pressed }) => [
-                    styles.switchPrintingBtn,
-                    pressed && styles.btnPressed,
-                  ]}
-                >
-                  <Ionicons name="layers-outline" size={16} color={scheme.primary} />
-                  <Text style={styles.switchPrintingText}>
-                    Switch Printing ({detail.printings.length})
-                  </Text>
-                  <Ionicons
-                    name="chevron-forward"
-                    size={16}
-                    color={scheme.onSurfaceVariant}
-                    style={{ marginLeft: 'auto' }}
-                  />
-                </Pressable>
+                  {/* Switch Printing Trigger */}
+                  <Pressable
+                    onPress={() => setPrintingPickerOpen(true)}
+                    android_ripple={{ color: scheme.ripple }}
+                    style={({ pressed }) => [
+                      styles.switchPrintingBtn,
+                      pressed && styles.btnPressed,
+                    ]}
+                  >
+                    <Ionicons name="layers-outline" size={16} color={scheme.primary} />
+                    <Text style={styles.switchPrintingText}>
+                      Switch Printing ({detail.printings.length})
+                    </Text>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={16}
+                      color={scheme.onSurfaceVariant}
+                      style={{ marginLeft: 'auto' }}
+                    />
+                  </Pressable>
+                </View>
               </View>
+
+              {cardLinkInput ? (
+                <View style={styles.externalLinksRow}>
+                  <Pressable
+                    onPress={() => handleOpenUrl(buildScryfallCardUrl(cardLinkInput))}
+                    android_ripple={{ color: scheme.ripple }}
+                    accessibilityRole="link"
+                    accessibilityLabel={`View ${detail.card.name} on Scryfall`}
+                    style={({ pressed }) => [
+                      styles.externalLinkBtn,
+                      pressed && styles.btnPressed,
+                    ]}
+                  >
+                    <Ionicons name="compass-outline" size={15} color={scheme.primary} />
+                    <Text style={styles.externalLinkText}>Scryfall</Text>
+                    <Ionicons name="open-outline" size={13} color={scheme.onSurfaceVariant} />
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => handleOpenUrl(buildEdhrecCardUrl(cardLinkInput))}
+                    android_ripple={{ color: scheme.ripple }}
+                    accessibilityRole="link"
+                    accessibilityLabel={`View ${detail.card.name} on EDHREC`}
+                    style={({ pressed }) => [
+                      styles.externalLinkBtn,
+                      pressed && styles.btnPressed,
+                    ]}
+                  >
+                    <Ionicons
+                      name="stats-chart-outline"
+                      size={15}
+                      color={scheme.signals.staple.fg}
+                    />
+                    <Text style={styles.externalLinkText}>EDHREC</Text>
+                    <Ionicons name="open-outline" size={13} color={scheme.onSurfaceVariant} />
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
 
             {/* Quick Ownership & Add to Binder / Wishlist */}
@@ -582,7 +702,7 @@ export function CardDetailSheet({
                 </View>
                 <View style={styles.ownershipStatBox}>
                   <Text style={styles.ownershipStatVal}>{detail.ownership.wishlistQty}</Text>
-                  <Text style={styles.ownershipStatLabel}>In Lists / Wishlist</Text>
+                  <Text style={styles.ownershipStatLabel}>In Lists</Text>
                 </View>
                 <View style={styles.ownershipStatBox}>
                   <Text style={styles.ownershipStatVal}>{detail.ownership.deckCount}</Text>
@@ -603,6 +723,7 @@ export function CardDetailSheet({
                       <Pressable
                         key={b.id}
                         onPress={() => setSelectedBinderId(b.id)}
+                        android_ripple={{ color: scheme.ripple }}
                         style={[styles.containerChip, active && styles.containerChipActive]}
                       >
                         <Text
@@ -622,6 +743,7 @@ export function CardDetailSheet({
               <View style={styles.quickActionRow}>
                 <Pressable
                   onPress={() => handleQuickAdd('binder')}
+                  android_ripple={{ color: scheme.ripple }}
                   style={({ pressed }) => [
                     styles.primaryActionBtn,
                     pressed && styles.btnPressed,
@@ -635,6 +757,7 @@ export function CardDetailSheet({
 
                 <Pressable
                   onPress={() => handleQuickAdd('list')}
+                  android_ripple={{ color: scheme.ripple }}
                   style={({ pressed }) => [
                     styles.secondaryActionBtn,
                     pressed && styles.btnPressed,
@@ -659,6 +782,7 @@ export function CardDetailSheet({
                       <Pressable
                         key={l.id}
                         onPress={() => setSelectedListId(l.id)}
+                        android_ripple={{ color: scheme.ripple }}
                         style={[styles.containerChip, active && styles.containerChipActive]}
                       >
                         <Text
@@ -687,6 +811,18 @@ export function CardDetailSheet({
               prices={activePrintingPrices}
               pricingProvider={pricingProvider}
               effectiveFinish={effectiveFinish}
+              availableFinishes={availableFinishes}
+              onOpenMarketplace={
+                cardLinkInput
+                  ? (provider) =>
+                      handleOpenUrl(buildMarketplaceCardUrl(provider, cardLinkInput))
+                  : undefined
+              }
+              onOpenCardKingdomBuylist={
+                cardLinkInput
+                  ? () => handleOpenUrl(buildCardKingdomBuylistUrl(cardLinkInput))
+                  : undefined
+              }
             />
 
             <CardEdhrecSections
@@ -710,7 +846,64 @@ export function CardDetailSheet({
             onClose={() => setPrintingPickerOpen(false)}
           />
         ) : null}
-      </SafeAreaView>
+
+        {/* Full-screen tap-to-enlarge card art preview */}
+        {detail && activePrinting ? (
+          <Modal
+            visible={artPreviewOpen}
+            transparent
+            animationType="fade"
+            statusBarTranslucent
+            onRequestClose={() => setArtPreviewOpen(false)}
+          >
+            <Pressable
+              style={[
+                styles.lightboxBackdrop,
+                {
+                  paddingTop: Math.max(insets.top, tokens.space.xl),
+                  paddingBottom: Math.max(insets.bottom, tokens.space.xl),
+                },
+              ]}
+              onPress={() => setArtPreviewOpen(false)}
+              accessibilityLabel="Close full card art preview"
+            >
+              <Pressable
+                style={[
+                  styles.lightboxCloseBtn,
+                  { top: Math.max(insets.top, tokens.space.md) + tokens.space.sm },
+                ]}
+                onPress={() => setArtPreviewOpen(false)}
+                accessibilityLabel="Close preview"
+              >
+                <Ionicons name="close" size={24} color={scheme.scrimOnSurface} />
+              </Pressable>
+
+              <View style={styles.lightboxArtWrap}>
+                <CardArtImage
+                  primaryUri={activePrinting.imageNormal}
+                  fallbackUri={activePrinting.imageSmall}
+                  scryfallId={activePrinting.scryfallId}
+                  preferredSize="normal"
+                  variant="lightbox"
+                  style={styles.lightboxArt}
+                  borderRadius={tokens.corner.lg}
+                  accessibilityLabel={detail.card.name}
+                />
+              </View>
+
+              <View style={styles.lightboxCaption}>
+                <Text style={styles.lightboxTitle} numberOfLines={1}>
+                  {detail.card.name}
+                </Text>
+                <Text style={styles.lightboxSubtitle} numberOfLines={1}>
+                  {activePrinting.setName} ({activePrinting.setCode.toUpperCase()} #
+                  {activePrinting.collectorNumber})
+                </Text>
+              </View>
+            </Pressable>
+          </Modal>
+        ) : null}
+      </View>
     </Modal>
   );
 }
@@ -737,7 +930,8 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       gap: 4,
     },
     heading: {
-      ...tokens.typeScale.titleMedium,
+      ...tokens.typeScale.titleLarge,
+      fontWeight: '700',
       color: scheme.onSurface,
     },
     body: {
@@ -748,19 +942,13 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       ...tokens.typeScale.bodySmall,
       color: scheme.onSurfaceVariant,
     },
-    micro: {
-      ...tokens.typeScale.labelSmall,
-      color: scheme.onSurfaceVariant,
-    },
     headerSubRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: tokens.space.sm,
+      gap: 6,
       flexWrap: 'wrap',
     },
-    manaCostText: {
-      fontWeight: '600',
-      fontVariant: ['tabular-nums'],
+    headerSubDot: {
       fontSize: 12,
       color: scheme.onSurfaceVariant,
     },
@@ -771,6 +959,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       backgroundColor: scheme.surfaceContainer,
       alignItems: 'center',
       justifyContent: 'center',
+      overflow: 'hidden',
     },
     scroll: {
       flex: 1,
@@ -788,7 +977,6 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       gap: tokens.space.sm,
     },
     heroCard: {
-      flexDirection: 'row',
       gap: tokens.space.md,
       backgroundColor: scheme.surfaceContainerLow,
       borderRadius: tokens.corner.lg,
@@ -796,22 +984,38 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       borderColor: scheme.outlineVariant,
       padding: tokens.space.md,
     },
+    heroTopRow: {
+      flexDirection: 'row',
+      gap: tokens.space.md,
+    },
+    externalLinksRow: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: scheme.outlineVariant,
+      paddingTop: tokens.space.sm,
+    },
+    externalLinkBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      paddingVertical: 9,
+      paddingHorizontal: tokens.space.md,
+      overflow: 'hidden',
+    },
+    externalLinkText: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
     cardArt: {
       width: 120,
       height: 168,
       borderRadius: tokens.corner.md,
-      backgroundColor: scheme.surface,
-    },
-    cardArtPlaceholder: {
-      width: 120,
-      height: 168,
-      borderRadius: tokens.corner.md,
-      backgroundColor: scheme.surfaceContainer,
-      borderWidth: 1,
-      borderColor: scheme.outlineVariant,
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: tokens.space.xs,
     },
     heroMeta: {
       flex: 1,
@@ -843,6 +1047,16 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       fontSize: 11,
       fontWeight: '800',
       color: scheme.onSurface,
+    },
+    rarityInline: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+    },
+    rarityDot: {
+      width: 6,
+      height: 6,
+      borderRadius: 3,
     },
     rarityCapitalized: {
       fontSize: 11,
@@ -876,6 +1090,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       borderWidth: 1,
       borderColor: scheme.outlineVariant,
       backgroundColor: scheme.surface,
+      overflow: 'hidden',
     },
     finishToggleActive: {
       backgroundColor: scheme.primaryContainer,
@@ -899,6 +1114,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       backgroundColor: scheme.surfaceContainer,
       borderWidth: 1,
       borderColor: scheme.outline,
+      overflow: 'hidden',
     },
     switchPrintingText: {
       fontSize: 12,
@@ -930,11 +1146,9 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     },
     ownershipStatBox: {
       flex: 1,
-      backgroundColor: scheme.surface,
-      borderRadius: tokens.corner.sm,
-      borderWidth: 1,
-      borderColor: scheme.outlineVariant,
-      paddingVertical: tokens.space.sm,
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      paddingVertical: tokens.space.sm + 2,
       paddingHorizontal: tokens.space.sm,
       alignItems: 'center',
       gap: 2,
@@ -959,6 +1173,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       backgroundColor: scheme.surface,
       borderWidth: 1,
       borderColor: scheme.outlineVariant,
+      overflow: 'hidden',
     },
     containerChipActive: {
       backgroundColor: scheme.primaryContainer,
@@ -986,6 +1201,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       borderRadius: tokens.corner.md,
       paddingVertical: 11,
       paddingHorizontal: tokens.space.md,
+      overflow: 'hidden',
     },
     primaryActionText: {
       fontSize: 13,
@@ -1004,6 +1220,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       borderColor: scheme.primary,
       paddingVertical: 11,
       paddingHorizontal: tokens.space.md,
+      overflow: 'hidden',
     },
     secondaryActionText: {
       fontSize: 13,
@@ -1041,6 +1258,52 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       fontWeight: '800',
       color: scheme.signals.commander.fg,
       letterSpacing: 0.4,
+    },
+    lightboxBackdrop: {
+      flex: 1,
+      backgroundColor: scheme.backdrop,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: tokens.space.xl,
+      gap: tokens.space.md,
+    },
+    lightboxCloseBtn: {
+      position: 'absolute',
+      right: tokens.space.lg,
+      width: 40,
+      height: 40,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.scrimSurface,
+      borderWidth: 1,
+      borderColor: scheme.scrimBorder,
+      alignItems: 'center',
+      justifyContent: 'center',
+      zIndex: 2,
+    },
+    lightboxArtWrap: {
+      width: '100%',
+      maxWidth: 340,
+      alignItems: 'center',
+      justifyContent: 'center',
+      flexShrink: 1,
+    },
+    lightboxArt: {
+      width: '100%',
+      aspectRatio: 63 / 88,
+    },
+    lightboxCaption: {
+      alignItems: 'center',
+      gap: 2,
+      paddingHorizontal: tokens.space.md,
+    },
+    lightboxTitle: {
+      ...tokens.typeScale.titleMedium,
+      fontWeight: '700',
+      color: scheme.scrimOnSurface,
+    },
+    lightboxSubtitle: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.scrimOnSurfaceVariant,
     },
   });
 }

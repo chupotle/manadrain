@@ -8,6 +8,7 @@ import {
   PROVIDER_DEFAULT_CURRENCY,
   PROVIDER_DISPLAY_NAMES,
 } from '../../utils';
+import { MarketplaceIcon } from '../common/MarketplaceIcon';
 import { settingsStyles as styles } from './settingsStyles';
 
 interface MarketplaceOption {
@@ -74,6 +75,7 @@ export function MarketplaceSection({
                   size={20}
                   color={selected ? scheme.primary : scheme.onSurfaceVariant}
                 />
+                <MarketplaceIcon provider={opt.provider} size={28} />
                 <View style={styles.listRowText}>
                   <Text
                     style={[

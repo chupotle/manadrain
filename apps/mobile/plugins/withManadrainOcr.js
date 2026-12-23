@@ -31,6 +31,7 @@ const {
 const MLKIT_DEPENDENCY = 'com.google.mlkit:text-recognition:16.0.1';
 const KOTLIN_PACKAGE_IMPORT = 'com.manadrain.ocr.ManadrainOcrFrameProcessorPluginPackage';
 const KOTLIN_DIAGNOSTICS_IMPORT = 'com.manadrain.ocr.ManadrainDiagnosticsModule';
+const KOTLIN_HTTP_CLIENT_SETUP_IMPORT = 'com.manadrain.ocr.ManadrainHttpClientSetup';
 const KOTLIN_CRASH_ACTIVITY_IMPORT = 'com.manadrain.ocr.ManadrainCrashReportActivity';
 const CRASH_ACTIVITY_CLASS = 'com.manadrain.ocr.ManadrainCrashReportActivity';
 
@@ -42,6 +43,7 @@ const ANDROID_FILES = [
   'ManadrainOcrFrameProcessorPlugin.kt',
   'ManadrainOcrFrameProcessorPluginPackage.kt',
   'ManadrainCatalogIoModule.kt',
+  'ManadrainHttpClientSetup.kt',
   'TombstoneProtoDecoder.kt',
   'ManadrainDiagnosticsModule.kt',
   'ManadrainCrashReportActivity.kt',
@@ -93,6 +95,7 @@ function registerPackageInMainApplication(contents, language) {
 
   updated = ensureImport(updated, KOTLIN_PACKAGE_IMPORT, language);
   updated = ensureImport(updated, KOTLIN_DIAGNOSTICS_IMPORT, language);
+  updated = ensureImport(updated, KOTLIN_HTTP_CLIENT_SETUP_IMPORT, language);
   updated = ensureImport(updated, KOTLIN_CRASH_ACTIVITY_IMPORT, language);
 
   if (
@@ -126,16 +129,22 @@ function registerPackageInMainApplication(contents, language) {
   }
 
   // Guard `:crash` process from initializing SoLoader/NewArch/Expo and install
-  // JVM crash handler at the earliest possible point in MainApplication.onCreate().
+  // JVM crash handler + default OkHttp User-Agent at the earliest possible point
+  // in MainApplication.onCreate().
   if (language !== 'java') {
     if (!updated.includes('ManadrainCrashReportActivity.isCrashProcess(this)')) {
       updated = updated.replace(
         /(override\s+fun\s+onCreate\(\)\s*\{\s*\n\s*super\.onCreate\(\))/,
-        '$1\n    if (ManadrainCrashReportActivity.isCrashProcess(this)) {\n      return\n    }\n    ManadrainDiagnosticsModule.installCrashHandlerInternal(this)',
+        '$1\n    if (ManadrainCrashReportActivity.isCrashProcess(this)) {\n      return\n    }\n    ManadrainDiagnosticsModule.installCrashHandlerInternal(this)\n    ManadrainHttpClientSetup.installDefaultUserAgent(this)',
       );
       updated = updated.replace(
         /(override\s+fun\s+onConfigurationChanged\([^)]*\)\s*\{\s*\n\s*super\.onConfigurationChanged\([^)]*\))/,
         '$1\n    if (ManadrainCrashReportActivity.isCrashProcess(this)) {\n      return\n    }',
+      );
+    } else if (!updated.includes('ManadrainHttpClientSetup.installDefaultUserAgent(this)')) {
+      updated = updated.replace(
+        /(ManadrainDiagnosticsModule\.installCrashHandlerInternal\(this\))/,
+        '$1\n    ManadrainHttpClientSetup.installDefaultUserAgent(this)',
       );
     }
   }

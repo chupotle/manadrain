@@ -10,6 +10,7 @@ import {
   PROVIDER_SHORT_LABELS,
   PROVIDER_SUBTITLES,
   formatCompactCount,
+  formatEdhrecCategory,
   formatIsoShort,
   formatKilobytes,
   formatMegabytes,
@@ -17,6 +18,7 @@ import {
   formatRelativeAge,
   formatSignedSynergy,
   parseIntClamped,
+  parseManaCostSymbols,
   parseSettingBool,
   parseSettingInt,
   sanitizeFilenameSegment,
@@ -123,5 +125,23 @@ describe('shared mobile card label maps', () => {
     expect(FINISH_TAG_LABELS.foil).toBe('FOIL');
     expect(BUCKET_ORDER).toEqual(['sell', 'commander', 'staple', 'bulk']);
     expect(BUCKET_PILL_LABELS.commander).toBe('COMMANDER');
+  });
+
+  it('parses Scryfall mana cost strings into symbol tokens', () => {
+    expect(parseManaCostSymbols('{1}')).toEqual(['1']);
+    expect(parseManaCostSymbols('{2}{W}{U}')).toEqual(['2', 'W', 'U']);
+    expect(parseManaCostSymbols('{W/U}{B/P}')).toEqual(['W/U', 'B/P']);
+    expect(parseManaCostSymbols('{1}{G} // {2}{R}')).toEqual(['1', 'G', '//', '2', 'R']);
+    expect(parseManaCostSymbols(null)).toEqual([]);
+    expect(parseManaCostSymbols('   ')).toEqual([]);
+  });
+
+  it('formats EDHREC category tags into readable labels', () => {
+    expect(formatEdhrecCategory('manaartifacts')).toBe('Mana Artifacts');
+    expect(formatEdhrecCategory('highsynergycards')).toBe('High Synergy');
+    expect(formatEdhrecCategory('utilitylands')).toBe('Utility Lands');
+    expect(formatEdhrecCategory('unknown')).toBe('Recommended');
+    expect(formatEdhrecCategory(null)).toBe('Recommended');
+    expect(formatEdhrecCategory('cool_custom-tag')).toBe('Cool Custom Tag');
   });
 });

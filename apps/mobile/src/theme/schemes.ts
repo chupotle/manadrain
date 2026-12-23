@@ -4,7 +4,7 @@
  * tonal MTG signal palette.
  */
 
-import type { FlagBadgeTone, TriageBucket } from '@manadrain/core';
+import type { FlagBadgeTone, PricingProvider, TriageBucket } from '@manadrain/core';
 
 export type ThemeMode = 'dark' | 'light' | 'system' | 'material_you';
 export type ResolvedThemeMode = 'dark' | 'light';
@@ -64,6 +64,9 @@ export interface ColorScheme {
     commander: SignalTonePair;
     neutral: SignalTonePair;
   };
+
+  // Tonal Marketplace Icon Badges
+  marketplaces: Record<PricingProvider, SignalTonePair>;
 
   // Live Camera Scanner Frosted Scrim (always dark over camera feed)
   scrimSurface: string;
@@ -190,6 +193,20 @@ const LIGHT_SIGNALS: ColorScheme['signals'] = {
   neutral: { fg: '#5B616E', bg: '#E2E5EA' },
 };
 
+const DARK_MARKETPLACES: ColorScheme['marketplaces'] = {
+  tcgplayer: { fg: '#7AB4FF', bg: '#152742' },
+  cardkingdom: { fg: '#F4C152', bg: '#332610' },
+  cardmarket: { fg: '#9DB6FF', bg: '#1A2342' },
+  manapool: { fg: '#5CE1D6', bg: '#112E30' },
+};
+
+const LIGHT_MARKETPLACES: ColorScheme['marketplaces'] = {
+  tcgplayer: { fg: '#1558B0', bg: '#DCEAFE' },
+  cardkingdom: { fg: '#8F5B00', bg: '#FEF0C7' },
+  cardmarket: { fg: '#1B3B8C', bg: '#E0E7FF' },
+  manapool: { fg: '#0E746D', bg: '#CCFBF1' },
+};
+
 export const darkScheme: ColorScheme = {
   surface: '#121316',
   surfaceContainerLowest: '#0C0D10',
@@ -213,6 +230,7 @@ export const darkScheme: ColorScheme = {
   onErrorContainer: '#F9DEDC',
 
   signals: DARK_SIGNALS,
+  marketplaces: DARK_MARKETPLACES,
 
   scrimSurface: 'rgba(18, 19, 22, 0.86)',
   scrimBorder: 'rgba(255, 255, 255, 0.10)',
@@ -257,6 +275,7 @@ export const lightScheme: ColorScheme = {
   onErrorContainer: '#410E0B',
 
   signals: LIGHT_SIGNALS,
+  marketplaces: LIGHT_MARKETPLACES,
 
   scrimSurface: 'rgba(18, 19, 22, 0.86)',
   scrimBorder: 'rgba(255, 255, 255, 0.10)',
