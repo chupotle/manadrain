@@ -97,6 +97,7 @@ export class BetterSqliteTestDriver implements SqlDriver {
 
 export interface TestCatalogOptions {
   catalogVersion?: number;
+  builtAt?: string;
   extraOracleCard?: {
     id: number;
     oracleId: string;
@@ -127,7 +128,7 @@ export function buildTestCatalogFile(
     db.exec(ddl);
   }
 
-  const now = '2026-12-22T00:00:00.000Z';
+  const now = options.builtAt ?? '2026-12-22T00:00:00.000Z';
 
   db.prepare(`INSERT INTO catalog_meta (key, value) VALUES (?, ?)`).run(
     'schema_version',

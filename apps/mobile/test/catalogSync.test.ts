@@ -13,6 +13,11 @@ import {
 } from '../src/db/driver';
 import { UserRepository } from '../src/db/userRepository';
 import {
+  CATALOG_IDENTITY_BUILT_AT_KEY,
+  CATALOG_IDENTITY_FILE_KEY,
+  CATALOG_IDENTITY_VERSION_KEY,
+  CATALOG_SHA256_KEY,
+  CATALOG_UNCOMPRESSED_SHA256_KEY,
   CatalogSyncService,
   SKIPPED_CATALOG_VERSION_KEY,
   type CatalogDownloadProgress,
@@ -38,10 +43,14 @@ function buildGzippedSnapshot(
   tmpDir: string,
   version: number,
   extraCardName?: string,
+  options?: { builtAt?: string; fileTag?: string },
 ): BuiltSnapshotFixture {
-  const rawPath = path.join(tmpDir, `source-v${version}.db`);
+  const suffix = options?.fileTag ? `-${options.fileTag}` : '';
+  const builtAt = options?.builtAt ?? '2026-12-22T06:00:00.000Z';
+  const rawPath = path.join(tmpDir, `source-v${version}${suffix}.db`);
   buildTestCatalogFile(rawPath, {
     catalogVersion: version,
+    builtAt: options?.builtAt,
     extraOracleCard: extraCardName
       ? {
           id: 100 + version,
@@ -64,7 +73,7 @@ function buildGzippedSnapshot(
   const manifest: CatalogManifest = {
     schemaVersion: CATALOG_SCHEMA_VERSION,
     catalogVersion: version,
-    builtAt: '2026-12-22T06:00:00.000Z',
+    builtAt,
     downloadUrl: `https://example.test/releases/catalog-v${version}.sqlite.gz`,
     filename: `catalog-v${version}.sqlite.gz`,
     compressedBytes: gzBytes.byteLength,
@@ -588,5 +597,325 @@ describe('Streaming CatalogSyncService, Skip Semantics & URI Normalization', () 
     } finally {
       dbManager.close();
     }
+  });
+
+  it('skips downloading on manual check and retryCatalogSync when local catalog hash matches remote (even if catalogVersion bumped)', async () => {
+    const v2 = fixtureV2;
+    let currentManifest: CatalogManifest = v2.manifest;
+    let downloadCalls = 0;
+
+    const services = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: null,
+      catalogDirectory: catalogDir,
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+      catalogSyncOverrides: {
+        fetchJson: async () => currentManifest,
+        ensureDirectory: async (dirPath) => {
+          fs.mkdirSync(dirPath, { recursive: true });
+        },
+        downloadToFile: async (_url, destGzPath) => {
+          downloadCalls += 1;
+          fs.writeFileSync(destGzPath, v2.gzBytes);
+        },
+        verifyAndGunzipFile: simulateNativeVerifyAndGunzip,
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    // Initial install downloads v2 once and persists identity metadata
+    const first = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(first.status).toBe('updated');
+    expect(downloadCalls).toBe(1);
+    expect(services.userRepo.getSetting(CATALOG_SHA256_KEY)).toBe(v2.gzSha256);
+    expect(services.userRepo.getSetting(CATALOG_UNCOMPRESSED_SHA256_KEY)).toBe(
+      v2.uncompressedSha256,
+    );
+    expect(services.userRepo.getSetting(CATALOG_IDENTITY_VERSION_KEY)).toBe('2');
+    expect(services.userRepo.getSetting(CATALOG_IDENTITY_FILE_KEY)).toBe('catalog-v2.db');
+    expect(services.userRepo.getSetting(CATALOG_IDENTITY_BUILT_AT_KEY)).toBe(
+      '2026-12-22T00:00:00.000Z',
+    );
+
+    // Manual "Check for Catalog Update" returns up_to_date with zero downloads
+    const manualRecheck = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(manualRecheck).toEqual({
+      status: 'up_to_date',
+      version: 2,
+      manifest: v2.manifest,
+    });
+    expect(downloadCalls).toBe(1);
+
+    // retryCatalogSync also skips redownload when remote is identical
+    const retryRes = await useSettingsStore
+      .getState()
+      .retryCatalogSync('https://example.test/manifest.json');
+    expect(retryRes.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(1);
+
+    // Even if remote bumps catalogVersion with identical SHA-256 content, skip redownload
+    currentManifest = { ...v2.manifest, catalogVersion: 20261299 };
+    const sameHashBumpRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(sameHashBumpRes.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(1);
+  });
+
+  it('clears persisted skipped_catalog_version and sessionSkippedCatalog on manual check without forcing redownload of matching DB', async () => {
+    const v1Path = path.join(catalogDir, 'catalog-v1.db');
+    copyFixtureV1(v1Path);
+    const v2 = fixtureV2;
+    let downloadCalls = 0;
+
+    const services = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: v1Path,
+      initialCatalogVersion: 1,
+      catalogDirectory: catalogDir,
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+      catalogSyncOverrides: {
+        fetchJson: async () => v2.manifest,
+        ensureDirectory: async (dirPath) => {
+          fs.mkdirSync(dirPath, { recursive: true });
+        },
+        downloadToFile: async (_url, destGzPath) => {
+          downloadCalls += 1;
+          fs.writeFileSync(destGzPath, v2.gzBytes);
+        },
+        verifyAndGunzipFile: simulateNativeVerifyAndGunzip,
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    // Simulate both persisted skip for v2 and session skip active
+    services.userRepo.setSetting(SKIPPED_CATALOG_VERSION_KEY, '2');
+    useSettingsStore.getState().hydrate();
+    useSettingsStore.setState({ sessionSkippedCatalog: true });
+
+    // Manual check (force: false, manual: true) clears skips and downloads genuinely newer v2
+    const updateRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(updateRes.status).toBe('updated');
+    expect(downloadCalls).toBe(1);
+    expect(services.dbManager.getCatalogState().version).toBe(2);
+    expect(services.userRepo.getSetting(SKIPPED_CATALOG_VERSION_KEY)).toBeNull();
+    expect(useSettingsStore.getState().skippedCatalogVersion).toBeNull();
+    expect(useSettingsStore.getState().sessionSkippedCatalog).toBe(false);
+
+    // Next manual check returns up_to_date without redownloading
+    const secondRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(secondRes.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(1);
+  });
+
+  it('recognizes legacy local catalog (without persisted SHA-256) as up_to_date when version and built_at match', async () => {
+    const legacyBuiltAt = '2026-12-23T15:26:18.020Z';
+    const legacySnapshot = buildGzippedSnapshot(tmpDir, 20261223, 'Legacy Card', {
+      builtAt: legacyBuiltAt,
+      fileTag: 'legacy',
+    });
+    const installedPath = path.join(catalogDir, 'catalog-v20261223.db');
+    fs.mkdirSync(path.dirname(installedPath), { recursive: true });
+    fs.copyFileSync(legacySnapshot.rawPath, installedPath);
+
+    let downloadCalls = 0;
+
+    const services = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: installedPath,
+      initialCatalogVersion: 20261223,
+      catalogDirectory: catalogDir,
+      catalogSyncOverrides: {
+        fetchJson: async () => legacySnapshot.manifest,
+        downloadToFile: async () => {
+          downloadCalls += 1;
+        },
+        verifyAndGunzipFile: simulateNativeVerifyAndGunzip,
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    // Confirm no persisted hash exists yet (simulates pre-upgrade install)
+    expect(services.userRepo.getSetting(CATALOG_SHA256_KEY)).toBeNull();
+
+    const res = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(res.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(0);
+  });
+
+  it('downloads same-version rebuild to a non-colliding filename, swaps atomically, and preserves existing catalog on failure', async () => {
+    const buildA = buildGzippedSnapshot(tmpDir, 20261223, 'Morning Card', {
+      builtAt: '2026-12-23T08:00:00.000Z',
+      fileTag: 'build-a',
+    });
+    const buildB = buildGzippedSnapshot(tmpDir, 20261223, 'Afternoon Rebuild Card', {
+      builtAt: '2026-12-23T18:00:00.000Z',
+      fileTag: 'build-b',
+    });
+
+    const initialPath = path.join(catalogDir, 'catalog-v20261223.db');
+    fs.mkdirSync(path.dirname(initialPath), { recursive: true });
+    fs.copyFileSync(buildA.rawPath, initialPath);
+
+    let currentManifest = buildA.manifest;
+    let currentGz = buildA.gzBytes;
+    let failVerify = false;
+    let downloadCalls = 0;
+
+    const services = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: initialPath,
+      initialCatalogVersion: 20261223,
+      catalogDirectory: catalogDir,
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+      catalogSyncOverrides: {
+        fetchJson: async () => currentManifest,
+        ensureDirectory: async (dirPath) => {
+          fs.mkdirSync(dirPath, { recursive: true });
+        },
+        downloadToFile: async (_url, destGzPath) => {
+          downloadCalls += 1;
+          fs.writeFileSync(destGzPath, currentGz);
+        },
+        verifyAndGunzipFile: async (src, dst, gzSha, rawSha) => {
+          if (failVerify) {
+            throw new Error('Simulated rebuild verification failure');
+          }
+          return simulateNativeVerifyAndGunzip(src, dst, gzSha, rawSha);
+        },
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    // Build B fails verification -> existing build A remains intact & queryable at original path
+    currentManifest = buildB.manifest;
+    currentGz = buildB.gzBytes;
+    failVerify = true;
+    const failedRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(failedRes.status).toBe('error');
+    expect(services.dbManager.hasCatalog()).toBe(true);
+    expect(services.dbManager.getCatalogState().filePath).toBe(initialPath);
+    expect(services.catalogQueries.findOracleById('orc-v20261223')?.name).toBe('Morning Card');
+    expect(fs.existsSync(initialPath)).toBe(true);
+
+    // Retry Build B cleanly -> writes to non-colliding catalog-v20261223-{sha8}.db, swaps, unlinks old
+    failVerify = false;
+    const rebuiltRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    const expectedPath = path.join(
+      catalogDir,
+      `catalog-v20261223-${buildB.gzSha256.slice(0, 8)}.db`,
+    );
+    expect(rebuiltRes.status).toBe('updated');
+    if (rebuiltRes.status === 'updated') {
+      expect(rebuiltRes.filePath).toBe(expectedPath);
+    }
+    expect(fs.existsSync(expectedPath)).toBe(true);
+    expect(fs.existsSync(initialPath)).toBe(false);
+    expect(services.catalogQueries.findOracleById('orc-v20261223')?.name).toBe(
+      'Afternoon Rebuild Card',
+    );
+    expect(downloadCalls).toBe(2);
+
+    // Subsequent check against Build B skips redownload
+    const recheckRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(recheckRes.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(2);
+  });
+
+  it('recovers cold-boot catalog re-attach after container directory relocation without redownloading', async () => {
+    const v2 = fixtureV2;
+    let downloadCalls = 0;
+
+    // First session installs catalog into catalogDir
+    const firstServices = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: null,
+      catalogDirectory: catalogDir,
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+      catalogSyncOverrides: {
+        fetchJson: async () => v2.manifest,
+        ensureDirectory: async (dirPath) => {
+          fs.mkdirSync(dirPath, { recursive: true });
+        },
+        downloadToFile: async (_url, destGzPath) => {
+          downloadCalls += 1;
+          fs.writeFileSync(destGzPath, v2.gzBytes);
+        },
+        verifyAndGunzipFile: simulateNativeVerifyAndGunzip,
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    const installRes = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(installRes.status).toBe('updated');
+    expect(downloadCalls).toBe(1);
+
+    // Simulate container UUID change: persisted catalog_file_path points to a non-existent old directory
+    const relocatedOldPath = path.join(tmpDir, 'nonexistent-old-container', 'catalog', 'catalog-v2.db');
+    firstServices.userRepo.setSetting('catalog_file_path', relocatedOldPath);
+    resetAppContext();
+
+    // Cold boot recovers from relocated path using catalogDirectory/catalog-v2.db
+    const secondServices = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: null,
+      catalogDirectory: catalogDir,
+      catalogSyncOverrides: {
+        fetchJson: async () => v2.manifest,
+        downloadToFile: async () => {
+          downloadCalls += 1;
+        },
+        verifyAndGunzipFile: simulateNativeVerifyAndGunzip,
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    expect(secondServices.dbManager.hasCatalog()).toBe(true);
+    expect(secondServices.dbManager.getCatalogState().version).toBe(2);
+    expect(secondServices.catalogQueries.findOracleById('orc-v2')?.name).toBe('Streaming Lotus V2');
+
+    const syncAfterReboot = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(syncAfterReboot.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(1);
   });
 });

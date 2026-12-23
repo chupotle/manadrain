@@ -362,10 +362,51 @@ describe('DatabaseManager & CatalogSyncService', () => {
       },
     });
 
+    // Reuse gzBytes/sha256 purely to verify absolute downloadUrl resolution
     const absRes = await absSync.syncIfNeeded(
       'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json',
+      { force: true },
     );
     expect(absRes.status).toBe('updated');
     expect(requestedUrls[1]).toBe(absUrl);
+  });
+
+  it('rejects missing catalog file inside an existing writable directory and cleans up empty stub', async () => {
+    const missingCatalogPath = path.join(tmpDir, 'catalog-missing.db');
+    const removedPaths: string[] = [];
+    const freshUserDbPath = path.join(tmpDir, 'user-missing-test.db');
+    const freshDbManager = new DatabaseManager({
+      driver: new BetterSqliteTestDriver(freshUserDbPath),
+      removeFile: async (p) => {
+        removedPaths.push(p);
+        if (fs.existsSync(p)) {
+          fs.unlinkSync(p);
+        }
+      },
+    });
+    freshDbManager.initialize();
+
+    try {
+      expect(() => freshDbManager.attachCatalog(missingCatalogPath, 1)).toThrow(
+        /missing required oracle_cards table/i,
+      );
+      expect(freshDbManager.hasCatalog()).toBe(false);
+
+      // Flush async best-effort stub removal microtask
+      await new Promise((r) => setTimeout(r, 10));
+      expect(removedPaths).toContain(missingCatalogPath);
+      expect(fs.existsSync(missingCatalogPath)).toBe(false);
+    } finally {
+      freshDbManager.close();
+    }
+
+    // swapCatalog also rejects a missing file and rolls back to the healthy catalog
+    await expect(dbManager.swapCatalog(missingCatalogPath, 999)).rejects.toThrow(
+      /missing required oracle_cards table/i,
+    );
+    expect(dbManager.hasCatalog()).toBe(true);
+    expect(dbManager.getCatalogState().version).toBe(1);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fs.existsSync(missingCatalogPath)).toBe(false);
   });
 });

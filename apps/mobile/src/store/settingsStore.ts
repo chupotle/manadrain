@@ -383,8 +383,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   syncCatalog: async (manifestUrl, options) => {
     const force = Boolean(options?.force);
     const manual = Boolean(options?.manual ?? options?.force);
+    const bypassSkip = force || manual;
 
-    if (!force && get().sessionSkippedCatalog) {
+    if (!bypassSkip && get().sessionSkippedCatalog) {
       return { status: 'cancelled' };
     }
 
@@ -392,7 +393,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     activeSyncRunId += 1;
     const runId = activeSyncRunId;
 
-    if (force) {
+    if (bypassSkip) {
       userRepo.deleteSetting(SKIPPED_CATALOG_VERSION_KEY);
     }
 
@@ -407,7 +408,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       catalogSyncManual: manual,
       pendingCatalogVersion: null,
       lastCatalogManifestUrl: manifestUrl,
-      ...(force ? { sessionSkippedCatalog: false, skippedCatalogVersion: null } : {}),
+      ...(bypassSkip ? { sessionSkippedCatalog: false, skippedCatalogVersion: null } : {}),
     });
 
     logBreadcrumb('CatalogSync', 'Sync started', {
@@ -418,6 +419,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
     const result = await catalogSync.syncIfNeeded(manifestUrl, {
       force,
+      ignoreSkip: bypassSkip,
       onManifestResolved: (manifest) => {
         if (activeSyncRunId !== runId) {
           return;
@@ -605,7 +607,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       manifestUrl?.trim() ||
       get().lastCatalogManifestUrl ||
       DEFAULT_CATALOG_MANIFEST_URL;
-    return get().syncCatalog(resolvedUrl, { force: true, manual: true });
+    return get().syncCatalog(resolvedUrl, { force: false, manual: true });
   },
 
   dismissCatalogBanner: () => {

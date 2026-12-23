@@ -257,7 +257,7 @@ export default function SettingsScreen() {
     if (isCatalogSyncing) return;
     setSyncFeedback(null);
     const manifestUrl = resolveCatalogManifestUrl();
-    const result = await syncCatalog(manifestUrl, { force: true, manual: true });
+    const result = await syncCatalog(manifestUrl, { force: false, manual: true });
     refreshCatalogStatus();
 
     if (result.status === 'updated') {

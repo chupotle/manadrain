@@ -176,6 +176,30 @@ export class DatabaseManager {
       throw new Error(`Catalog quick_check failed: ${String(checkStatus)}`);
     }
 
+    const schemaRow = this.driver.queryFirst<{ name: string }>(
+      `SELECT name FROM ${CATALOG_ALIAS}.sqlite_master WHERE type = 'table' AND name = 'oracle_cards'`,
+    );
+    if (!schemaRow) {
+      let isEmpty = false;
+      try {
+        const tableCount = this.driver.queryFirst<CountRow>(
+          `SELECT COUNT(*) AS cnt FROM ${CATALOG_ALIAS}.sqlite_master`,
+        );
+        isEmpty = (tableCount?.cnt ?? 0) === 0;
+      } catch {
+        // Ignore count query failure; still reject missing oracle_cards table
+      }
+      try {
+        this.driver.detach(CATALOG_ALIAS);
+      } catch {
+        // Ignore cleanup detach failure
+      }
+      if (isEmpty && this.removeFile) {
+        void Promise.resolve(this.removeFile(filePath)).catch(() => undefined);
+      }
+      throw new Error('Catalog database is missing required oracle_cards table');
+    }
+
     let resolvedVersion = explicitVersion;
     if (resolvedVersion === null) {
       try {
