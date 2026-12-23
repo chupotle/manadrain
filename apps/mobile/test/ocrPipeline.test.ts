@@ -872,8 +872,8 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     const tableSig = makeSignature(0.75); // delta = 0.35 (>= 0.26 removal threshold)
 
     expect(DEFAULT_REMOVAL_DELTA_THRESHOLD).toBe(0.26);
-    expect(DEFAULT_REMOVAL_DEBOUNCE_MS).toBe(120);
-    expect(DEFAULT_SAME_CARD_COOLDOWN_MS).toBe(2500);
+    expect(DEFAULT_REMOVAL_DEBOUNCE_MS).toBe(500);
+    expect(DEFAULT_SAME_CARD_COOLDOWN_MS).toBe(3500);
 
     // 1. Scan Rhystic Study MKM #183
     const initial = pipeline.processFrame(
@@ -968,25 +968,25 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(diffCard.oracleId).toBe('orc-sol-ring');
     expect(diffCard.scannedItem?.cardName).toBe('Sol Ring');
 
-    // 5. Same-card 2500ms cooldown blocks auto-re-scan even after card_removed clears the latch,
+    // 5. Same-card 3500ms cooldown blocks auto-re-scan even after card_removed clears the latch,
     //    while explicit manual_tap & finish_toggle clear cooldown immediately!
     const cooldownLatch = new CardDedupLatch();
     cooldownLatch.latch('orc-sol-ring', '410', baseSig, 2000);
-    // Brief shadow (80ms < 120ms) does not clear
+    // Transient shadow/focus hunt (300ms < 500ms) does not clear
     expect(cooldownLatch.updatePresence(tableSig, 2100)).toBe(false);
-    expect(cooldownLatch.updatePresence(tableSig, 2180)).toBe(false);
+    expect(cooldownLatch.updatePresence(tableSig, 2400)).toBe(false);
     expect(cooldownLatch.isLatched()).toBe(true);
-    // Sustained >= 120ms auto-clears latch via card_removed
-    expect(cooldownLatch.updatePresence(tableSig, 2240)).toBe(true);
+    // Sustained >= 500ms auto-clears latch via card_removed
+    expect(cooldownLatch.updatePresence(tableSig, 2600)).toBe(true);
     expect(cooldownLatch.isLatched()).toBe(false);
     expect(cooldownLatch.getLastClearReason()).toBe('card_removed');
-    // Still blocked within 2500ms cooldown (2000 + 2500 = 4500)
+    // Still blocked within 3500ms cooldown (2000 + 3500 = 5500)
     expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 3000)).toBe(true);
-    expect(cooldownLatch.isDuplicate('orc-sol-ring', '999', 4499)).toBe(true);
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '999', 5499)).toBe(true);
     // Different card is NOT blocked during cooldown
     expect(cooldownLatch.isDuplicate('orc-rhystic', '183', 3000)).toBe(false);
-    // Once 2500ms elapsed, same card is allowed again
-    expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 4500)).toBe(false);
+    // Once 3500ms elapsed, same card is allowed again
+    expect(cooldownLatch.isDuplicate('orc-sol-ring', '410', 5500)).toBe(false);
 
     // Explicit manual_tap clears both latch AND cooldown immediately (0ms delay)
     cooldownLatch.latch('orc-sol-ring', '410', baseSig, 5000);
@@ -2201,12 +2201,14 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     );
     expect(noDuration?.ocrDurationMs).toBeUndefined();
 
-    // Verify 0.052 settled motion threshold wakes promptly under minor chute vibration (0.049)
-    expect(DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD).toBe(0.052);
+    // Verify restored 0.045 settled motion threshold ignores noisy settling (0.049)
+    // and wakes cleanly once settled (< 0.045)
+    expect(DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD).toBe(0.045);
     const tracker = new NativeMotionWakeTracker();
     const cardA = makeSignature(0.4);
     const motionFrame = makeSignature(0.5); // delta = 0.10 >= 0.055 spike
-    const slightVibration = makeSignature(0.451); // delta = 0.049 (< 0.052 settled!)
+    const stillSettling = makeSignature(0.451); // delta = 0.049 (>= 0.045 -> not settled yet)
+    const settledFrame = makeSignature(0.411); // delta = 0.040 (< 0.045 -> settled!)
     tracker.evaluateFrame({ isLatched: true, latchedSignature: cardA, currSignature: cardA });
     const spikeEval = tracker.evaluateFrame({
       isLatched: true,
@@ -2215,12 +2217,21 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     });
     expect(spikeEval.motionWakeRetriesRemaining).toBe(DEFAULT_MOTION_WAKE_RETRY_PASSES);
 
+    const settlingEval = tracker.evaluateFrame({
+      isLatched: true,
+      latchedSignature: cardA,
+      currSignature: stillSettling,
+    });
+    expect(settlingEval.motionDelta).toBeCloseTo(0.049, 3);
+    expect(settlingEval.wakeFromMotionSettled).toBe(false);
+    expect(settlingEval.latchedIdle).toBe(true);
+
     const settledEval = tracker.evaluateFrame({
       isLatched: true,
       latchedSignature: cardA,
-      currSignature: slightVibration,
+      currSignature: settledFrame,
     });
-    expect(settledEval.motionDelta).toBeCloseTo(0.049, 3);
+    expect(settledEval.motionDelta).toBeCloseTo(0.04, 3);
     expect(settledEval.wakeFromMotionSettled).toBe(true);
     expect(settledEval.latchedIdle).toBe(false);
   });
