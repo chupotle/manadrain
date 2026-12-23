@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.0](https://github.com/chupotle/manadrain/compare/v0.5.1...v0.6.0) (2026-12-23)
+
+
+### Features
+
+* **audio:** warm payout sound cues, bulk scan sound toggle, and remove combo override ([#37](https://github.com/chupotle/manadrain/issues/37)) ([f096700](https://github.com/chupotle/manadrain/commit/f0967000f967f57a68fd84d42ebc695586e2f089))
+* **mobile:** add force catalog re-download action, dynamic app version UAs, and README updates ([#42](https://github.com/chupotle/manadrain/issues/42)) ([3f0e888](https://github.com/chupotle/manadrain/commit/3f0e88827ab07c420b2cfe048293f472540350f3))
+* **mobile:** full-tab touch targets and Moxfield/TCGplayer list exports ([#39](https://github.com/chupotle/manadrain/issues/39)) ([e81a160](https://github.com/chupotle/manadrain/commit/e81a16060e59c75da7bc8f176be4e000c4bc342f))
+* **scanner:** progressive MIH, C++17 SIMD core, decoupled visual matching, trigram recall, and O(1) persistence ([#33](https://github.com/chupotle/manadrain/issues/33)) ([30a991b](https://github.com/chupotle/manadrain/commit/30a991b392cb213a5f3da3dca949a61adeb7c317))
+
+
+### Bug Fixes
+
+* **audio:** unify G-major value sound family and soften EDH staple cue ([#38](https://github.com/chupotle/manadrain/issues/38)) ([c3bcb79](https://github.com/chupotle/manadrain/commit/c3bcb795ed7013bb1f16e8afed70b18943d927d4))
+* **mobile:** fix Scryfall card art loading, add store links, and polish card detail screen ([#40](https://github.com/chupotle/manadrain/issues/40)) ([3a56394](https://github.com/chupotle/manadrain/commit/3a56394e3bd69a63c5ebd4b02e8e80cbddb0ed69))
+* **mobile:** skip redownloading offline catalog when local DB matches remote ([#41](https://github.com/chupotle/manadrain/issues/41)) ([052878a](https://github.com/chupotle/manadrain/commit/052878a7410a768cdb5708df3b8f5dfdede1844a))
+
 ## [0.5.1](https://github.com/chupotle/manadrain/compare/v0.5.0...v0.5.1) (2026-12-23)
 
 
