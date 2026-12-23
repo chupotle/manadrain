@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.0](https://github.com/chupotle/manadrain/compare/v0.2.3...v0.3.0) (2026-12-23)
+
+
+### Features
+
+* **mobile:** add crash & diagnostics log capture, viewer, Downloads export, and isolated recovery activity ([#18](https://github.com/chupotle/manadrain/issues/18)) ([bac7cc8](https://github.com/chupotle/manadrain/commit/bac7cc8d07b9c6325e9c5f4f2820054f89e702d7))
+* **mobile:** add Optical Aperture Vortex brand icon, splash screen, and in-app surfaces ([#16](https://github.com/chupotle/manadrain/issues/16)) ([5e30f61](https://github.com/chupotle/manadrain/commit/5e30f61fc86eb5ace4fd41278866747ec0c031f0))
+* **mobile:** keep device screen awake while scanner tab is active ([#22](https://github.com/chupotle/manadrain/issues/22)) ([c9cb552](https://github.com/chupotle/manadrain/commit/c9cb552f48183fbf046d3c9d1233de01a978b2b8))
+* **mobile:** support multi-select batch add in Watchlist Add Commander modal ([#17](https://github.com/chupotle/manadrain/issues/17)) ([6d80870](https://github.com/chupotle/manadrain/commit/6d80870990658c02d2b3bfdb2b85412f510f396b))
+* **mobile:** support switching rear lenses on Android logical multi-cam via zoom presets ([#14](https://github.com/chupotle/manadrain/issues/14)) ([8518473](https://github.com/chupotle/manadrain/commit/8518473a98f777285732003a46eea45b4e7bb6e7))
+
+
+### Bug Fixes
+
+* **mobile:** decode Android Tombstone protobufs and sanitize NUL/control bytes in diagnostics ([#19](https://github.com/chupotle/manadrain/issues/19)) ([d4a2d66](https://github.com/chupotle/manadrain/commit/d4a2d663badabbd9832004cb936baf6203e3f394))
+* **mobile:** eliminate SharedValue array JsiArrayWrapper SIGABRT in VisionCamera worklet ([#21](https://github.com/chupotle/manadrain/issues/21)) ([d244dd8](https://github.com/chupotle/manadrain/commit/d244dd8d5cd35128e37bbffeb0b1931e55e7510f))
+* **mobile:** fix HUD overlap, prefer regular printing fallback, and improve extended-art/collector OCR ([#12](https://github.com/chupotle/manadrain/issues/12)) ([b98c2bd](https://github.com/chupotle/manadrain/commit/b98c2bd660a8e33ad9868ffac708f926210f198e))
+* **mobile:** harden rear camera cycling against crashes, prefer locked physical lenses, and center Scan tab ([#15](https://github.com/chupotle/manadrain/issues/15)) ([fe68455](https://github.com/chupotle/manadrain/commit/fe684550d8ca58bc886ed0f393c05dc405ab3f02))
+
 ## [0.2.3](https://github.com/chupotle/manadrain/compare/v0.2.2...v0.2.3) (2026-12-22)
 
 
