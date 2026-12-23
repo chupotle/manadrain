@@ -39,7 +39,6 @@ function MaterialNavigationBar({
         {
           backgroundColor: scheme.surfaceContainer,
           borderTopColor: scheme.outlineVariant,
-          paddingBottom: bottomPad,
         },
       ]}
     >
@@ -93,10 +92,11 @@ function MaterialNavigationBar({
             accessibilityLabel={options?.tabBarAccessibilityLabel ?? label}
             onPress={onPress}
             onLongPress={onLongPress}
-            android_ripple={{ color: scheme.ripple, borderless: true, radius: 36 }}
+            android_ripple={{ color: scheme.ripple, borderless: false }}
             style={({ pressed }) => [
               styles.tabItem,
-              Platform.OS === 'ios' && pressed && styles.tabItemPressed,
+              { paddingBottom: bottomPad },
+              Platform.OS === 'ios' && pressed && { backgroundColor: scheme.ripple },
             ]}
           >
             {/* Conditionally mount a non-collapsible pill backdrop so RN 0.79
@@ -174,23 +174,18 @@ export default function TabsLayout() {
 const styles = StyleSheet.create({
   navBar: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
+    alignItems: 'stretch',
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 12,
-    paddingHorizontal: 4,
-    minHeight: 72,
     overflow: 'hidden',
   },
   tabItem: {
     flex: 1,
-    minHeight: 48,
+    alignSelf: 'stretch',
+    minHeight: 72,
+    paddingTop: 12,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
-  },
-  tabItemPressed: {
-    opacity: 0.72,
   },
   indicatorSlot: {
     width: 64,

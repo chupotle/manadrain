@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyImportMode,
+  buildTcgplayerMassEntryUrl,
   type CardLookupAdapter,
   detectCsvFormat,
   escapeCsvField,
   exportManaBoxCsv,
   exportMoxfieldCsv,
+  exportMoxfieldText,
   exportMtgaText,
+  exportTcgplayerCsv,
+  exportTcgplayerMassEntry,
   formatErrorRowsCsv,
   importCsvContent,
   type ImportMergeableEntry,
@@ -21,6 +25,7 @@ import {
   type ResolvedCardRecord,
   resolveImportRows,
   serializeCsv,
+  TCGPLAYER_CSV_HEADERS,
 } from '../src/csv/index.js';
 import { normalizeCollectorNumber, normalizeTitleForMatch } from '../src/matching/index.js';
 
@@ -689,5 +694,281 @@ describe('importer: resolveImportRows, formatErrorRowsCsv & applyImportMode', ()
     expect(res.matchedCount).toBe(1000);
     expect(res.errors).toEqual([]);
     expect(elapsedMs).toBeLessThan(500);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Moxfield Condition Parity & Deck / Bulk Edit Text Export
+// ---------------------------------------------------------------------------
+
+describe('Moxfield condition mapping and text export', () => {
+  it('emits Played for MP and parses Moxfield condition labels without breaking ManaBox played -> HP', () => {
+    const moxCsv = exportMoxfieldCsv([
+      { quantity: 1, name: 'Sol Ring', condition: 'MP', finish: 'nonfoil' },
+      { quantity: 1, name: 'Rhystic Study', condition: 'HP', finish: 'nonfoil' },
+    ]);
+    expect(moxCsv).toContain(',Played,English,');
+    expect(moxCsv).toContain(',Heavily Played,English,');
+
+    const parsedMox = parseMoxfieldCsv(
+      [
+        'Count,Name,Edition,Condition,Language,Foil',
+        '1,Card A,wot,Played,English,',
+        '1,Card B,wot,Good (Lightly Played),English,',
+        '1,Card C,wot,Lightly Played,English,',
+        '1,Card D,wot,Moderately Played,English,',
+        '1,Card E,wot,Heavily Played,English,',
+        '1,Card F,wot,Damaged,English,',
+      ].join('\n'),
+    );
+    expect(parsedMox.errors).toEqual([]);
+    expect(parsedMox.rows.map((r) => r.condition)).toEqual([
+      'MP',
+      'LP',
+      'LP',
+      'MP',
+      'HP',
+      'DMG',
+    ]);
+
+    const parsedMb = parseManaBoxCsv(
+      [
+        MANABOX_HEADERS.join(','),
+        'Main,binder,Card A,wot,Set,1,normal,rare,1,,,1.00,false,false,played,en,USD',
+      ].join('\n'),
+    );
+    expect(parsedMb.rows[0]?.condition).toBe('HP');
+  });
+
+  it('exports Moxfield Deck / Bulk Edit text with full DFC names, raw collector numbers, finish, and alter markers', () => {
+    const rows = [
+      {
+        quantity: 2,
+        name: 'Rhystic Study',
+        setCode: 'wot',
+        collectorNumber: '25',
+        finish: 'nonfoil' as const,
+      },
+      {
+        quantity: 1,
+        name: 'The One Ring',
+        setCode: 'ltr',
+        collectorNumber: '110★',
+        finish: 'foil' as const,
+        isAltered: true,
+      },
+      {
+        quantity: 1,
+        name: 'Delver of Secrets // Insectile Aberration',
+        setCode: 'isd',
+        collectorNumber: '51',
+        finish: 'etched' as const,
+      },
+    ];
+
+    expect(exportMoxfieldText(rows)).toBe(
+      [
+        '2 Rhystic Study (WOT) 25',
+        '1 The One Ring (LTR) 110★ *F* *A*',
+        '1 Delver of Secrets // Insectile Aberration (ISD) 51 *E*',
+      ].join('\n'),
+    );
+
+    expect(exportMoxfieldText(rows, { includePrinting: false, includeFinish: false })).toBe(
+      [
+        '2 Rhystic Study',
+        '1 The One Ring *A*',
+        '1 Delver of Secrets // Insectile Aberration',
+      ].join('\n'),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. TCGplayer Mass Entry Text, URL Builder, and Collection CSV
+// ---------------------------------------------------------------------------
+
+describe('TCGplayer exports', () => {
+  const sampleRows = [
+    {
+      quantity: 1,
+      name: 'Rhystic Study',
+      setCode: 'wot',
+      setName: 'Wilds of Eldraine: Enchanting Tales',
+      collectorNumber: '25',
+      finish: 'nonfoil' as const,
+      condition: 'M' as const,
+      language: 'en',
+      rarity: 'mythic',
+      tcgplayerId: 512345,
+    },
+    {
+      quantity: 2,
+      name: 'Rhystic Study',
+      setCode: 'wot',
+      setName: 'Wilds of Eldraine: Enchanting Tales',
+      collectorNumber: '25',
+      finish: 'foil' as const,
+      condition: 'LP' as const,
+      language: 'ja',
+      rarity: 'mythic',
+      tcgplayerId: 512345,
+    },
+    {
+      quantity: 1,
+      name: 'The One Ring',
+      setCode: 'ltr',
+      setName: 'The Lord of the Rings',
+      collectorNumber: '110★',
+      finish: 'etched' as const,
+      condition: 'MP' as const,
+      language: 'en',
+      rarity: 'mythic',
+      tcgplayerId: 777001,
+      tcgplayerEtchedId: 777999,
+    },
+    {
+      quantity: 1,
+      name: 'Delver of Secrets // Insectile Aberration',
+      frontName: 'Delver of Secrets',
+      layout: 'transform',
+      setCode: 'isd',
+      setName: 'Innistrad',
+      collectorNumber: '51',
+      finish: 'nonfoil' as const,
+      condition: 'HP' as const,
+      language: 'en',
+      rarity: 'common',
+      tcgplayerId: null,
+    },
+    {
+      quantity: 1,
+      name: 'Fire // Ice',
+      frontName: 'Fire',
+      layout: 'split',
+      setCode: 'dmr',
+      setName: 'Dominaria Remastered',
+      collectorNumber: '215',
+      finish: 'nonfoil' as const,
+      condition: 'DMG' as const,
+      language: 'en',
+      rarity: 'uncommon',
+      tcgplayerId: 888111,
+    },
+    {
+      quantity: 1,
+      name: 'Bonecrusher Giant // Stomp',
+      frontName: 'Bonecrusher Giant',
+      layout: 'adventure',
+      setCode: 'eld',
+      setName: 'Throne of Eldraine',
+      collectorNumber: '115',
+      finish: 'nonfoil' as const,
+      condition: 'NM' as const,
+      language: 'en',
+      rarity: 'rare',
+      tcgplayerId: 999222,
+    },
+  ];
+
+  it('formats Mass Entry with [SET] brackets, front-face DFC names, split // preserved, no *F*/*E*, and coalescing', () => {
+    const out = exportTcgplayerMassEntry(sampleRows, { mode: 'set_collector' });
+    expect(out).toBe(
+      [
+        '3 Rhystic Study [WOT] 25',
+        '1 The One Ring [LTR] 110',
+        '1 Delver of Secrets [ISD] 51',
+        '1 Fire // Ice [DMR] 215',
+        '1 Bonecrusher Giant [ELD] 115',
+      ].join('\n'),
+    );
+    expect(out).not.toContain('*F*');
+    expect(out).not.toContain('*E*');
+    expect(out).not.toContain('★');
+
+    const nameOnly = exportTcgplayerMassEntry(sampleRows, { mode: 'name_only' });
+    expect(nameOnly).toBe(
+      [
+        '3 Rhystic Study',
+        '1 The One Ring',
+        '1 Delver of Secrets',
+        '1 Fire // Ice',
+        '1 Bonecrusher Giant',
+      ].join('\n'),
+    );
+
+    const byProductId = exportTcgplayerMassEntry(sampleRows, { mode: 'product_id' });
+    expect(byProductId).toBe(
+      [
+        '3-512345',
+        '1-777999',
+        '1 Delver of Secrets [ISD] 51',
+        '1-888111',
+        '1-999222',
+      ].join('\n'),
+    );
+  });
+
+  it('builds a ||-delimited TCGplayer Mass Entry URL and detects truncation', () => {
+    const urlRes = buildTcgplayerMassEntryUrl(sampleRows.slice(0, 3));
+    expect(urlRes.truncated).toBe(false);
+    expect(urlRes.lines).toEqual(['3 Rhystic Study [WOT] 25', '1 The One Ring [LTR] 110']);
+    expect(urlRes.url).toBe(
+      `https://www.tcgplayer.com/massentry?productline=Magic&c=${encodeURIComponent(
+        '3 Rhystic Study [WOT] 25||1 The One Ring [LTR] 110',
+      )}`,
+    );
+
+    const emptyRes = buildTcgplayerMassEntryUrl([]);
+    expect(emptyRes).toEqual({ url: null, lines: [], truncated: false });
+
+    const truncatedRes = buildTcgplayerMassEntryUrl(sampleRows, { maxUrlLength: 80 });
+    expect(truncatedRes.url).toBeNull();
+    expect(truncatedRes.truncated).toBe(true);
+    expect(truncatedRes.lines).toHaveLength(5);
+  });
+
+  it('exports the 11-column TCGplayer Collection CSV with 5-tier conditions, Foil collapse, and etched Product IDs', () => {
+    const csv = exportTcgplayerCsv(sampleRows);
+    const records = parseCsvRecords(csv);
+    expect(records[0]).toEqual([...TCGPLAYER_CSV_HEADERS]);
+    expect(records[0]).toHaveLength(11);
+    expect(records).toHaveLength(7);
+
+    // Row 1: M -> Near Mint, nonfoil -> Normal
+    expect(records[1]).toEqual([
+      '1',
+      'Rhystic Study',
+      'Rhystic Study',
+      'Wilds of Eldraine: Enchanting Tales',
+      '25',
+      'WOT',
+      'Normal',
+      'Near Mint',
+      'English',
+      'Mythic',
+      '512345',
+    ]);
+    // Row 3: etched -> Foil, MP -> Moderately Played, star stripped, etched product ID
+    expect(records[3]).toEqual([
+      '1',
+      'The One Ring',
+      'The One Ring',
+      'The Lord of the Rings',
+      '110',
+      'LTR',
+      'Foil',
+      'Moderately Played',
+      'English',
+      'Mythic',
+      '777999',
+    ]);
+    // Row 4: transform DFC -> front face only, missing product ID -> empty string
+    expect(records[4]?.[1]).toBe('Delver of Secrets');
+    expect(records[4]?.[7]).toBe('Heavily Played');
+    expect(records[4]?.[10]).toBe('');
+    // Row 5: split card keeps `//`
+    expect(records[5]?.[1]).toBe('Fire // Ice');
+    expect(records[5]?.[7]).toBe('Damaged');
   });
 });

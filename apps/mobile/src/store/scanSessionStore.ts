@@ -12,6 +12,7 @@ import {
   defaultCurrencyForProvider,
   exportManaBoxCsv,
   exportMoxfieldCsv,
+  exportTcgplayerCsv,
   getAvailableFinishes,
   getNextAvailableFinish,
   getScanItems,
@@ -30,10 +31,12 @@ import {
   type ScanSessionState,
   type ScanStateItem,
   type SessionTotalSummary,
+  type TcgplayerExportRow,
   type TriageBucket,
 } from '@manadrain/core';
 import { create } from 'zustand';
 import type { PersistedScanSession, UpsertScanItemInput } from '../db/userRepository';
+import { BUCKET_ORDER, type ExportableCardItem } from '../utils';
 import { useCollectionStore } from './collectionStore';
 import { getAppServices } from './serviceRegistry';
 import { useSettingsStore } from './settingsStore';
@@ -100,7 +103,8 @@ export interface ScanSessionStoreState {
   getBuckets: () => Record<TriageBucket, ScanStateItem[]>;
   commitBucketToContainer: (bucket: TriageBucket, containerId: number) => number;
   discardBucket: (bucket: TriageBucket) => number;
-  exportBucketCsv: (bucket: TriageBucket, format: 'manabox' | 'moxfield') => string;
+  getExportableSessionItems: (bucket?: TriageBucket) => ExportableCardItem[];
+  exportBucketCsv: (bucket: TriageBucket, format: 'manabox' | 'moxfield' | 'tcgplayer') => string;
   reset: () => void;
 }
 
@@ -788,44 +792,94 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     return bucketItems.reduce((sum, i) => sum + i.quantity, 0);
   },
 
-  exportBucketCsv: (bucket, format) => {
+  getExportableSessionItems: (bucket) => {
     const { catalogQueries } = getAppServices();
-    const items = groupScanItemsByBucket(get().machine)[bucket];
+    const grouped = groupScanItemsByBucket(get().machine);
+    const items = bucket ? grouped[bucket] : BUCKET_ORDER.flatMap((b) => grouped[b]);
+
+    return items.map((item) => {
+      const liveMatch = liveMatchesByScryfallId.get(item.scryfallId);
+      const printing =
+        catalogQueries.findPrintingByScryfallId(item.scryfallId) ??
+        liveMatch?.printing ??
+        null;
+      const oracle =
+        liveMatch?.oracleCard ??
+        catalogQueries.findOracleById(item.oracleId) ??
+        liveOraclesByOracleId.get(item.oracleId) ??
+        null;
+      return {
+        quantity: item.quantity,
+        name: oracle?.name ?? item.cardName,
+        frontName: oracle?.frontName ?? null,
+        layout: oracle?.layout ?? null,
+        setCode: printing?.setCode ?? item.setCode,
+        setName: printing?.setName ?? null,
+        collectorNumber: printing?.collectorNumber ?? item.collectorNumber,
+        finish: item.finish,
+        condition: 'NM',
+        language: item.language,
+        rarity: printing?.rarity ?? null,
+        scryfallId: item.scryfallId,
+        tcgplayerId: printing?.tcgplayerId ?? null,
+        tcgplayerEtchedId: printing?.tcgplayerEtchedId ?? null,
+        containerName: `Scan - ${item.triageBucket}`,
+        containerType: 'binder',
+        tags: [item.triageBucket],
+      };
+    });
+  },
+
+  exportBucketCsv: (bucket, format) => {
+    const exportItems = get().getExportableSessionItems(bucket);
 
     if (format === 'moxfield') {
-      const rows: MoxfieldExportRow[] = items.map((item) => ({
+      const rows: MoxfieldExportRow[] = exportItems.map((item) => ({
         quantity: item.quantity,
-        name: item.cardName,
+        name: item.name,
         setCode: item.setCode,
-        condition: 'NM',
+        condition: item.condition,
         language: item.language,
         finish: item.finish,
         collectorNumber: item.collectorNumber,
-        tags: [item.triageBucket],
+        tags: item.tags,
       }));
       return exportMoxfieldCsv(rows);
     }
 
-    const rows: ManaBoxExportRow[] = items.map((item) => {
-      const printing =
-        catalogQueries.findPrintingByScryfallId(item.scryfallId) ??
-        liveMatchesByScryfallId.get(item.scryfallId)?.printing ??
-        null;
-      return {
-        containerName: `Scan - ${bucket}`,
-        containerType: 'binder',
-        name: item.cardName,
+    if (format === 'tcgplayer') {
+      const rows: TcgplayerExportRow[] = exportItems.map((item) => ({
+        quantity: item.quantity,
+        name: item.name,
+        frontName: item.frontName,
+        layout: item.layout,
         setCode: item.setCode,
-        setName: printing?.setName ?? null,
+        setName: item.setName,
         collectorNumber: item.collectorNumber,
         finish: item.finish,
-        rarity: printing?.rarity ?? null,
-        quantity: item.quantity,
-        scryfallId: item.scryfallId,
-        condition: 'NM',
+        condition: item.condition,
         language: item.language,
-      };
-    });
+        rarity: item.rarity,
+        tcgplayerId: item.tcgplayerId,
+        tcgplayerEtchedId: item.tcgplayerEtchedId,
+      }));
+      return exportTcgplayerCsv(rows);
+    }
+
+    const rows: ManaBoxExportRow[] = exportItems.map((item) => ({
+      containerName: item.containerName ?? `Scan - ${bucket}`,
+      containerType: item.containerType ?? 'binder',
+      name: item.name,
+      setCode: item.setCode,
+      setName: item.setName,
+      collectorNumber: item.collectorNumber,
+      finish: item.finish,
+      rarity: item.rarity,
+      quantity: item.quantity,
+      scryfallId: item.scryfallId,
+      condition: item.condition,
+      language: item.language,
+    }));
     return exportManaBoxCsv(rows);
   },
 

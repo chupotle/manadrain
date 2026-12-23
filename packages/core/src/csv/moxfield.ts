@@ -19,7 +19,6 @@ import {
   buildCaseInsensitiveLookup,
   type CsvParseOutput,
   formatPriceCents,
-  normalizeCondition,
   normalizeCurrency,
   normalizeFinish,
   normalizeLanguage,
@@ -56,16 +55,33 @@ export interface MoxfieldExportRow {
   tags?: readonly string[];
 }
 
+export interface MoxfieldTextExportRow {
+  quantity: number;
+  name: string;
+  setCode?: string | null;
+  collectorNumber?: string | null;
+  finish?: Finish;
+  isAltered?: boolean;
+  tags?: readonly string[];
+}
+
+export interface MoxfieldTextExportOptions {
+  /** Include `(SET)` and optional collector number suffix (default: `true`). */
+  includePrinting?: boolean;
+  /** Include `*F*` / `*E*` finish markers (default: `true`). */
+  includeFinish?: boolean;
+}
+
 const MOXFIELD_CONDITION_MAP: Record<CardCondition, string> = {
   M: 'Mint',
   NM: 'Near Mint',
   LP: 'Lightly Played',
-  MP: 'Moderately Played',
+  MP: 'Played',
   HP: 'Heavily Played',
   DMG: 'Damaged',
 };
 
-const CODE_TO_MOXFIELD_LANGUAGE: Record<string, string> = {
+export const CODE_TO_MOXFIELD_LANGUAGE: Record<string, string> = {
   en: 'English',
   ja: 'Japanese',
   de: 'German',
@@ -79,6 +95,52 @@ const CODE_TO_MOXFIELD_LANGUAGE: Record<string, string> = {
   zht: 'Traditional Chinese',
   ph: 'Phyrexian',
 };
+
+export function formatLanguageName(languageCode: string | undefined | null): string {
+  const langCode = (languageCode ?? 'en').trim().toLowerCase();
+  return CODE_TO_MOXFIELD_LANGUAGE[langCode] ?? (languageCode?.trim() || 'English');
+}
+
+/**
+ * Moxfield-specific condition parser (where `"Played"` means `MP`, unlike
+ * ManaBox where `"played"` means `HP`).
+ */
+function normalizeMoxfieldCondition(raw: string | undefined | null): CardCondition {
+  const val = (raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  switch (val) {
+    case 'm':
+    case 'mint':
+      return 'M';
+    case '':
+    case 'nm':
+    case 'nm_m':
+    case 'near_mint':
+      return 'NM';
+    case 'lp':
+    case 'sp':
+    case 'lightly_played':
+    case 'light_played':
+    case 'slightly_played':
+    case 'good_(lightly_played)':
+    case 'good_lightly_played':
+      return 'LP';
+    case 'mp':
+    case 'played':
+    case 'moderately_played':
+      return 'MP';
+    case 'hp':
+    case 'heavily_played':
+      return 'HP';
+    case 'd':
+    case 'dm':
+    case 'dmg':
+    case 'damaged':
+    case 'poor':
+      return 'DMG';
+    default:
+      return 'NM';
+  }
+}
 
 function parseTags(raw: string): string[] {
   if (!raw.trim()) return [];
@@ -140,7 +202,7 @@ export function parseMoxfieldCsv(content: string): CsvParseOutput {
       scryfallId: null,
       manaboxId: null,
       rarity: null,
-      condition: normalizeCondition(get('Condition')),
+      condition: normalizeMoxfieldCondition(get('Condition')),
       language: normalizeLanguage(get('Language')),
       purchasePriceCents,
       purchaseCurrency,
@@ -163,8 +225,7 @@ export function exportMoxfieldCsv(rows: ReadonlyArray<MoxfieldExportRow>): strin
   const dataRows = rows.map((row) => {
     const finishStr =
       row.finish === 'foil' ? 'foil' : row.finish === 'etched' ? 'etched' : '';
-    const langCode = (row.language ?? 'en').toLowerCase();
-    const langStr = CODE_TO_MOXFIELD_LANGUAGE[langCode] ?? (row.language || 'English');
+    const langStr = formatLanguageName(row.language);
     const conditionStr = MOXFIELD_CONDITION_MAP[row.condition ?? 'NM'];
 
     return [
@@ -183,4 +244,43 @@ export function exportMoxfieldCsv(rows: ReadonlyArray<MoxfieldExportRow>): strin
   });
 
   return serializeCsv(MOXFIELD_HEADERS, dataRows);
+}
+
+/**
+ * Exports rows to Moxfield Deck / Bulk Edit plain-text format.
+ *
+ * Format: `<qty> <name> (<SET>) <collectorNumber> *F*|*E* *A*`
+ * Preserves full Scryfall `Front // Back` names and raw collector numbers (e.g. `110★`).
+ */
+export function exportMoxfieldText(
+  rows: ReadonlyArray<MoxfieldTextExportRow>,
+  options: MoxfieldTextExportOptions = {},
+): string {
+  const includePrinting = options.includePrinting ?? true;
+  const includeFinish = options.includeFinish ?? true;
+
+  return rows
+    .map((row) => {
+      let line = `${row.quantity} ${row.name.trim()}`;
+      const setCode = row.setCode?.trim();
+      if (includePrinting && setCode) {
+        line += ` (${setCode.toUpperCase()})`;
+        const collectorNumber = row.collectorNumber?.trim();
+        if (collectorNumber) {
+          line += ` ${collectorNumber}`;
+        }
+      }
+      if (includeFinish) {
+        if (row.finish === 'foil') {
+          line += ' *F*';
+        } else if (row.finish === 'etched') {
+          line += ' *E*';
+        }
+      }
+      if (row.isAltered) {
+        line += ' *A*';
+      }
+      return line;
+    })
+    .join('\n');
 }

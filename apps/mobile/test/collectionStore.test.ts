@@ -588,5 +588,26 @@ describe('collectionStore & offline CSV / List Triage integration', () => {
     expect(moxEtched.finish).toBe('etched');
     expect(moxEtched.quantity).toBe(1);
     expect(moxEtched.purchasePriceCents).toBe(1125);
+
+    // 3. TCGplayer CSV export & hydrated exportable items
+    const exportItems = useCollectionStore
+      .getState()
+      .getExportableContainerItems(sourceBinder.id);
+    expect(exportItems).toHaveLength(2);
+    expect(exportItems.find((i) => i.scryfallId === 'sf-2x2-413')).toMatchObject({
+      finish: 'etched',
+      containerName: sourceBinder.name,
+      containerType: 'binder',
+    });
+
+    const tcgOut = useCollectionStore
+      .getState()
+      .exportContainerCsv(sourceBinder.id, 'tcgplayer');
+    expect(tcgOut).toContain(
+      'Quantity,Name,Simple Name,Set,Card Number,Set Code,Printing,Condition,Language,Rarity,Product ID',
+    );
+    expect(tcgOut).toContain('Rhystic Study');
+    expect(tcgOut).toContain('Foil');
+    expect(tcgOut).toContain('Japanese');
   });
 });

@@ -212,6 +212,7 @@ export function ContainerList({
               accessibilityRole="tab"
               accessibilityState={{ selected: isActive }}
               onPress={() => onChangeSegment(seg.type)}
+              android_ripple={{ color: scheme.ripple, borderless: false }}
               style={[styles.segmentTab, isActive && styles.segmentTabActive]}
             >
               <Ionicons
@@ -542,6 +543,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       paddingHorizontal: 6,
       borderRadius: tokens.corner.full,
       gap: 5,
+      overflow: 'hidden',
     },
     segmentTabActive: {
       backgroundColor: scheme.primaryContainer,

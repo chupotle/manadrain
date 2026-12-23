@@ -35,7 +35,7 @@ export interface CsvTriageResultsPhaseProps {
   onExportErrorRowsCsv: () => void;
   onDiscardBulk: () => void;
   onCommitBucket: (bucket: TriageBucket) => void;
-  onExportBucketCsv: (bucket: TriageBucket, format: 'manabox' | 'moxfield') => void;
+  onExportBucket: (bucket: TriageBucket) => void;
 }
 
 export function CsvTriageResultsPhase({
@@ -51,7 +51,7 @@ export function CsvTriageResultsPhase({
   onExportErrorRowsCsv,
   onDiscardBulk,
   onCommitBucket,
-  onExportBucketCsv,
+  onExportBucket,
 }: CsvTriageResultsPhaseProps) {
   const { scheme, tokens } = useTheme();
   const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
@@ -287,19 +287,12 @@ export function CsvTriageResultsPhase({
               </Pressable>
 
               <Pressable
-                onPress={() => onExportBucketCsv(activeBucket, 'manabox')}
+                onPress={() => onExportBucket(activeBucket)}
+                android_ripple={{ color: scheme.ripple, borderless: false }}
                 style={({ pressed }) => [styles.exportBucketBtn, pressed && styles.pressed]}
               >
                 <Ionicons name="share-outline" size={14} color={scheme.primary} />
-                <Text style={styles.exportBucketBtnText}>ManaBox</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => onExportBucketCsv(activeBucket, 'moxfield')}
-                style={({ pressed }) => [styles.exportBucketBtn, pressed && styles.pressed]}
-              >
-                <Ionicons name="share-outline" size={14} color={scheme.primary} />
-                <Text style={styles.exportBucketBtnText}>Moxfield</Text>
+                <Text style={styles.exportBucketBtnText}>Export</Text>
               </Pressable>
             </View>
           </>
@@ -562,6 +555,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       backgroundColor: scheme.surfaceContainer,
       borderWidth: 1,
       borderColor: scheme.primary,
+      overflow: 'hidden',
     },
     exportBucketBtnText: {
       fontSize: 12,
