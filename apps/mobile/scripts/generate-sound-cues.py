@@ -7,11 +7,11 @@ Pure Python standard library (`math`, `pathlib`, `struct`, `wave`) — zero
 external dependencies so sounds are 100% deterministic and reproducible.
 
 Cues:
-  - bulk.wav          (100 ms) Warm Style 3 felt/marimba card tap (A4 -> C5)
-  - value_tier_1.wav  (235 ms) Warm Style 3 crisp Rhodes money ping (G5 + D6)
-  - value_tier_2.wav  (355 ms) Warm Style 3 cash-in rising-5th chime (G5 -> D6)
-  - value_tier_3.wav  (520 ms) Warm Style 3 big payout chord bloom (G5-B5-D6-G6)
-  - staple.wav        (280 ms) Bold Option C "keeper" chord swell (E5+A5 -> B5)
+  - bulk.wav          (105 ms) Muted G-major tap (G4 / B4 -> D5)
+  - value_tier_1.wav  (235 ms) 1-step G-major Rhodes ping (G5 + subtle D6 halo)
+  - value_tier_2.wav  (355 ms) 2-step G-major cash-in chime (G5 -> D6)
+  - value_tier_3.wav  (520 ms) 3-step G-major payout bloom (G5 -> D6 -> G6 + B5)
+  - staple.wav        (280 ms) Softened Option C "keeper" chord swell (E5+A5 -> B5)
   - commander.wav     (280 ms) Distinctive arcane shimmer two-tone (D5 -> A5)
 """
 
@@ -31,6 +31,7 @@ NOTE_FREQ = {
     "E4": 329.628,
     "G4": 392.000,
     "A4": 440.000,
+    "B4": 493.883,
     "C5": 523.251,
     "D5": 587.330,
     "E5": 659.255,
@@ -40,6 +41,13 @@ NOTE_FREQ = {
     "D6": 1174.659,
     "G6": 1567.982,
 }
+
+# Shared G-major Style 3 Rhodes-bell voice constants for cohesive value cues
+MONEY_VOICE_HARMONICS = [(1.0, 1.0, 1.0), (2.0, 0.19, 2.1), (3.0, 0.035, 3.5)]
+MONEY_TOP_HARMONICS = [(1.0, 1.0, 1.0), (2.0, 0.12, 2.5)]
+MONEY_DETUNE_HZ = 2.3
+MONEY_ATTACK_SEC = 0.0045
+MONEY_STEP_SEC = 0.076
 
 
 def biquad_lowpass(samples: list[float], fc: float, q: float = 0.707) -> list[float]:
@@ -260,27 +268,37 @@ def normalize_buffer(samples: list[float], target_peak: float) -> list[float]:
 
 
 def render_bulk() -> list[float]:
-    """Style 3 Velvet Card Tap (100 ms): warm A4 -> C5 felt/marimba knock."""
-    buf = [0.0] * int(round(0.100 * SAMPLE_RATE))
+    """Muted G-major root tap (105 ms): soft G4 + B4 -> D5 felt/marimba knock."""
+    buf = [0.0] * int(round(0.105 * SAMPLE_RATE))
     render_warm_tone(
         buf,
         0.0,
-        0.098,
-        NOTE_FREQ["C5"],
-        1.0,
+        0.102,
+        NOTE_FREQ["D5"],
+        0.92,
         harmonics=[(1.0, 1.0, 1.0), (2.0, 0.15, 2.6)],
         attack_sec=0.004,
-        decay_rate=20.0,
-        tail_fade_sec=0.015,
-        sub_gain=0.22,
-        start_freq_hz=NOTE_FREQ["A4"],
-        glide_rate=46.0,
+        decay_rate=22.0,
+        tail_fade_sec=0.016,
+        start_freq_hz=NOTE_FREQ["B4"],
+        glide_rate=52.0,
     )
-    return warm_master_finish(add_warm_room(buf, 0.10), 0.52, 2300.0)
+    render_warm_tone(
+        buf,
+        0.0,
+        0.102,
+        NOTE_FREQ["G4"],
+        0.42,
+        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.10, 2.8)],
+        attack_sec=0.004,
+        decay_rate=20.0,
+        tail_fade_sec=0.016,
+    )
+    return warm_master_finish(add_warm_room(buf, 0.12), 0.50, 2500.0)
 
 
 def render_value_tier_1() -> list[float]:
-    """Style 3 Crisp Money Ping (235 ms): silky Rhodes G5 + delicate D6 bloom."""
+    """1-step G-major payout ping (235 ms): G5 + subtle D6 halo."""
     buf = [0.0] * int(round(0.235 * SAMPLE_RATE))
     render_warm_tone(
         buf,
@@ -288,54 +306,54 @@ def render_value_tier_1() -> list[float]:
         0.230,
         NOTE_FREQ["G5"],
         0.96,
-        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.20, 2.0), (3.0, 0.04, 3.5)],
-        attack_sec=0.0045,
-        decay_rate=10.5,
+        harmonics=MONEY_VOICE_HARMONICS,
+        attack_sec=MONEY_ATTACK_SEC,
+        decay_rate=10.2,
         tail_fade_sec=0.020,
-        sub_gain=0.18,
-        detune_hz=2.0,
+        sub_gain=0.20,
+        detune_hz=MONEY_DETUNE_HZ,
     )
     render_warm_tone(
         buf,
-        0.016,
-        0.200,
+        0.014,
+        0.195,
         NOTE_FREQ["D6"],
-        0.28,
+        0.24,
         harmonics=[(1.0, 1.0, 1.0)],
         attack_sec=0.008,
-        decay_rate=12.0,
-        detune_hz=2.4,
+        decay_rate=12.5,
+        detune_hz=MONEY_DETUNE_HZ,
     )
     return warm_master_finish(add_warm_room(buf, 0.22), 0.74, 3600.0)
 
 
 def render_value_tier_2() -> list[float]:
-    """Style 3 Cash-In Double Chime (355 ms): rising-5th G5 -> D6 with G4 sub-body."""
+    """2-step G-major cash-in chime (355 ms): G5 -> D6 over warm G4 bed."""
     buf = [0.0] * int(round(0.355 * SAMPLE_RATE))
     render_warm_tone(
         buf,
         0.0,
-        0.180,
+        0.200,
         NOTE_FREQ["G5"],
         0.88,
-        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.18, 2.1), (3.0, 0.03, 3.6)],
-        attack_sec=0.0045,
-        decay_rate=10.0,
-        sub_gain=0.22,
-        detune_hz=2.4,
+        harmonics=MONEY_VOICE_HARMONICS,
+        attack_sec=MONEY_ATTACK_SEC,
+        decay_rate=9.8,
+        sub_gain=0.20,
+        detune_hz=MONEY_DETUNE_HZ,
     )
     render_warm_tone(
         buf,
-        0.094,
-        0.260,
+        MONEY_STEP_SEC,
+        0.275,
         NOTE_FREQ["D6"],
         1.00,
-        harmonics=[(1.0, 1.0, 1.0), (2.0, 0.16, 2.2)],
-        attack_sec=0.0045,
-        decay_rate=8.2,
+        harmonics=MONEY_VOICE_HARMONICS,
+        attack_sec=MONEY_ATTACK_SEC,
+        decay_rate=8.0,
         tail_fade_sec=0.022,
-        sub_gain=0.20,
-        detune_hz=2.6,
+        sub_gain=0.18,
+        detune_hz=MONEY_DETUNE_HZ,
     )
     render_warm_tone(
         buf,
@@ -351,32 +369,56 @@ def render_value_tier_2() -> list[float]:
 
 
 def render_value_tier_3() -> list[float]:
-    """Style 3 Big Payout Chord Bloom (520 ms): G5 -> B5 -> D6 -> G6 over G4 + D5."""
+    """3-step G-major payout bloom (520 ms): G5 -> D6 -> G6 + B5 chord bloom."""
     buf = [0.0] * int(round(0.520 * SAMPLE_RATE))
-    notes = [
-        (0.000, 0.200, "G5", 0.78, 9.8),
-        (0.062, 0.220, "B5", 0.86, 9.2),
-        (0.124, 0.250, "D6", 0.92, 8.2),
-        (0.188, 0.330, "G6", 0.98, 6.8),
-    ]
-    for start, dur, note, gain, decay in notes:
-        harmonics = (
-            [(1.0, 1.0, 1.0), (2.0, 0.10, 2.6)]
-            if note == "G6"
-            else [(1.0, 1.0, 1.0), (2.0, 0.18, 2.2)]
-        )
-        render_warm_tone(
-            buf,
-            start,
-            dur,
-            NOTE_FREQ[note],
-            gain,
-            harmonics=harmonics,
-            attack_sec=0.0045,
-            decay_rate=decay,
-            tail_fade_sec=0.024,
-            detune_hz=2.5,
-        )
+    render_warm_tone(
+        buf,
+        0.0,
+        0.220,
+        NOTE_FREQ["G5"],
+        0.84,
+        harmonics=MONEY_VOICE_HARMONICS,
+        attack_sec=MONEY_ATTACK_SEC,
+        decay_rate=9.5,
+        sub_gain=0.18,
+        detune_hz=MONEY_DETUNE_HZ,
+    )
+    render_warm_tone(
+        buf,
+        MONEY_STEP_SEC,
+        0.260,
+        NOTE_FREQ["D6"],
+        0.92,
+        harmonics=MONEY_VOICE_HARMONICS,
+        attack_sec=MONEY_ATTACK_SEC,
+        decay_rate=8.4,
+        sub_gain=0.16,
+        detune_hz=MONEY_DETUNE_HZ,
+    )
+    render_warm_tone(
+        buf,
+        MONEY_STEP_SEC * 2,
+        0.365,
+        NOTE_FREQ["G6"],
+        1.00,
+        harmonics=MONEY_TOP_HARMONICS,
+        attack_sec=MONEY_ATTACK_SEC,
+        decay_rate=6.6,
+        tail_fade_sec=0.026,
+        detune_hz=2.5,
+    )
+    render_warm_tone(
+        buf,
+        MONEY_STEP_SEC * 2,
+        0.350,
+        NOTE_FREQ["B5"],
+        0.46,
+        harmonics=MONEY_VOICE_HARMONICS,
+        attack_sec=0.008,
+        decay_rate=7.0,
+        tail_fade_sec=0.024,
+        detune_hz=MONEY_DETUNE_HZ,
+    )
     render_warm_tone(
         buf,
         0.0,
@@ -389,19 +431,19 @@ def render_value_tier_3() -> list[float]:
     )
     render_warm_tone(
         buf,
-        0.062,
-        0.440,
+        MONEY_STEP_SEC,
+        0.425,
         NOTE_FREQ["D5"],
         0.24,
         harmonics=[(1.0, 1.0, 1.0)],
         attack_sec=0.012,
         decay_rate=6.0,
     )
-    return warm_master_finish(add_warm_room(buf, 0.28), 0.86, 3900.0)
+    return warm_master_finish(add_warm_room(buf, 0.28), 0.86, 3850.0)
 
 
 def render_staple() -> list[float]:
-    """Option C Bold 'Keeper' Chord Swell (280 ms): E5 + A5 lifting into warm B5 over E4."""
+    """Option C 'Keeper' Chord Swell (280 ms): E5 + A5 lifting into warm B5 over E4, softened."""
     buf = [0.0] * int(round(0.280 * SAMPLE_RATE))
     render_warm_tone(
         buf,
@@ -451,7 +493,7 @@ def render_staple() -> list[float]:
         decay_rate=7.4,
         tail_fade_sec=0.020,
     )
-    return warm_master_finish(add_warm_room(buf, 0.24), 0.75, 3500.0)
+    return warm_master_finish(add_warm_room(buf, 0.24), 0.58, 3500.0)
 
 
 def render_commander() -> list[float]:
