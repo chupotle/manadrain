@@ -18,6 +18,13 @@ import { gunzipSync } from 'fflate';
 import { CATALOG_ALIAS, type DatabaseManager } from '../db/databaseManager';
 import { normalizeFsPathForSqlite } from '../db/driver';
 import type { UserRepository } from '../db/userRepository';
+import mobilePkg from '../../package.json';
+
+const CATALOG_SYNC_USER_AGENT = `ManaDrain/${
+  typeof mobilePkg.version === 'string' && mobilePkg.version.trim().length > 0
+    ? mobilePkg.version.trim()
+    : '0.5.1'
+}`;
 
 export const DEFAULT_CATALOG_MANIFEST_URL =
   'https://github.com/chupotle/manadrain/releases/download/catalog-latest/manifest.json';
@@ -239,7 +246,7 @@ function getNativeCatalogIo(): NativeManadrainCatalogIo | null {
 async function defaultFetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   const res = await fetch(url, {
     method: 'GET',
-    headers: { Accept: 'application/json', 'User-Agent': 'ManaDrain/0.1' },
+    headers: { Accept: 'application/json', 'User-Agent': CATALOG_SYNC_USER_AGENT },
     signal,
   });
   if (!res.ok) {
@@ -282,7 +289,7 @@ async function defaultDownloadToFile(
     url,
     partUri,
     {
-      headers: { 'User-Agent': 'ManaDrain/0.1' },
+      headers: { 'User-Agent': CATALOG_SYNC_USER_AGENT },
     },
     (data) => {
       if (cancelled || !onProgress) {
@@ -354,7 +361,7 @@ async function defaultVerifyAndGunzipFile(
 async function defaultDownloadBytes(url: string, signal?: AbortSignal): Promise<Uint8Array> {
   const res = await fetch(url, {
     method: 'GET',
-    headers: { 'User-Agent': 'ManaDrain/0.1' },
+    headers: { 'User-Agent': CATALOG_SYNC_USER_AGENT },
     signal,
   });
   if (!res.ok) {

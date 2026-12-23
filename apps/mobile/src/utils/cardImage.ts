@@ -9,7 +9,14 @@
  * Zero React Native or Expo imports so Node Vitest tests run directly.
  */
 
-export const CARD_IMAGE_USER_AGENT = 'ManaDrain/0.5.1';
+import mobilePkg from '../../package.json';
+
+const APP_VERSION =
+  typeof mobilePkg.version === 'string' && mobilePkg.version.trim().length > 0
+    ? mobilePkg.version.trim()
+    : '0.5.1';
+
+export const CARD_IMAGE_USER_AGENT = `ManaDrain/${APP_VERSION}`;
 
 export const CARD_IMAGE_REQUEST_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'User-Agent': CARD_IMAGE_USER_AGENT,

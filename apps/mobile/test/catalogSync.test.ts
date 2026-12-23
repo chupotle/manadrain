@@ -918,4 +918,61 @@ describe('Streaming CatalogSyncService, Skip Semantics & URI Normalization', () 
     expect(syncAfterReboot.status).toBe('up_to_date');
     expect(downloadCalls).toBe(1);
   });
+
+  it('re-downloads an already-matching catalog cleanly to a non-colliding path when force: true is requested', async () => {
+    const v2 = fixtureV2;
+    let downloadCalls = 0;
+
+    const services = initializeAppContext({
+      driver: new BetterSqliteTestDriver(userDbPath),
+      initialCatalogPath: null,
+      catalogDirectory: catalogDir,
+      removeFile: async (p) => {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      },
+      catalogSyncOverrides: {
+        fetchJson: async () => v2.manifest,
+        ensureDirectory: async (dirPath) => {
+          fs.mkdirSync(dirPath, { recursive: true });
+        },
+        downloadToFile: async (_url, destGzPath) => {
+          downloadCalls += 1;
+          fs.writeFileSync(destGzPath, v2.gzBytes);
+        },
+        verifyAndGunzipFile: simulateNativeVerifyAndGunzip,
+        removeFile: async (p) => {
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+        },
+      },
+    });
+
+    const initialInstall = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(initialInstall.status).toBe('updated');
+    expect(downloadCalls).toBe(1);
+    const originalPath = path.join(catalogDir, 'catalog-v2.db');
+    expect(fs.existsSync(originalPath)).toBe(true);
+
+    // Explicit force: true repair writes to non-colliding catalog-v2-{sha8}.db and swaps cleanly
+    const repaired = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: true, manual: true });
+    const repairedPath = path.join(catalogDir, `catalog-v2-${v2.gzSha256.slice(0, 8)}.db`);
+    expect(repaired.status).toBe('updated');
+    if (repaired.status === 'updated') {
+      expect(repaired.filePath).toBe(repairedPath);
+    }
+    expect(downloadCalls).toBe(2);
+    expect(fs.existsSync(repairedPath)).toBe(true);
+    expect(fs.existsSync(originalPath)).toBe(false);
+    expect(services.catalogQueries.findOracleById('orc-v2')?.name).toBe('Streaming Lotus V2');
+
+    // Subsequent non-forced check skips redownload again
+    const recheck = await useSettingsStore
+      .getState()
+      .syncCatalog('https://example.test/manifest.json', { force: false, manual: true });
+    expect(recheck.status).toBe('up_to_date');
+    expect(downloadCalls).toBe(2);
+  });
 });

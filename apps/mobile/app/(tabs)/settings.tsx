@@ -15,6 +15,7 @@ import Constants from 'expo-constants';
 import { useFocusEffect } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Pressable,
   ScrollView,
   Share,
@@ -22,6 +23,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import mobilePkg from '../../package.json';
 import { resolveCatalogManifestUrl } from '../../src/components/common/CatalogSyncBanner';
 import { ManaDrainIcon } from '../../src/components/common/ManaDrainIcon';
 import {
@@ -253,16 +255,18 @@ export default function SettingsScreen() {
     return readCatalogSnapshotStats();
   }, [catalogVersion, catalogAttached, lastCatalogSyncedAt]);
 
-  const handleCheckCatalogUpdate = async () => {
+  const handleCheckCatalogUpdate = async (force = false) => {
     if (isCatalogSyncing) return;
     setSyncFeedback(null);
     const manifestUrl = resolveCatalogManifestUrl();
-    const result = await syncCatalog(manifestUrl, { force: false, manual: true });
+    const result = await syncCatalog(manifestUrl, { force, manual: true });
     refreshCatalogStatus();
 
     if (result.status === 'updated') {
       setSyncFeedback(
-        `Updated offline catalog to v${result.version} (${result.manifest.counts.oracleCards.toLocaleString()} cards).`,
+        force
+          ? `Re-downloaded offline catalog v${result.version} (${result.manifest.counts.oracleCards.toLocaleString()} cards).`
+          : `Updated offline catalog to v${result.version} (${result.manifest.counts.oracleCards.toLocaleString()} cards).`,
       );
     } else if (result.status === 'up_to_date') {
       setSyncFeedback(`Catalog v${result.version} is already up to date.`);
@@ -275,11 +279,28 @@ export default function SettingsScreen() {
     }
   };
 
+  const handleForceRedownloadCatalog = () => {
+    if (isCatalogSyncing) return;
+    Alert.alert(
+      'Re-download Offline Catalog?',
+      'This downloads the full offline database (~38 MB) even if your local copy is already up to date.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Re-download',
+          onPress: () => {
+            void handleCheckCatalogUpdate(true);
+          },
+        },
+      ],
+    );
+  };
+
   const activePresetObj = useMemo(
     () => presets.find((p) => p.id === activePresetId) ?? presets[0] ?? null,
     [presets, activePresetId],
   );
-  const appVersion = Constants.expoConfig?.version ?? '0.4.0';
+  const appVersion = Constants.expoConfig?.version ?? mobilePkg.version;
 
   const statusTone = isCatalogSyncing
     ? { bg: scheme.primaryContainer, fg: scheme.onPrimaryContainer, label: 'Syncing' }
@@ -666,6 +687,7 @@ export default function SettingsScreen() {
           setSyncFeedback('Catalog download cancelled.');
         }}
         onCheckUpdate={() => void handleCheckCatalogUpdate()}
+        onForceRedownload={handleForceRedownloadCatalog}
       />
 
       {/* Diagnostics & Crash Logs */}

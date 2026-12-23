@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import mobilePkg from '../package.json';
 import {
   CARD_IMAGE_REQUEST_HEADERS,
   CARD_IMAGE_USER_AGENT,
@@ -86,10 +87,11 @@ describe('cardImage helpers', () => {
     expect(httpSource?.headers).toEqual(CARD_IMAGE_REQUEST_HEADERS);
     expect(httpSource?.headers).not.toBe(CARD_IMAGE_REQUEST_HEADERS);
 
+    expect(CARD_IMAGE_USER_AGENT).toMatch(/^ManaDrain\/\d+\.\d+\.\d+/);
     expect(buildCardImageSource('http://example.test/card.jpg')).toEqual({
       uri: 'http://example.test/card.jpg',
       headers: {
-        'User-Agent': 'ManaDrain/0.5.1',
+        'User-Agent': `ManaDrain/${mobilePkg.version}`,
         Accept: 'image/*,*/*;q=0.8',
       },
     });
