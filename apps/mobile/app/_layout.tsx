@@ -8,6 +8,7 @@ import {
   CatalogSyncBanner,
   resolveCatalogManifestUrl,
 } from '../src/components/CatalogSyncBanner';
+import { ManaDrainIcon } from '../src/components/ManaDrainIcon';
 import { runRootBackgroundSync } from '../src/services/backgroundSync';
 import {
   hasAppServices,
@@ -79,11 +80,14 @@ export default function RootLayout() {
         <StatusBar style="light" backgroundColor={colors.bg} />
         {bootError ? (
           <View style={styles.center}>
+            <ManaDrainIcon size={56} framed accessibilityLabel="ManaDrain" />
             <Text style={typography.heading}>ManaDrain Initialization Error</Text>
             <Text style={styles.errorText}>{bootError}</Text>
           </View>
         ) : !ready ? (
           <View style={styles.center}>
+            <ManaDrainIcon size={76} animated accessibilityLabel="ManaDrain" />
+            <Text style={typography.title}>ManaDrain</Text>
             <Text style={typography.caption}>Initializing offline catalog...</Text>
           </View>
         ) : (
