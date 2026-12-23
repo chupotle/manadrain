@@ -10,7 +10,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import type { WatchedCommander, WatchlistStatus } from '@manadrain/core';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -27,9 +27,11 @@ import {
   ColorIdentityPips,
   formatCompactCount,
 } from '../../src/components/SignalBadges';
-import type { WatchlistSyncOutcome } from '../../src/services/watchlistSync';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
-import { useWatchlistStore } from '../../src/store/watchlistStore';
+import {
+  useWatchlistStore,
+  type BatchAddCommandersResult,
+} from '../../src/store/watchlistStore';
 import { colors, radius, spacing, typography } from '../../src/theme';
 
 type EffectiveStatus = WatchlistStatus | 'syncing';
@@ -94,6 +96,14 @@ export default function WatchlistScreen() {
   const [builderOpen, setBuilderOpen] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Synchronously read per-commander cached card counts from user.db
   const cardCountsById = useMemo<Record<number, number>>(() => {
@@ -173,13 +183,61 @@ export default function WatchlistScreen() {
     );
   };
 
-  const handleAddedCommander = (outcome: WatchlistSyncOutcome) => {
-    const redirectSuffix = outcome.redirected
-      ? ` (resolved slug: ${outcome.commander.slug})`
-      : '';
-    setStatusBanner(
-      `Preloaded ${outcome.commander.displayName}: ${outcome.cardCount} cards cached offline${redirectSuffix}.`,
-    );
+  const handleAddedBatch = (result: BatchAddCommandersResult) => {
+    const addedCount = result.added.length;
+    if (addedCount === 0) {
+      setStatusBanner('Selected commanders are already in your Watchlist.');
+      return;
+    }
+
+    if (addedCount === 1) {
+      setStatusBanner(
+        `Added ${result.added[0]!.displayName} · preloading EDHREC synergy...`,
+      );
+    } else {
+      setStatusBanner(
+        `Added ${addedCount} commanders · preloading EDHREC synergy...`,
+      );
+    }
+
+    void result.syncPromise.then((outcomes) => {
+      if (!mountedRef.current || outcomes.length === 0) {
+        return;
+      }
+      const succeeded = outcomes.filter(
+        (o) => o.status === 'synced' || o.status === 'not_modified',
+      );
+      const failed = outcomes.filter(
+        (o) => o.status === 'error' || o.status === 'not_found',
+      );
+      const totalCards = succeeded.reduce((sum, o) => sum + o.cardCount, 0);
+
+      if (succeeded.length === 0) {
+        setStatusBanner(null);
+        return;
+      }
+
+      if (outcomes.length === 1 && succeeded.length === 1) {
+        const outcome = succeeded[0]!;
+        const redirectSuffix = outcome.redirected
+          ? ` (resolved slug: ${outcome.commander.slug})`
+          : '';
+        setStatusBanner(
+          `Preloaded ${outcome.commander.displayName}: ${outcome.cardCount} cards cached offline${redirectSuffix}.`,
+        );
+        return;
+      }
+
+      if (failed.length === 0) {
+        setStatusBanner(
+          `Preloaded ${succeeded.length} commanders: ${totalCards} cards cached offline.`,
+        );
+      } else {
+        setStatusBanner(
+          `Preloaded ${succeeded.length} of ${outcomes.length} commanders (${totalCards} cards cached · ${failed.length} failed).`,
+        );
+      }
+    });
   };
 
   const uniqueCachedCardsInRam = Math.max(
@@ -399,11 +457,11 @@ export default function WatchlistScreen() {
         }
       />
 
-      {/* Solo & 2-Commander Pair Builder Modal */}
+      {/* Multi-Select Solo & 2-Commander Pair Builder Modal */}
       <CommanderPairBuilder
         visible={builderOpen}
         onClose={() => setBuilderOpen(false)}
-        onAdded={handleAddedCommander}
+        onAddedBatch={handleAddedBatch}
       />
     </View>
   );
