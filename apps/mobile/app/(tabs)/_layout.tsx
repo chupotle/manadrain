@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import type { BottomTabBarProps } from '@react-navigation/bottom-tabs';
 import { Tabs } from 'expo-router';
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../../src/theme';
 
@@ -30,10 +30,11 @@ function MaterialNavigationBar({
 }: BottomTabBarProps) {
   const { scheme, tokens } = useTheme();
   const insets = useSafeAreaInsets();
-  const bottomPad = Math.max(insets.bottom, tokens.space.sm);
+  const bottomPad = Math.max(insets.bottom, tokens.space.md);
 
   return (
     <View
+      accessibilityRole="tablist"
       style={[
         styles.navBar,
         {
@@ -59,8 +60,6 @@ function MaterialNavigationBar({
             : typeof options?.title === 'string'
               ? options.title
               : meta.label;
-        const isScan = routeKey === 'scan';
-
         const onPress = () => {
           const event = navigation.emit({
             type: 'tabPress',
@@ -79,13 +78,9 @@ function MaterialNavigationBar({
           });
         };
 
-        const iconColor = isScan
-          ? isFocused
-            ? scheme.onPrimary
-            : scheme.onPrimaryContainer
-          : isFocused
-            ? scheme.onPrimaryContainer
-            : scheme.onSurfaceVariant;
+        const iconColor = isFocused
+          ? scheme.onPrimaryContainer
+          : scheme.onSurfaceVariant;
 
         const labelColor = isFocused
           ? scheme.onSurface
@@ -94,28 +89,30 @@ function MaterialNavigationBar({
         return (
           <Pressable
             key={route.key}
-            accessibilityRole="button"
-            accessibilityState={isFocused ? { selected: true } : {}}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: isFocused }}
             accessibilityLabel={options?.tabBarAccessibilityLabel ?? label}
             onPress={onPress}
             onLongPress={onLongPress}
-            android_ripple={{ color: scheme.ripple, borderless: true }}
-            style={styles.tabItem}
+            android_ripple={{ color: scheme.ripple, borderless: true, radius: 36 }}
+            style={({ pressed }) => [
+              styles.tabItem,
+              Platform.OS === 'ios' && pressed && styles.tabItemPressed,
+            ]}
           >
-            <View
-              style={[
-                styles.indicatorPill,
-                isScan && {
-                  backgroundColor: isFocused
-                    ? scheme.primary
-                    : scheme.primaryContainer,
-                },
-                !isScan &&
-                  isFocused && {
-                    backgroundColor: scheme.primaryContainer,
-                  },
-              ]}
-            >
+            {/* Conditionally mount a non-collapsible pill backdrop so RN 0.79
+                Android Fabric never flattens/recreates a view missing borderRadius. */}
+            <View style={styles.indicatorSlot}>
+              {isFocused ? (
+                <View
+                  collapsable={false}
+                  pointerEvents="none"
+                  style={[
+                    styles.activeIndicator,
+                    { backgroundColor: scheme.primaryContainer },
+                  ]}
+                />
+              ) : null}
               <Ionicons
                 name={isFocused ? meta.active : meta.inactive}
                 size={22}
@@ -181,9 +178,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-around',
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 10,
+    paddingTop: 12,
     paddingHorizontal: 4,
     minHeight: 72,
+    overflow: 'hidden',
   },
   tabItem: {
     flex: 1,
@@ -192,11 +190,18 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 4,
   },
-  indicatorPill: {
+  tabItemPressed: {
+    opacity: 0.72,
+  },
+  indicatorSlot: {
     width: 64,
     height: 32,
-    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  activeIndicator: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 16,
+    overflow: 'hidden',
   },
 });
