@@ -98,7 +98,6 @@ describe('scanSessionStore & collectionStore end-to-end', () => {
           value_tier_3: 4,
           staple: 5,
           commander: 6,
-          combo: 7,
         },
         audioBackend: {
           createPlayer: (src) => {
@@ -109,7 +108,6 @@ describe('scanSessionStore & collectionStore end-to-end', () => {
               4: 'value_tier_3',
               5: 'staple',
               6: 'commander',
-              7: 'combo',
             };
             const cue = map[Number(src)]!;
             return {
@@ -144,23 +142,23 @@ describe('scanSessionStore & collectionStore end-to-end', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('runs scan -> multi-signal Combo Hit -> +1 duplicate -> CYCLE_FINISH split & re-eval -> commit Sell & discard Bulk', () => {
+  it('runs scan -> multi-signal hit (value sound priority) -> +1 duplicate -> CYCLE_FINISH split & re-eval -> commit Sell & discard Bulk', () => {
     const scanStore = useScanSessionStore.getState();
     const session = scanStore.startSession();
     expect(session.provider).toBe('tcgplayer');
 
-    // 1. Scan Rhystic Study: $35 TCG + EDH #12 (32%) + Yuriko 60% (+18%) => Combo Hit in Sell bucket!
+    // 1. Scan Rhystic Study: $35 TCG + EDH #12 (32%) + Yuriko 60% (+18%) => Sell bucket, plays value_tier_3!
     const rhystic = useScanSessionStore.getState().scanCard({
       scryfallId: 'sf-rhystic-wot',
     });
     expect(rhystic).not.toBeNull();
     expect(rhystic!.triageBucket).toBe('sell');
     expect(rhystic!.evaluation.isComboHit).toBe(true);
-    expect(rhystic!.evaluation.audioCue).toBe('combo');
+    expect(rhystic!.evaluation.audioCue).toBe('value_tier_3');
     expect(rhystic!.evaluation.badges.some((b) => b.kind === 'price')).toBe(true);
     expect(rhystic!.evaluation.badges.some((b) => b.kind === 'edhrec')).toBe(true);
     expect(rhystic!.evaluation.badges.some((b) => b.kind === 'commander')).toBe(true);
-    expect(playedAudio.at(-1)).toBe('combo');
+    expect(playedAudio.at(-1)).toBe('value_tier_3');
 
     // 2. Scan Ingenious Infiltrator ($0.35 nonfoil, +44% Yuriko synergy) => Commander Pulls bucket!
     const infiltrator = useScanSessionStore.getState().scanCard({

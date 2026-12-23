@@ -17,12 +17,14 @@ const BULK_CUTOFF_PRESETS_CENTS = [50, 100, 200, 500] as const;
 export interface ScannerControlsSectionProps {
   quickMode: boolean;
   soundEnabled: boolean;
+  bulkSoundEnabled: boolean;
   hapticsEnabled: boolean;
   excludeBulkFromTotal: boolean;
   bulkCutoffCents: number;
   activeCurrency: Currency;
   onToggleQuickMode: (value: boolean) => void;
   onToggleSound: (value: boolean) => void;
+  onToggleBulkSound: (value: boolean) => void;
   onToggleHaptics: (value: boolean) => void;
   onToggleExcludeBulk: (value: boolean) => void;
   onChangeBulkCutoffCents: (cents: number) => void;
@@ -31,12 +33,14 @@ export interface ScannerControlsSectionProps {
 export function ScannerControlsSection({
   quickMode,
   soundEnabled,
+  bulkSoundEnabled,
   hapticsEnabled,
   excludeBulkFromTotal,
   bulkCutoffCents,
   activeCurrency,
   onToggleQuickMode,
   onToggleSound,
+  onToggleBulkSound,
   onToggleHaptics,
   onToggleExcludeBulk,
   onChangeBulkCutoffCents,
@@ -105,7 +109,7 @@ export function ScannerControlsSection({
               Eyes-Free Audio Chimes
             </Text>
             <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
-              Distinct pitched chimes for value tiers, staples, commanders &amp; combos.
+              Distinct warm chimes for value tiers, staples &amp; commanders.
             </Text>
           </View>
           <Switch
@@ -116,6 +120,29 @@ export function ScannerControlsSection({
               true: scheme.primaryContainer,
             }}
             thumbColor={soundEnabled ? scheme.primary : scheme.onSurfaceVariant}
+          />
+        </View>
+
+        <View style={[shared.insetDivider, { backgroundColor: scheme.outlineVariant }]} />
+
+        <View style={[shared.listRow, !soundEnabled && { opacity: 0.5 }]}>
+          <View style={shared.listRowText}>
+            <Text style={[tokens.typeScale.bodyLarge, { color: scheme.onSurface }]}>
+              Low-Value / Bulk Scan Sound
+            </Text>
+            <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+              Play a soft tap on bulk cards so you know each card registered.
+            </Text>
+          </View>
+          <Switch
+            value={bulkSoundEnabled}
+            disabled={!soundEnabled}
+            onValueChange={onToggleBulkSound}
+            trackColor={{
+              false: scheme.surfaceContainerHighest,
+              true: scheme.primaryContainer,
+            }}
+            thumbColor={bulkSoundEnabled ? scheme.primary : scheme.onSurfaceVariant}
           />
         </View>
 

@@ -76,8 +76,6 @@ export function getDefaultHapticForAudioCue(audioCue: AudioCueType): HapticCueTy
       return 'double_light';
     case 'commander':
       return 'double_heavy';
-    case 'combo':
-      return 'triple_pulse';
   }
 }
 
@@ -476,38 +474,32 @@ export function evaluateCardFlags(
     (hasEdhrecSignal ? 1 : 0);
   const isComboHit = highPrioritySignalCount >= 2;
 
-  if (isComboHit) {
-    badges.unshift({
-      kind: 'combo',
-      label: 'Combo Hit',
-      priority: 120,
-      tone: 'gold',
-    });
-  }
-
-  // Resolve Audio & Haptic Cues
+  // Resolve Audio & Haptic Cues (priority: Value -> Commander -> Staple -> Bulk)
   let audioCue: AudioCueType;
   let hapticCue: HapticCueType;
 
-  if (isComboHit) {
-    audioCue = 'combo';
-    hapticCue = 'triple_pulse';
-  } else if (!winningRule) {
-    audioCue = 'bulk';
-    hapticCue = 'none';
-  } else if (winningRule.bucket === 'sell') {
-    // Use the highest matching price tier when available
+  if (hasPriceSignal) {
     const effectiveTier =
       resolvePriceTier(primaryPriceCents, preset.priceTiers) ??
       resolvePriceTier(activeBuylistCents, preset.priceTiers);
-    audioCue = effectiveTier?.audioCue ?? winningRule.audioCue;
+    audioCue = effectiveTier?.audioCue ?? sellRuleMatched?.audioCue ?? 'value_tier_1';
     hapticCue =
       effectiveTier?.hapticCue ??
-      winningRule.hapticCue ??
+      sellRuleMatched?.hapticCue ??
       getDefaultHapticForAudioCue(audioCue);
-  } else {
+  } else if (hasCommanderSignal) {
+    const cmdrRule = matchedRules.find((r) => r.bucket === 'commander') ?? null;
+    audioCue = cmdrRule?.audioCue ?? 'commander';
+    hapticCue = cmdrRule?.hapticCue ?? getDefaultHapticForAudioCue(audioCue);
+  } else if (winningRule) {
     audioCue = winningRule.audioCue;
     hapticCue = winningRule.hapticCue ?? getDefaultHapticForAudioCue(audioCue);
+  } else if (hasEdhrecSignal) {
+    audioCue = 'staple';
+    hapticCue = getDefaultHapticForAudioCue('staple');
+  } else {
+    audioCue = 'bulk';
+    hapticCue = 'none';
   }
 
   return {

@@ -79,6 +79,7 @@ export default function SettingsScreen() {
   const presets = useSettingsStore((s) => s.presets);
   const quickMode = useSettingsStore((s) => s.quickMode);
   const soundEnabled = useSettingsStore((s) => s.soundEnabled);
+  const bulkSoundEnabled = useSettingsStore((s) => s.bulkSoundEnabled);
   const hapticsEnabled = useSettingsStore((s) => s.hapticsEnabled);
   const excludeBulkFromTotal = useSettingsStore((s) => s.excludeBulkFromTotal);
   const bulkCutoffCents = useSettingsStore((s) => s.bulkCutoffCents);
@@ -99,6 +100,7 @@ export default function SettingsScreen() {
   const setActivePreset = useSettingsStore((s) => s.setActivePreset);
   const setQuickMode = useSettingsStore((s) => s.setQuickMode);
   const setSoundEnabled = useSettingsStore((s) => s.setSoundEnabled);
+  const setBulkSoundEnabled = useSettingsStore((s) => s.setBulkSoundEnabled);
   const setHapticsEnabled = useSettingsStore((s) => s.setHapticsEnabled);
   const setExcludeBulkFromTotal = useSettingsStore((s) => s.setExcludeBulkFromTotal);
   const setBulkCutoffCents = useSettingsStore((s) => s.setBulkCutoffCents);
@@ -632,12 +634,14 @@ export default function SettingsScreen() {
       <ScannerControlsSection
         quickMode={quickMode}
         soundEnabled={soundEnabled}
+        bulkSoundEnabled={bulkSoundEnabled}
         hapticsEnabled={hapticsEnabled}
         excludeBulkFromTotal={excludeBulkFromTotal}
         bulkCutoffCents={bulkCutoffCents}
         activeCurrency={activeCurrency}
         onToggleQuickMode={setQuickMode}
         onToggleSound={setSoundEnabled}
+        onToggleBulkSound={setBulkSoundEnabled}
         onToggleHaptics={setHapticsEnabled}
         onToggleExcludeBulk={setExcludeBulkFromTotal}
         onChangeBulkCutoffCents={setBulkCutoffCents}

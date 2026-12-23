@@ -447,7 +447,6 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
           value_tier_3: 4,
           staple: 5,
           commander: 6,
-          combo: 7,
         },
         audioBackend: {
           createPlayer: (src) => {
@@ -458,7 +457,6 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
               4: 'value_tier_3',
               5: 'staple',
               6: 'commander',
-              7: 'combo',
             };
             const cue = map[Number(src)]!;
             return {
@@ -514,7 +512,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     });
   }
 
-  it('resolves noisy OCR ("Rhystlc 5tudy" + "R 0183 MKM · EN") against real SQLite and triggers Combo Hit flagging', () => {
+  it('resolves noisy OCR ("Rhystlc 5tudy" + "R 0183 MKM · EN") against real SQLite and plays value_tier_3', () => {
     const pipeline = createBoundPipeline();
 
     // Frame 1: noisy OCR title (`Rhystlc 5tudy`) with collector strip `R 0183 MKM · EN`
@@ -553,7 +551,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(f2.scannedItem!.evaluation.topCommanderHit?.commanderSlug).toBe(
       'yuriko-the-tigers-shadow',
     );
-    expect(playedAudio).toContain('combo');
+    expect(playedAudio).toContain('value_tier_3');
   });
 
   it('achieves 3-frame foil glare consensus via MultiFrameVoter when frame 1 is unreadable glare', () => {

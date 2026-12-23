@@ -200,7 +200,6 @@ describe('Offline/Live Lookup Mode & Automatic Scryfall Fallback', () => {
           value_tier_3: 4,
           staple: 5,
           commander: 6,
-          combo: 7,
         },
         audioBackend: {
           createPlayer: (src) => {
@@ -211,7 +210,6 @@ describe('Offline/Live Lookup Mode & Automatic Scryfall Fallback', () => {
               4: 'value_tier_3',
               5: 'staple',
               6: 'commander',
-              7: 'combo',
             };
             const cue = map[Number(src)]!;
             return {
@@ -331,7 +329,7 @@ describe('Offline/Live Lookup Mode & Automatic Scryfall Fallback', () => {
     expect(playedAudio[0]).toBe('commander');
 
     // 2. Increment qty to 2, then toggle Finish to Foil -> splits 1 nonfoil + 1 foil,
-    //    re-evaluates live Scryfall usd_foil ($8.50) + Commander hit => COMBO HIT in `sell` bucket!
+    //    re-evaluates live Scryfall usd_foil ($8.50) + Commander hit => `sell` bucket, plays value_tier_2!
     useScanSessionStore.getState().incrementQuantity(scanned!.key, 1);
     const foilItem = useScanSessionStore.getState().cycleFinish(scanned!.key);
     expect(foilItem).not.toBeNull();
@@ -340,7 +338,7 @@ describe('Offline/Live Lookup Mode & Automatic Scryfall Fallback', () => {
     expect(foilItem!.priceCents).toBe(850);
     expect(foilItem!.triageBucket).toBe('sell');
     expect(foilItem!.evaluation.isComboHit).toBe(true);
-    expect(foilItem!.evaluation.audioCue).toBe('combo');
+    expect(foilItem!.evaluation.audioCue).toBe('value_tier_2');
     expect(useScanSessionStore.getState().machine.clearDedupLatch).toBe(false);
 
     // Remaining nonfoil row still has qty 1

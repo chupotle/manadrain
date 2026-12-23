@@ -31,6 +31,7 @@ export interface HapticsBackend {
 
 export interface PlayCueOptions {
   soundEnabled?: boolean;
+  bulkSoundEnabled?: boolean;
   hapticsEnabled?: boolean;
 }
 
@@ -43,7 +44,7 @@ export interface AudioHapticsServiceOptions {
 
 /**
  * Returns the default bundled `.wav` scanner cue sources using static `require()`
- * calls so Metro bundles all 7 assets into Android/iOS builds, while safely
+ * calls so Metro bundles all 6 assets into Android/iOS builds, while safely
  * returning an empty map under Node/Vitest where `.wav` requires are unavailable.
  */
 export function getDefaultAudioCueSources(): AudioCueSourceMap {
@@ -81,12 +82,6 @@ export function getDefaultAudioCueSources(): AudioCueSourceMap {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     sources.commander = require('../../assets/sounds/commander.wav') as number | string;
-  } catch {
-    // Unavailable outside Metro/React Native bundler
-  }
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    sources.combo = require('../../assets/sounds/combo.wav') as number | string;
   } catch {
     // Unavailable outside Metro/React Native bundler
   }
@@ -278,7 +273,10 @@ export class AudioHapticsService {
     options: PlayCueOptions = {},
   ): Promise<void> {
     const tasks: Array<Promise<void>> = [];
-    if (options.soundEnabled !== false) {
+    const shouldPlaySound =
+      options.soundEnabled !== false &&
+      !(audioCue === 'bulk' && options.bulkSoundEnabled === false);
+    if (shouldPlaySound) {
       tasks.push(this.playAudioCue(audioCue));
     }
     if (options.hapticsEnabled !== false && hapticCue !== 'none') {

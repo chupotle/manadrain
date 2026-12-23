@@ -24,7 +24,6 @@ const ALL_AUDIO_CUES: AudioCueType[] = [
   'value_tier_3',
   'staple',
   'commander',
-  'combo',
 ];
 
 describe('AudioHapticsService & bundled WAV sound cues', () => {
@@ -32,8 +31,9 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
     resetAppContext();
   });
 
-  it('ships all 7 valid 44.1 kHz 16-bit mono PCM .wav cue assets', () => {
+  it('ships all 6 valid 44.1 kHz 16-bit mono PCM .wav cue assets (and removes combo.wav)', () => {
     const soundsDir = path.resolve(__dirname, '../assets/sounds');
+    expect(fs.existsSync(path.join(soundsDir, 'combo.wav'))).toBe(false);
 
     for (const cue of ALL_AUDIO_CUES) {
       const filePath = path.join(soundsDir, `${cue}.wav`);
@@ -50,6 +50,7 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
       const bitsPerSample = buf.readUInt16LE(34);
       const dataChunkId = buf.toString('ascii', 36, 40);
       const dataBytes = buf.readUInt32LE(40);
+      const durationMs = (dataBytes / 2 / sampleRate) * 1000;
 
       expect(audioFormat).toBe(1); // PCM
       expect(numChannels).toBe(1); // mono
@@ -66,6 +67,17 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
       }
       expect(maxAbs).toBeGreaterThan(2_000);
       expect(maxAbs).toBeLessThan(32_767);
+
+      if (cue === 'bulk') {
+        expect(maxAbs).toBeGreaterThanOrEqual(15_000);
+        expect(durationMs).toBeGreaterThanOrEqual(95);
+        expect(durationMs).toBeLessThanOrEqual(110);
+      }
+      if (cue === 'staple') {
+        expect(maxAbs).toBeGreaterThanOrEqual(22_000);
+        expect(durationMs).toBeGreaterThanOrEqual(270);
+        expect(durationMs).toBeLessThanOrEqual(290);
+      }
     }
   });
 
@@ -73,7 +85,7 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
     expect(() => getDefaultAudioCueSources()).not.toThrow();
   });
 
-  it('preloads all 7 cues, configures audio mode, and awaits seekTo(0) before play() on repeated scans', async () => {
+  it('preloads all 6 cues, configures audio mode, and awaits seekTo(0) before play() on repeated scans', async () => {
     const events: string[] = [];
     const configureAudioMode = vi.fn(async () => {
       events.push('configureAudioMode');
@@ -86,7 +98,6 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
       value_tier_3: 4,
       staple: 5,
       commander: 6,
-      combo: 7,
     };
 
     const cueById = new Map<number, AudioCueType>(
@@ -140,7 +151,7 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
 
     service.dispose();
     expect(service.isPreloaded()).toBe(false);
-    expect(removed).toHaveLength(7);
+    expect(removed).toHaveLength(6);
   });
 
   it('skips haptics when hapticsEnabled is false while still playing audio cues', async () => {
@@ -148,11 +159,11 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
     const playedHaptics: HapticImpactKind[] = [];
 
     const service = new AudioHapticsService({
-      sources: { value_tier_2: 1, combo: 2 },
+      sources: { value_tier_2: 1, value_tier_3: 2 },
       audioBackend: {
         createPlayer: (src) => ({
           play: () => {
-            playedAudio.push(src === 1 ? 'value_tier_2' : 'combo');
+            playedAudio.push(src === 1 ? 'value_tier_2' : 'value_tier_3');
           },
         }),
       },
@@ -173,7 +184,7 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
     expect(playedHaptics).toEqual([]);
 
     // Muting sound skips audio too
-    await service.triggerCue('combo', 'triple_pulse', {
+    await service.triggerCue('value_tier_3', 'triple_pulse', {
       soundEnabled: false,
       hapticsEnabled: false,
     });
@@ -181,15 +192,58 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
     expect(playedHaptics).toEqual([]);
 
     // Explicitly enabling haptics still works if user turns it on
-    await service.triggerCue('combo', 'heavy', {
+    await service.triggerCue('value_tier_3', 'heavy', {
       soundEnabled: true,
       hapticsEnabled: true,
     });
-    expect(playedAudio).toEqual(['value_tier_2', 'combo']);
+    expect(playedAudio).toEqual(['value_tier_2', 'value_tier_3']);
     expect(playedHaptics).toEqual(['heavy']);
   });
 
-  it('defaults settingsStore to soundEnabled=true and hapticsEnabled=false and skips haptics on scan', () => {
+  it('suppresses only bulk audio when bulkSoundEnabled is false', async () => {
+    const playedAudio: AudioCueType[] = [];
+    const cueMap: Record<number, AudioCueType> = {
+      1: 'bulk',
+      2: 'value_tier_1',
+      3: 'staple',
+      4: 'commander',
+    };
+
+    const service = new AudioHapticsService({
+      sources: {
+        bulk: 1,
+        value_tier_1: 2,
+        staple: 3,
+        commander: 4,
+      },
+      audioBackend: {
+        createPlayer: (src) => ({
+          play: () => {
+            playedAudio.push(cueMap[Number(src)]!);
+          },
+        }),
+      },
+      sleepMs: async () => undefined,
+    });
+
+    await service.triggerCue('bulk', 'none', { soundEnabled: true, bulkSoundEnabled: false });
+    await service.triggerCue('value_tier_1', 'heavy', {
+      soundEnabled: true,
+      bulkSoundEnabled: false,
+    });
+    await service.triggerCue('staple', 'double_light', {
+      soundEnabled: true,
+      bulkSoundEnabled: false,
+    });
+    await service.triggerCue('commander', 'double_heavy', {
+      soundEnabled: true,
+      bulkSoundEnabled: false,
+    });
+
+    expect(playedAudio).toEqual(['value_tier_1', 'staple', 'commander']);
+  });
+
+  it('defaults soundEnabled=true, bulkSoundEnabled=true, hapticsEnabled=false and persists bulk toggle across hydrate', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manadrain-audio-defaults-'));
     try {
       const userDbPath = path.join(tmpDir, 'user.db');
@@ -212,7 +266,6 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
             value_tier_3: 4,
             staple: 5,
             commander: 6,
-            combo: 7,
           },
           audioBackend: {
             createPlayer: (src) => {
@@ -223,7 +276,6 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
                 4: 'value_tier_3',
                 5: 'staple',
                 6: 'commander',
-                7: 'combo',
               };
               const cue = map[Number(src)]!;
               return {
@@ -244,16 +296,38 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
 
       const settings = useSettingsStore.getState();
       expect(settings.soundEnabled).toBe(true);
+      expect(settings.bulkSoundEnabled).toBe(true);
       expect(settings.hapticsEnabled).toBe(false);
 
-      // Scan a high-value card (Rhystic Study $35) -> audio fires, haptics stay silent
+      // Scan a high-value card (Rhystic Study $35) -> audio fires value_tier_3, haptics stay silent
       useScanSessionStore.getState().startSession();
-      const item = useScanSessionStore.getState().scanCard({
+      const rhystic = useScanSessionStore.getState().scanCard({
         scryfallId: 'sf-rhystic-wot',
       });
-      expect(item).not.toBeNull();
-      expect(playedAudio.length).toBe(1);
+      expect(rhystic).not.toBeNull();
+      expect(playedAudio).toEqual(['value_tier_3']);
       expect(playedHaptics).toEqual([]);
+
+      // Scan a bulk card with bulkSoundEnabled=true -> bulk fires
+      const bulk1 = useScanSessionStore.getState().scanCard({
+        scryfallId: 'sf-bulk-mkm',
+      });
+      expect(bulk1).not.toBeNull();
+      expect(playedAudio).toEqual(['value_tier_3', 'bulk']);
+
+      // Disable bulk sound -> persists across hydrate(), skips bulk audio, keeps value audio
+      useSettingsStore.getState().setBulkSoundEnabled(false);
+      useSettingsStore.getState().hydrate();
+      expect(useSettingsStore.getState().bulkSoundEnabled).toBe(false);
+
+      playedAudio.length = 0;
+      useScanSessionStore.getState().scanCard({
+        scryfallId: 'sf-bulk-mkm',
+      });
+      useScanSessionStore.getState().scanCard({
+        scryfallId: 'sf-rhystic-wot',
+      });
+      expect(playedAudio).toEqual(['value_tier_3']);
     } finally {
       resetAppContext();
       fs.rmSync(tmpDir, { recursive: true, force: true });
