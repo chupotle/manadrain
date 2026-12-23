@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/chupotle/manadrain/compare/v0.3.0...v0.4.0) (2026-12-23)
+
+
+### Features
+
+* 256-bit YCbCr perceptual art-hash scanner + hybrid pipeline & collector-refinement fix ([#25](https://github.com/chupotle/manadrain/issues/25)) ([c4b9558](https://github.com/chupotle/manadrain/commit/c4b955838186605941ca343d27abfaac291b624a))
+
+
+### Performance Improvements
+
+* **mobile:** decouple fast title-first OCR from collector refinement and tune 24fps frame gating ([#23](https://github.com/chupotle/manadrain/issues/23)) ([1bd56db](https://github.com/chupotle/manadrain/commit/1bd56db4a825dad5d6092c4aa3b9306fdbe143d0))
+
 ## [0.3.0](https://github.com/chupotle/manadrain/compare/v0.2.3...v0.3.0) (2026-12-23)
 
 
