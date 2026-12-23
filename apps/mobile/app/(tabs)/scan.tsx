@@ -497,6 +497,7 @@ export default function ScanScreen() {
             outcome.hashDurationMs !== undefined
               ? Math.round(outcome.hashDurationMs * 100) / 100
               : null,
+          artHashDebug: outcome.artHashDebug ?? null,
           pipelineMs: outcome.elapsedMs,
         });
         triggerBorderFlash(outcome.scannedItem.triageBucket);

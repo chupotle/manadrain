@@ -297,6 +297,47 @@ describe('parseCollectorStrip', () => {
     expect(warleadersCall!.language).toBe('en');
     expect(warleadersCall!.confidence).toBeGreaterThanOrEqual(0.95);
   });
+
+  it('parses Seasoned Cryomancer FRA #0324 collector strip and OCR kerning/delimiter variants cleanly', () => {
+    const withArtist = parseCollectorStrip('M 0324\nFRA · EN CHRIS RALLIS');
+    expect(withArtist).not.toBeNull();
+    expect(withArtist!.setCode).toBe('fra');
+    expect(withArtist!.collectorNumber).toBe('0324');
+    expect(withArtist!.collectorNorm).toBe('324');
+    expect(withArtist!.rarityCode).toBe('M');
+    expect(withArtist!.rarity).toBe('mythic');
+    expect(withArtist!.language).toBe('en');
+
+    const withDotArtist = parseCollectorStrip('M 0324\nFRA · EN · CHRIS RALLIS');
+    expect(withDotArtist?.setCode).toBe('fra');
+    expect(withDotArtist?.collectorNorm).toBe('324');
+    expect(withDotArtist?.rarityCode).toBe('M');
+
+    const fused = parseCollectorStrip('M0324\nFRA • EN');
+    expect(fused?.setCode).toBe('fra');
+    expect(fused?.collectorNorm).toBe('324');
+    expect(fused?.rarityCode).toBe('M');
+
+    const fusedAlone = parseCollectorStrip('M0324');
+    expect(fusedAlone?.collectorNorm).toBe('324');
+    expect(fusedAlone?.rarityCode).toBe('M');
+
+    const spacedAlone = parseCollectorStrip('M 0324');
+    expect(spacedAlone?.collectorNorm).toBe('324');
+    expect(spacedAlone?.rarityCode).toBe('M');
+
+    const paddedAlone = parseCollectorStrip('0324');
+    expect(paddedAlone?.collectorNorm).toBe('324');
+
+    expect(parseCollectorStrip('FRA • EN')?.setCode).toBe('fra');
+    expect(parseCollectorStrip('FRA - EN')?.setCode).toBe('fra');
+    expect(parseCollectorStrip('FRA · EN')?.setCode).toBe('fra');
+
+    // Ensure set codes starting with a rarity letter (e.g. M21) are NOT misparsed as fused collector numbers
+    const m21 = parseCollectorStrip('M21 · EN');
+    expect(m21?.setCode).toBe('m21');
+    expect(m21?.collectorNorm).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------

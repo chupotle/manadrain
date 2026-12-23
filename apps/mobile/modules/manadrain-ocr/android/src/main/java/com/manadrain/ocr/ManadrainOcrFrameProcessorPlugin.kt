@@ -90,6 +90,9 @@ class ManadrainOcrFrameProcessorPlugin(
     private val COLLECTOR_RARITY_NUM_RE = Regex(
       "(?:^|[\\s·•\\-|])([CURMPLSBT])\\s+([O0-9]{2,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])"
     )
+    private val COLLECTOR_FUSED_RARITY_NUM_RE = Regex(
+      "(?:^|[\\s·•\\-|])([CURMPLSBT])([O0]\\d{2,3}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])"
+    )
     private val COLLECTOR_LEADING_RARITY_NUM_RE = Regex(
       "^([CURMPLSBT])\\s+(\\d{1,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])"
     )
@@ -196,7 +199,8 @@ class ManadrainOcrFrameProcessorPlugin(
     val bottomConfidence: Double,
     val candidateLines: List<String>,
     val stats: YPlaneStats,
-    val ocrDurationMs: Double
+    val ocrDurationMs: Double,
+    val artHashDebug: ArtHashDebugInfo? = null
   )
 
   override fun callback(frame: Frame, params: Map<String, Any>?): Any {
@@ -228,7 +232,8 @@ class ManadrainOcrFrameProcessorPlugin(
         ocrSkipped = false,
         asyncResult = true,
         startNs = startNs,
-        ocrDurationMs = ready.ocrDurationMs
+        ocrDurationMs = ready.ocrDurationMs,
+        artHashDebug = ready.artHashDebug
       )
     }
 
@@ -359,9 +364,10 @@ class ManadrainOcrFrameProcessorPlugin(
           stats.glareRatio <= maxGlareRatio)
 
     val collectorOnlyPass =
-      isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+      pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
     // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    var frameArtHashDebug: ArtHashDebugInfo? = null
     if (
       ArtHashIndex.isLoaded() &&
       runOcr &&
@@ -410,6 +416,8 @@ class ManadrainOcrFrameProcessorPlugin(
           startNs = startNs,
           artMatch = artMatch
         )
+      } else {
+        frameArtHashDebug = ArtHashIndex.getLastDebugInfo()
       }
     }
 
@@ -428,6 +436,18 @@ class ManadrainOcrFrameProcessorPlugin(
           var collectorNormalBitmap: Bitmap? = null
           var launchedAsync = false
           try {
+            val detectedCardRect = ArtHashIndex.detectCardBoundsOnLightBg(
+              yBuffer = yBuffer,
+              srcWidth = srcWidth,
+              srcHeight = srcHeight,
+              yRowStride = rowStride,
+              yPixelStride = pixelStride,
+              rotationDegrees = rotationDegrees,
+              uprightWidth = uprightWidth,
+              uprightHeight = uprightHeight
+            )
+            val collectorRoi = resolveCollectorRoi(detectedCardRect, uprightWidth, uprightHeight)
+
             collectorBitmap = cropUprightGrayscaleBitmap(
               yBuffer = yBuffer,
               srcWidth = srcWidth,
@@ -437,7 +457,7 @@ class ManadrainOcrFrameProcessorPlugin(
               rotationDegrees = rotationDegrees,
               uprightWidth = uprightWidth,
               uprightHeight = uprightHeight,
-              roi = LOWER_COLLECTOR_OCR_RECT,
+              roi = collectorRoi,
               maxTargetWidth = 640,
               enhanceContrast = enhanceContrast,
               forceInvert = true,
@@ -457,7 +477,7 @@ class ManadrainOcrFrameProcessorPlugin(
               rotationDegrees = rotationDegrees,
               uprightWidth = uprightWidth,
               uprightHeight = uprightHeight,
-              roi = LOWER_COLLECTOR_OCR_RECT,
+              roi = collectorRoi,
               maxTargetWidth = 640,
               enhanceContrast = enhanceContrast,
               forceInvert = false,
@@ -617,6 +637,7 @@ class ManadrainOcrFrameProcessorPlugin(
               val capturedLowerBmp = lowerFallbackBitmap
               val capturedStats = stats
               val capturedEnhance = enhanceContrast
+              val capturedArtHashDebug = frameArtHashDebug
               val titleTask = recognizer.process(InputImage.fromBitmap(tBmp, 0))
 
               titleTask.addOnCompleteListener(ocrExecutor) { completedTitleTask ->
@@ -638,7 +659,8 @@ class ManadrainOcrFrameProcessorPlugin(
                         bottomConfidence = collectorFromTitle.confidence,
                         candidateLines = titleRes.candidateLines,
                         stats = capturedStats,
-                        ocrDurationMs = ocrDurationMs
+                        ocrDurationMs = ocrDurationMs,
+                        artHashDebug = capturedArtHashDebug
                       )
                     )
                   } else {
@@ -721,7 +743,8 @@ class ManadrainOcrFrameProcessorPlugin(
                               bottomConfidence = finalCollector.confidence,
                               candidateLines = mergedCandidates,
                               stats = capturedStats,
-                              ocrDurationMs = ocrDurationMs
+                              ocrDurationMs = ocrDurationMs,
+                              artHashDebug = capturedArtHashDebug
                             )
                           )
                         } catch (_: Throwable) {
@@ -747,7 +770,8 @@ class ManadrainOcrFrameProcessorPlugin(
                           bottomConfidence = collectorFromTitle.confidence,
                           candidateLines = titleRes.candidateLines,
                           stats = capturedStats,
-                          ocrDurationMs = ocrDurationMs
+                          ocrDurationMs = ocrDurationMs,
+                          artHashDebug = capturedArtHashDebug
                         )
                       )
                     }
@@ -941,7 +965,7 @@ class ManadrainOcrFrameProcessorPlugin(
       }
     }
 
-    val rarityNumMatch = COLLECTOR_RARITY_NUM_RE.find(trimmed)
+    val rarityNumMatch = COLLECTOR_RARITY_NUM_RE.find(trimmed) ?: COLLECTOR_FUSED_RARITY_NUM_RE.find(trimmed)
     if (rarityNumMatch != null) {
       val num = rarityNumMatch.groupValues[2]
       if (num.any { it.isDigit() } && (!isLikelyCopyrightYear(num) || num.startsWith("0"))) {
@@ -1507,8 +1531,38 @@ class ManadrainOcrFrameProcessorPlugin(
   }
 
   /**
+   * Computes a tight card-relative bottom-left collector crop when a valid MTG card rectangle
+   * was detected on a light background (e.g. white card-slinger chute), falling back seamlessly
+   * to the wide `LOWER_COLLECTOR_OCR_RECT` on dark playmats or invalid bounds.
+   */
+  private fun resolveCollectorRoi(
+    cardRect: ArtHashCardRect?,
+    uprightWidth: Int,
+    uprightHeight: Int
+  ): NormalizedRect {
+    if (cardRect == null || cardRect.width < 0.25 || cardRect.height < 0.22) {
+      return LOWER_COLLECTOR_OCR_RECT
+    }
+    val physAspect =
+      (cardRect.width * uprightWidth.toDouble()) / max(1.0, cardRect.height * uprightHeight.toDouble())
+    if (physAspect < 0.55 || physAspect > 0.88) {
+      return LOWER_COLLECTOR_OCR_RECT
+    }
+    val left = max(0.0, cardRect.x - cardRect.width * 0.02)
+    val right = min(1.0, cardRect.x + cardRect.width * 0.65)
+    val top = max(0.0, cardRect.y + cardRect.height * 0.80)
+    val bottom = min(1.0, cardRect.y + cardRect.height * 1.02)
+    val w = right - left
+    val h = bottom - top
+    if (w < 0.05 || h < 0.03) {
+      return LOWER_COLLECTOR_OCR_RECT
+    }
+    return NormalizedRect(left, top, w, h)
+  }
+
+  /**
    * Crops a single upright ROI directly from the Y-plane into a compact grayscale `Bitmap`
-   * with optional up-to-2x bilinear upscale, optional forced polarity inversion (`255 - v`),
+   * with optional up-to-3x bilinear upscale, optional forced polarity inversion (`255 - v`),
    * and fast bilinearly-interpolated local/band percentile contrast stretch so bright white
    * chute margins never crush contrast on smoky/extended-art title bars or tiny collector codes.
    */
@@ -1541,7 +1595,7 @@ class ManadrainOcrFrameProcessorPlugin(
     val scale = when {
       cropW > maxTargetWidth -> maxTargetWidth.toDouble() / cropW.toDouble()
       upscaleIfNarrow && cropW < maxTargetWidth ->
-        min(2.0, maxTargetWidth.toDouble() / cropW.toDouble())
+        min(3.0, maxTargetWidth.toDouble() / cropW.toDouble())
       else -> 1.0
     }
     val outW = max(8, (cropW * scale).roundToInt())
@@ -1717,10 +1771,11 @@ class ManadrainOcrFrameProcessorPlugin(
     asyncResult: Boolean,
     startNs: Long,
     ocrDurationMs: Double = 0.0,
-    artMatch: ArtHashMatchResult? = null
+    artMatch: ArtHashMatchResult? = null,
+    artHashDebug: ArtHashDebugInfo? = null
   ): Map<String, Any> {
     val nativeMs = (System.nanoTime() - startNs) / 1_000_000.0
-    val map = HashMap<String, Any>(14)
+    val map = HashMap<String, Any>(16)
     map["titleText"] = titleText
     map["bottomText"] = bottomText
     map["titleConfidence"] = titleConfidence
@@ -1750,6 +1805,14 @@ class ManadrainOcrFrameProcessorPlugin(
       artMap["orientation"] = artMatch.orientation
       artMap["hashDurationMs"] = artMatch.hashDurationMs
       map["artMatch"] = artMap
+    }
+    if (artHashDebug != null) {
+      val debugMap = HashMap<String, Any>(4)
+      debugMap["loadedCount"] = artHashDebug.loadedCount
+      debugMap["usedBounds"] = artHashDebug.usedBounds
+      debugMap["bestDist"] = artHashDebug.bestDist
+      debugMap["margin"] = artHashDebug.margin
+      map["artHashDebug"] = debugMap
     }
     return map
   }

@@ -64,6 +64,10 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     pattern: "(?:^|[\\s·•\\-|])([CURMPLSBT])\\s+([O0-9]{2,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])",
     options: []
   )
+  private static let collectorFusedRarityNumRegex = try! NSRegularExpression(
+    pattern: "(?:^|[\\s·•\\-|])([CURMPLSBT])([O0]\\d{2,3}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])",
+    options: []
+  )
   private static let collectorLeadingRarityNumRegex = try! NSRegularExpression(
     pattern: "^([CURMPLSBT])\\s+(\\d{1,4}[a-zA-Z]{0,2}[★☆*]?)(?=$|[\\s·•\\-|])",
     options: []
@@ -170,6 +174,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let candidateLines: [String]
     let stats: YStats
     let ocrDurationMs: Double
+    let artHashDebug: ArtHashDebugInfo?
   }
 
   private let defaultRecognitionLevel: VNRequestTextRecognitionLevel
@@ -208,7 +213,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         ocrSkipped: false,
         asyncResult: true,
         startTime: startTime,
-        ocrDurationMs: ready.ocrDurationMs
+        ocrDurationMs: ready.ocrDurationMs,
+        artHashDebug: ready.artHashDebug
       )
     }
 
@@ -361,36 +367,40 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       )
 
     let collectorOnlyPass =
-      isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+      pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
     // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    var frameArtHashDebug: ArtHashDebugInfo? = nil
     if ArtHashIndex.shared.isLoaded() && runOcr && !latchedIdle && gatesPass && !collectorOnlyPass {
       stateLock.lock()
       let isBusy = ocrInFlight
       stateLock.unlock()
 
-      if !isBusy,
-         let artMatch = ArtHashIndex.shared.computeAndMatchFromPixelBuffer(
-           pixelBuffer,
-           rotationDegrees: rotationDegrees,
-           uprightWidth: uprightWidth,
-           uprightHeight: uprightHeight
-         ) {
-        if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
-          motionWakeRetriesRemaining -= 1
+      if !isBusy {
+        if let artMatch = ArtHashIndex.shared.computeAndMatchFromPixelBuffer(
+          pixelBuffer,
+          rotationDegrees: rotationDegrees,
+          uprightWidth: uprightWidth,
+          uprightHeight: uprightHeight
+        ) {
+          if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
+            motionWakeRetriesRemaining -= 1
+          }
+          return buildResult(
+            titleText: "",
+            bottomText: "",
+            titleConfidence: 0.0,
+            bottomConfidence: 0.0,
+            candidateLines: [],
+            stats: stats,
+            ocrSkipped: false,
+            asyncResult: false,
+            startTime: startTime,
+            artMatch: artMatch
+          )
+        } else {
+          frameArtHashDebug = ArtHashIndex.shared.getLastDebugInfo()
         }
-        return buildResult(
-          titleText: "",
-          bottomText: "",
-          titleConfidence: 0.0,
-          bottomConfidence: 0.0,
-          candidateLines: [],
-          stats: stats,
-          ocrSkipped: false,
-          asyncResult: false,
-          startTime: startTime,
-          artMatch: artMatch
-        )
       }
     }
 
@@ -413,10 +423,21 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         }
 
         if collectorOnlyPass {
+          let detectedCardRect = ArtHashIndex.shared.detectCardBoundsOnLightBg(
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight,
+            sampleLuma: sampleUprightLuma
+          )
+          let collectorRoi = resolveCollectorRoi(
+            cardRect: detectedCardRect,
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight
+          )
+
           let collectorCrop = cropUprightGrayscale(
             uprightWidth: uprightWidth,
             uprightHeight: uprightHeight,
-            roi: Self.lowerCollectorOcrRect,
+            roi: collectorRoi,
             maxTargetWidth: 640,
             enhanceContrast: enhanceContrast,
             forceInvert: true,
@@ -431,7 +452,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
           let collectorNormalCrop = cropUprightGrayscale(
             uprightWidth: uprightWidth,
             uprightHeight: uprightHeight,
-            roi: Self.lowerCollectorOcrRect,
+            roi: collectorRoi,
             maxTargetWidth: 640,
             enhanceContrast: enhanceContrast,
             forceInvert: false,
@@ -494,7 +515,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
                 bottomConfidence: combinedCollector.confidence,
                 candidateLines: [],
                 stats: capturedStats,
-                ocrDurationMs: ocrDurationMs
+                ocrDurationMs: ocrDurationMs,
+                artHashDebug: nil
               )
 
               self.stateLock.lock()
@@ -539,6 +561,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
           if let tc = titleCrop {
             let capturedStats = stats
             let capturedEnhance = enhanceContrast
+            let capturedArtHashDebug = frameArtHashDebug
 
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
               guard let self = self else { return }
@@ -640,7 +663,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
                 bottomConfidence: collectorRes.confidence,
                 candidateLines: titleRes.candidateLines,
                 stats: capturedStats,
-                ocrDurationMs: ocrDurationMs
+                ocrDurationMs: ocrDurationMs,
+                artHashDebug: capturedArtHashDebug
               )
 
               self.stateLock.lock()
@@ -858,7 +882,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       }
     }
 
-    if let match = regexFirstMatch(Self.collectorRarityNumRegex, in: trimmed),
+    if let match = regexFirstMatch(Self.collectorRarityNumRegex, in: trimmed)
+         ?? regexFirstMatch(Self.collectorFusedRarityNumRegex, in: trimmed),
        let num = captureGroup(match, at: 2, in: trimmed),
        num.contains(where: { $0.isNumber }),
        (!isLikelyCopyrightYear(num) || num.hasPrefix("0")) {
@@ -1289,6 +1314,40 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     )
   }
 
+  /// Computes a tight card-relative bottom-left collector crop when a valid MTG card rectangle
+  /// was detected on a light background (e.g. white card-slinger chute), falling back seamlessly
+  /// to the wide `lowerCollectorOcrRect` on dark playmats or invalid bounds.
+  private func resolveCollectorRoi(
+    cardRect: CGRect?,
+    uprightWidth: Int,
+    uprightHeight: Int
+  ) -> CGRect {
+    guard let rect = cardRect else {
+      return Self.lowerCollectorOcrRect
+    }
+    let rectX = Double(rect.origin.x)
+    let rectY = Double(rect.origin.y)
+    let rectW = Double(rect.size.width)
+    let rectH = Double(rect.size.height)
+    guard rectW >= 0.25, rectH >= 0.22 else {
+      return Self.lowerCollectorOcrRect
+    }
+    let physAspect = (rectW * Double(uprightWidth)) / max(1.0, rectH * Double(uprightHeight))
+    guard physAspect >= 0.55, physAspect <= 0.88 else {
+      return Self.lowerCollectorOcrRect
+    }
+    let left = max(0.0, rectX - rectW * 0.02)
+    let right = min(1.0, rectX + rectW * 0.65)
+    let top = max(0.0, rectY + rectH * 0.80)
+    let bottom = min(1.0, rectY + rectH * 1.02)
+    let w = right - left
+    let h = bottom - top
+    guard w >= 0.05, h >= 0.03 else {
+      return Self.lowerCollectorOcrRect
+    }
+    return CGRect(x: left, y: top, width: w, height: h)
+  }
+
   private func cropUprightGrayscale(
     uprightWidth: Int,
     uprightHeight: Int,
@@ -1315,7 +1374,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         return Double(maxTargetWidth) / Double(cropW)
       }
       if upscaleIfNarrow && cropW < maxTargetWidth {
-        return min(2.0, Double(maxTargetWidth) / Double(cropW))
+        return min(3.0, Double(maxTargetWidth) / Double(cropW))
       }
       return 1.0
     }()
@@ -1598,7 +1657,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     asyncResult: Bool,
     startTime: CFAbsoluteTime,
     ocrDurationMs: Double = 0.0,
-    artMatch: ArtHashMatchResult? = nil
+    artMatch: ArtHashMatchResult? = nil,
+    artHashDebug: ArtHashDebugInfo? = nil
   ) -> [String: Any] {
     let nativeMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
     var dict: [String: Any] = [
@@ -1631,6 +1691,14 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         "tier": match.tier,
         "orientation": match.orientation,
         "hashDurationMs": match.hashDurationMs,
+      ]
+    }
+    if let dbg = artHashDebug {
+      dict["artHashDebug"] = [
+        "loadedCount": dbg.loadedCount,
+        "usedBounds": dbg.usedBounds,
+        "bestDist": dbg.bestDist,
+        "margin": dbg.margin,
       ]
     }
     return dict

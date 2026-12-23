@@ -556,8 +556,8 @@ describe('Duplicates + Foil Scan State Machine (Section 5.3)', () => {
       reason: 'finish_change',
     });
 
-    // Dedup latch reset while defaultNextFinish stays 'nonfoil'
-    expect(state.clearDedupLatch).toBe(true);
+    // Dedup latch preserved (no duplicate rescan of card in chute) while defaultNextFinish stays 'nonfoil'
+    expect(state.clearDedupLatch).toBe(false);
     expect(state.defaultNextFinish).toBe('nonfoil');
 
     // Scanning the same card immediately afterward adds to the nonfoil stack (not foil!)
@@ -628,7 +628,8 @@ describe('Duplicates + Foil Scan State Machine (Section 5.3)', () => {
     );
     expect(state.focusedKey).toBe(foilKey);
 
-    // Cycling finish on qty === 1 moves entry from foil -> etched and keeps defaultNextFinish === 'foil'
+    // Cycling finish on qty === 1 moves entry from foil -> etched, keeps defaultNextFinish === 'foil',
+    // and preserves the dedup latch so the card sitting in the chute is not rescanned
     state = scanStateReducer(
       state,
       {
@@ -641,10 +642,10 @@ describe('Duplicates + Foil Scan State Machine (Section 5.3)', () => {
     expect(state.itemsByKey[foilKey]).toBeUndefined();
     expect(state.itemsByKey[etchedKey].quantity).toBe(1);
     expect(state.itemsByKey[etchedKey].finish).toBe('etched');
-    expect(state.clearDedupLatch).toBe(true);
+    expect(state.clearDedupLatch).toBe(false);
     expect(state.defaultNextFinish).toBe('foil');
 
-    // Consuming dedup latch reset
+    // Consuming dedup latch reset remains a safe no-op
     state = scanStateReducer(state, { type: 'RESET_DEDUP_LATCH' }, ctx);
     expect(state.clearDedupLatch).toBe(false);
   });

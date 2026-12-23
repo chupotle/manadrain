@@ -137,6 +137,13 @@ export interface NativeArtHashMatch {
   hashDurationMs: number;
 }
 
+export interface NativeArtHashDebug {
+  loadedCount: number;
+  usedBounds: boolean;
+  bestDist: number;
+  margin: number;
+}
+
 export interface NativeOcrFrameResult {
   titleText: string;
   bottomText: string;
@@ -159,6 +166,8 @@ export interface NativeOcrFrameResult {
   asyncResult?: boolean;
   /** Native Stage 0.5 sub-2ms 256-bit YCbCr perceptual art-hash match, when hit. */
   artMatch?: NativeArtHashMatch;
+  /** Lightweight Art-Hash diagnostic telemetry when Stage 0.5 ran and fell back to OCR. */
+  artHashDebug?: NativeArtHashDebug;
 }
 
 let cachedPlugin: FrameProcessorPlugin | null | undefined;
@@ -342,6 +351,26 @@ export function coerceNativeOcrResult(
         tier,
         orientation,
         hashDurationMs: Number.isFinite(hashDurationMs) && hashDurationMs >= 0 ? hashDurationMs : 0,
+      };
+    }
+  }
+
+  const rawArtDebug = dict.artHashDebug;
+  if (rawArtDebug && typeof rawArtDebug === 'object') {
+    const d = rawArtDebug as Record<string, unknown>;
+    const loadedCount = Number(d.loadedCount);
+    const bestDist = Number(d.bestDist);
+    const margin = Number(d.margin);
+    if (
+      Number.isFinite(loadedCount) &&
+      Number.isFinite(bestDist) &&
+      Number.isFinite(margin)
+    ) {
+      result.artHashDebug = {
+        loadedCount: Math.trunc(loadedCount),
+        usedBounds: Boolean(d.usedBounds),
+        bestDist: Math.trunc(bestDist),
+        margin: Math.trunc(margin),
       };
     }
   }

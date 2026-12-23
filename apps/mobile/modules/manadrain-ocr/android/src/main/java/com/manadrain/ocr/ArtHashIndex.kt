@@ -52,6 +52,13 @@ data class ArtHashCardRect(
   val height: Double
 )
 
+data class ArtHashDebugInfo(
+  val loadedCount: Int,
+  val usedBounds: Boolean,
+  val bestDist: Int,
+  val margin: Int
+)
+
 private class ArtHashTable(
   val count: Int,
   val hashes: LongArray,
@@ -72,8 +79,8 @@ object ArtHashIndex {
   private const val MONO_MAX_DIST = 16
   private const val MONO_MIN_MARGIN = 7
 
-  private const val CARD_ASPECT_MIN = 0.62
-  private const val CARD_ASPECT_MAX = 0.82
+  private const val CARD_ASPECT_MIN = 0.55
+  private const val CARD_ASPECT_MAX = 0.88
   private const val BOUNDS_GRID_SIZE = 64
 
   val DEFAULT_CARD_GUIDE_RECT = ArtHashCardRect(0.08, 0.14, 0.84, 0.66)
@@ -88,6 +95,9 @@ object ArtHashIndex {
   }
 
   private val tableRef = AtomicReference<ArtHashTable?>(null)
+  private val lastDebugRef = AtomicReference<ArtHashDebugInfo?>(null)
+
+  fun getLastDebugInfo(): ArtHashDebugInfo? = lastDebugRef.get()
 
   fun isLoaded(): Boolean {
     val t = tableRef.get()
@@ -328,6 +338,13 @@ object ArtHashIndex {
     return ComputedArtHash(h0 = h0, h1 = h1, h2 = h2, h3 = h3, isMonochrome = isMonochrome)
   }
 
+  private data class MatchScanResult(
+    val match: ArtHashMatchResult?,
+    val loadedCount: Int,
+    val bestDist: Int,
+    val margin: Int
+  )
+
   /**
    * Scans the loaded art-hash table in a tight branchless loop using `Long.bitCount(a xor b)`.
    * Tracks `bestDist`, `bestIdx`, and exact `secondDiffOracleDist` (best distance among entries
@@ -342,9 +359,21 @@ object ArtHashIndex {
     orientation: Int = 0,
     hashDurationMs: Double = 0.0
   ): ArtHashMatchResult? {
-    val table = tableRef.get() ?: return null
+    return matchWithStats(h0, h1, h2, h3, isMonochrome, orientation, hashDurationMs).match
+  }
+
+  private fun matchWithStats(
+    h0: Long,
+    h1: Long,
+    h2: Long,
+    h3: Long,
+    isMonochrome: Boolean,
+    orientation: Int = 0,
+    hashDurationMs: Double = 0.0
+  ): MatchScanResult {
+    val table = tableRef.get() ?: return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
     val count = table.count
-    if (count <= 0) return null
+    if (count <= 0) return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
 
     val hashes = table.hashes
     val artIds = table.artIds
@@ -395,36 +424,42 @@ object ArtHashIndex {
       }
     }
 
-    if (bestIdx < 0) return null
+    if (bestIdx < 0) return MatchScanResult(null, count, Int.MAX_VALUE, 0)
 
     val maxBits = if (isMonochrome) 128 else 256
     val effectiveSecond = if (secondDiffOracleDist == Int.MAX_VALUE) maxBits else secondDiffOracleDist
     val margin = effectiveSecond - bestDist
 
-    val tier: String = if (isMonochrome) {
-      if (bestDist <= MONO_MAX_DIST && margin >= MONO_MIN_MARGIN) "B" else return null
+    val tier: String? = if (isMonochrome) {
+      if (bestDist <= MONO_MAX_DIST && margin >= MONO_MIN_MARGIN) "B" else null
     } else {
       when {
         bestDist <= TIER_A_MAX_DIST && margin >= TIER_A_MIN_MARGIN -> "A"
         bestDist <= TIER_B_MAX_DIST && margin >= TIER_B_MIN_MARGIN -> "B"
-        else -> return null
+        else -> null
       }
     }
 
-    return ArtHashMatchResult(
-      artId = artIds[bestIdx],
-      oracleRowId = bestOracle,
-      distance = bestDist,
-      margin = margin,
-      tier = tier,
-      orientation = orientation,
-      hashDurationMs = hashDurationMs
-    )
+    val hit = if (tier != null) {
+      ArtHashMatchResult(
+        artId = artIds[bestIdx],
+        oracleRowId = bestOracle,
+        distance = bestDist,
+        margin = margin,
+        tier = tier,
+        orientation = orientation,
+        hashDurationMs = hashDurationMs
+      )
+    } else {
+      null
+    }
+
+    return MatchScanResult(hit, count, bestDist, margin)
   }
 
   /**
    * Zero-copy Stage 0.5 art-hash extraction & matching directly from `YUV_420_888` planes.
-   * Detects tight card bounds on a light background if aspect is in `[0.62, 0.82]`,
+   * Detects tight card bounds on a light background if aspect is in `[0.55, 0.88]`,
    * otherwise falls back to `DEFAULT_CARD_GUIDE_RECT`.
    * Checks 0° upright art box first; only tries 180° upside-down if 0° misses.
    */
@@ -458,12 +493,11 @@ object ArtHashIndex {
       uprightHeight = uprightHeight
     )
 
-    val cardRect = if (detected != null) {
+    val usedBounds = detected != null && run {
       val aspect = (detected.width * uprightWidth) / max(1.0, detected.height * uprightHeight)
-      if (aspect in CARD_ASPECT_MIN..CARD_ASPECT_MAX) detected else DEFAULT_CARD_GUIDE_RECT
-    } else {
-      DEFAULT_CARD_GUIDE_RECT
+      aspect in CARD_ASPECT_MIN..CARD_ASPECT_MAX
     }
+    val cardRect = if (usedBounds && detected != null) detected else DEFAULT_CARD_GUIDE_RECT
 
     // 0° Upright art box: x: 9.5%..90.5%, y: 12.5%..54.5%
     val uprightHash = computeHash256FromYuvPlanes(
@@ -491,7 +525,7 @@ object ArtHashIndex {
     )
 
     val uprightMs = (System.nanoTime() - startNs) / 1_000_000.0
-    val uprightMatch = match(
+    val uprightScan = matchWithStats(
       h0 = uprightHash.h0,
       h1 = uprightHash.h1,
       h2 = uprightHash.h2,
@@ -500,8 +534,16 @@ object ArtHashIndex {
       orientation = 0,
       hashDurationMs = uprightMs
     )
-    if (uprightMatch != null) {
-      return uprightMatch
+    if (uprightScan.match != null) {
+      lastDebugRef.set(
+        ArtHashDebugInfo(
+          loadedCount = uprightScan.loadedCount,
+          usedBounds = usedBounds,
+          bestDist = uprightScan.bestDist,
+          margin = uprightScan.margin
+        )
+      )
+      return uprightScan.match
     }
 
     // 180° Upside-Down art box (only if 0° misses): x: 9.5%..90.5%, y: 45.5%..87.5%
@@ -530,7 +572,7 @@ object ArtHashIndex {
     )
 
     val totalMs = (System.nanoTime() - startNs) / 1_000_000.0
-    return match(
+    val invertedScan = matchWithStats(
       h0 = invertedHash.h0,
       h1 = invertedHash.h1,
       h2 = invertedHash.h2,
@@ -539,6 +581,16 @@ object ArtHashIndex {
       orientation = 180,
       hashDurationMs = totalMs
     )
+    val bestScan = if (invertedScan.bestDist < uprightScan.bestDist) invertedScan else uprightScan
+    lastDebugRef.set(
+      ArtHashDebugInfo(
+        loadedCount = bestScan.loadedCount,
+        usedBounds = usedBounds,
+        bestDist = bestScan.bestDist,
+        margin = bestScan.margin
+      )
+    )
+    return invertedScan.match
   }
 
   /**
@@ -774,7 +826,9 @@ object ArtHashIndex {
   }
 
   /**
-   * Fast `< 0.2 ms` 64x64 light-background card bounds detector (mirrors `cardBounds.ts`).
+   * Fast `< 0.25 ms` 64x64 light-background card bounds detector using chute-ring `p80`
+   * background luma + center-seeded 4-connected BFS flood-fill so dark desk/stand pixels
+   * at the outer edges of the frame never pollute the isolated MTG card rectangle.
    */
   fun detectCardBoundsOnLightBg(
     yBuffer: ByteBuffer,
@@ -790,38 +844,38 @@ object ArtHashIndex {
     val g = BOUNDS_GRID_SIZE
     val yLimit = yBuffer.limit()
     val grid = IntArray(g * g)
-    val borderHist = IntArray(256)
-    var borderCount = 0
+    val chuteHist = IntArray(256)
+    var chuteCount = 0
     var centerSum = 0
     var centerCount = 0
 
     for (gy in 0 until g) {
       val uy = (((gy + 0.5) * uprightHeight) / g).toInt().coerceIn(0, uprightHeight - 1)
       val rowOffset = gy * g
-      val isBorderRow = gy < 3 || gy >= g - 3
       val isCenterRow = gy in 20..43
       for (gx in 0 until g) {
         val ux = (((gx + 0.5) * uprightWidth) / g).toInt().coerceIn(0, uprightWidth - 1)
         val luma = sampleY(yBuffer, yLimit, srcWidth, srcHeight, yRowStride, yPixelStride, rotationDegrees, ux, uy)
         grid[rowOffset + gx] = luma
-        if (isBorderRow || gx < 3 || gx >= g - 3) {
-          borderHist[luma] += 1
-          borderCount += 1
-        }
         if (isCenterRow && gx in 20..43) {
           centerSum += luma
           centerCount += 1
+        } else {
+          chuteHist[luma] += 1
+          chuteCount += 1
         }
       }
     }
 
-    if (borderCount == 0 || centerCount == 0) return null
-    val p75Target = (borderCount * 3) / 4
+    if (chuteCount == 0 || centerCount == 0) return null
+    // p80 of the outer ring (everything outside the center 20..43 card core) cleanly captures
+    // the white chute floor even when dark desk/stand edges occupy the outer 5-15% of the frame.
+    val p80Target = (chuteCount * 80) / 100
     var acc = 0
     var bgLuma = 0
     for (i in 0 until 256) {
-      acc += borderHist[i]
-      if (acc >= p75Target) {
+      acc += chuteHist[i]
+      if (acc >= p80Target) {
         bgLuma = i
         break
       }
@@ -851,62 +905,95 @@ object ArtHashIndex {
       }
     }
 
-    val rowActive = BooleanArray(g)
-    for (gy in 1 until g - 1) {
-      val rowOffset = gy * g
-      var count = 0
-      for (gx in 2 until g - 2) {
-        if (isCard[rowOffset + gx]) count += 1
-      }
-      rowActive[gy] = count >= 15
-    }
-    val initialRowSpan = findLongestSpan(rowActive) ?: return null
-    var topRow = initialRowSpan.first
-    var bottomRow = initialRowSpan.second
-    val initialRowCount = bottomRow - topRow + 1
-    if (initialRowCount < 16) return null
+    // 4-connected BFS flood-fill seeded from dark/edge pixels near the center (gx: 24..40, gy: 20..42).
+    // The bright white chute floor completely separates the card from dark outer desk edges.
+    val visited = BooleanArray(g * g)
+    val queue = IntArray(g * g)
+    var bestCount = 0
+    var bestMinX = g
+    var bestMaxX = -1
+    var bestMinY = g
+    var bestMaxY = -1
 
-    val colThreshold = max(4, (initialRowCount * 0.25).toInt())
-    val colActive = BooleanArray(g)
-    for (gx in 1 until g - 1) {
-      var count = 0
-      for (gy in topRow..bottomRow) {
-        if (isCard[gy * g + gx]) count += 1
-      }
-      colActive[gx] = count >= colThreshold
-    }
-    val colSpan = findLongestSpan(colActive) ?: return null
-    val leftCol = colSpan.first
-    val rightCol = colSpan.second
-    val colCount = rightCol - leftCol + 1
-    if (colCount < 14) return null
+    for (sy in 20..42) {
+      val rowOff = sy * g
+      for (sx in 24..40) {
+        val seedIdx = rowOff + sx
+        if (!isCard[seedIdx] || visited[seedIdx]) continue
 
-    val refinedRowThreshold = max(4, (colCount * 0.25).toInt())
-    val refinedRowActive = BooleanArray(g)
-    for (gy in 1 until g - 1) {
-      val rowOffset = gy * g
-      var count = 0
-      for (gx in leftCol..rightCol) {
-        if (isCard[rowOffset + gx]) count += 1
+        var head = 0
+        var tail = 0
+        queue[tail++] = seedIdx
+        visited[seedIdx] = true
+
+        var compCount = 0
+        var minX = sx
+        var maxX = sx
+        var minY = sy
+        var maxY = sy
+
+        while (head < tail) {
+          val cur = queue[head++]
+          val cy = cur / g
+          val cx = cur - cy * g
+          compCount += 1
+          if (cx < minX) minX = cx
+          if (cx > maxX) maxX = cx
+          if (cy < minY) minY = cy
+          if (cy > maxY) maxY = cy
+
+          if (cx > 1) {
+            val nIdx = cur - 1
+            if (isCard[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = true
+              queue[tail++] = nIdx
+            }
+          }
+          if (cx < g - 2) {
+            val nIdx = cur + 1
+            if (isCard[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = true
+              queue[tail++] = nIdx
+            }
+          }
+          if (cy > 1) {
+            val nIdx = cur - g
+            if (isCard[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = true
+              queue[tail++] = nIdx
+            }
+          }
+          if (cy < g - 2) {
+            val nIdx = cur + g
+            if (isCard[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = true
+              queue[tail++] = nIdx
+            }
+          }
+        }
+
+        if (compCount > bestCount) {
+          bestCount = compCount
+          bestMinX = minX
+          bestMaxX = maxX
+          bestMinY = minY
+          bestMaxY = maxY
+        }
       }
-      refinedRowActive[gy] = count >= refinedRowThreshold
-    }
-    val refinedSpan = findLongestSpan(refinedRowActive)
-    if (refinedSpan != null && refinedSpan.second - refinedSpan.first + 1 >= 16) {
-      topRow = refinedSpan.first
-      bottomRow = refinedSpan.second
     }
 
-    val x = leftCol.toDouble() / g
-    val y = topRow.toDouble() / g
-    val width = (rightCol - leftCol + 1).toDouble() / g
-    val height = (bottomRow - topRow + 1).toDouble() / g
-    if (width < 0.3 || width > 0.95 || height < 0.35 || height > 0.92) return null
+    if (bestCount < 120 || bestMaxX < bestMinX || bestMaxY < bestMinY) return null
+
+    val x = bestMinX.toDouble() / g
+    val y = bestMinY.toDouble() / g
+    val width = (bestMaxX - bestMinX + 1).toDouble() / g
+    val height = (bestMaxY - bestMinY + 1).toDouble() / g
+    if (width < 0.25 || width > 0.95 || height < 0.22 || height > 0.92) return null
 
     val clampedX = x.coerceIn(0.0, 0.9)
     val clampedY = y.coerceIn(0.0, 0.9)
-    val clampedW = width.coerceIn(0.3, 1.0 - clampedX)
-    val clampedH = height.coerceIn(0.35, 1.0 - clampedY)
+    val clampedW = width.coerceIn(0.25, 1.0 - clampedX)
+    val clampedH = height.coerceIn(0.22, 1.0 - clampedY)
     return ArtHashCardRect(clampedX, clampedY, clampedW, clampedH)
   }
 }

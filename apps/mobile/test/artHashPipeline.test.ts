@@ -405,16 +405,11 @@ describe('Art-Hash Hybrid Pipeline (Stage 0.5)', () => {
       }),
     );
 
-    expect(f1.status).toBe('matched');
-    expect(f1.matchSource).toBe('art_hash');
-    expect(f1.scryfallId).toBe('scry-consider-mid');
-    expect(scanned).toHaveLength(1);
+    expect(f1.status).toBe('voting');
+    expect(scanned).toHaveLength(0);
     expect(pipeline.isPendingCollectorRefinement(1000)).toBe(true);
-    expect(pipeline.getState().pendingCollectorRefine?.attemptsRemaining).toBe(
-      DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
-    );
 
-    // Collector-only pass refines shared-art reprint to TLE in place
+    // Collector-only pass resolves shared-art reprint directly to TLE on the FIRST commit (zero flash!)
     const f2 = pipeline.processFrame(
       makeFrame({
         timestampMs: 1120,
@@ -424,9 +419,9 @@ describe('Art-Hash Hybrid Pipeline (Stage 0.5)', () => {
       }),
     );
     expect(f2.status).toBe('matched');
-    expect(f2.refined).toBe(true);
+    expect(f2.matchSource).toBe('exact_printing');
     expect(f2.scryfallId).toBe('scry-consider-tle');
-    expect(refined).toHaveLength(1);
+    expect(refined).toHaveLength(0);
     expect(scanned).toHaveLength(1);
   });
 
@@ -492,7 +487,7 @@ describe('Art-Hash Hybrid Pipeline (Stage 0.5)', () => {
 });
 
 describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
-  it('refines Consider to TLE on setCode-only signal without collector number and picks cheapest regular in set', () => {
+  it('holds Consider on title-only Frame 1, narrows to TLE on setCode-only signal, and commits cheapest regular in set without flashing MID', () => {
     const card = makeOracleCard();
     const pMid = makePrinting({
       scryfallId: 'scry-consider-mid',
@@ -514,7 +509,7 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
       borderColor: 'borderless',
     });
 
-    const { pipeline, scanned, refined } = buildMockPipeline({
+    const { pipeline, scanned } = buildMockPipeline({
       cards: [card],
       printings: [pMid, pTleReg, pTleBorderless],
       pricesByOracle: {
@@ -526,7 +521,7 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
       },
     });
 
-    // Frame 1: fast title-first commit without collector strip
+    // Frame 1: title-only match on multi-printing card enters Zero-Flash hold
     const f1 = pipeline.processFrame(
       makeFrame({
         timestampMs: 1000,
@@ -535,12 +530,12 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
         asyncResult: true,
       }),
     );
-    expect(f1.status).toBe('matched');
-    expect(f1.matchSource).toBe('canonical_fallback');
-    expect(f1.scryfallId).toBe('scry-consider-mid');
+    expect(f1.status).toBe('voting');
+    expect(scanned).toHaveLength(0);
     expect(pipeline.isPendingCollectorRefinement(1000)).toBe(true);
 
-    // Frame 2: collector-only pass reads set code "TLE · EN" without collector number
+    // Frame 2: collector-only pass reads set code "TLE · EN" without collector number ->
+    // narrows hold to TLE (2 variants) and waits 1 more pass for the collector number
     const f2 = pipeline.processFrame(
       makeFrame({
         timestampMs: 1150,
@@ -549,14 +544,25 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
         asyncResult: true,
       }),
     );
-    expect(f2.status).toBe('matched');
-    expect(f2.refined).toBe(true);
-    expect(f2.scryfallId).toBe('scry-consider-tle-reg');
-    expect(refined).toHaveLength(1);
+    expect(f2.status).toBe('voting');
+    expect(scanned).toHaveLength(0);
+
+    // Frame 3: second pass still has no collector number -> commits cheapest regular in narrowed TLE set!
+    const f3 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1280,
+        titleText: '',
+        bottomText: 'TLE · EN',
+        asyncResult: true,
+      }),
+    );
+    expect(f3.status).toBe('matched');
+    expect(f3.scryfallId).toBe('scry-consider-tle-reg');
     expect(scanned).toHaveLength(1);
+    expect(pipeline.isPendingCollectorRefinement(1300)).toBe(true);
   });
 
-  it('refines on unique collectorNorm-only signal when setCode is missing', () => {
+  it('commits exact printing on unique collectorNorm-only signal during Zero-Flash hold when setCode is missing', () => {
     const card = makeOracleCard();
     const pMid = makePrinting({
       scryfallId: 'scry-consider-mid',
@@ -571,7 +577,7 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
       collectorNorm: '177',
     });
 
-    const { pipeline, refined } = buildMockPipeline({
+    const { pipeline, scanned } = buildMockPipeline({
       cards: [card],
       printings: [pMid, pTle],
     });
@@ -584,10 +590,10 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
         asyncResult: true,
       }),
     );
-    expect(f1.status).toBe('matched');
-    expect(f1.scryfallId).toBe('scry-consider-mid');
+    expect(f1.status).toBe('voting');
+    expect(scanned).toHaveLength(0);
 
-    // Only collector number "C 0177" is readable — uniquely identifies TLE printing
+    // Only collector number "C 0177" is readable — uniquely identifies TLE printing on FIRST commit!
     const f2 = pipeline.processFrame(
       makeFrame({
         timestampMs: 1120,
@@ -597,12 +603,12 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
       }),
     );
     expect(f2.status).toBe('matched');
-    expect(f2.refined).toBe(true);
+    expect(f2.matchSource).toBe('exact_printing');
     expect(f2.scryfallId).toBe('scry-consider-tle');
-    expect(refined).toHaveLength(1);
+    expect(scanned).toHaveLength(1);
   });
 
-  it('allows 6 refine attempts over a 2000ms window before expiring', () => {
+  it('allows 6 post-fallback refine attempts over a 2000ms window before expiring', () => {
     expect(DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS).toBe(6);
     expect(DEFAULT_COLLECTOR_REFINE_WINDOW_MS).toBe(2000);
 
@@ -614,29 +620,35 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
       printings: [pMid, pTle],
     });
 
+    // Title-only Frame 1 enters hold; timeout at t=1400 commits fallback MID and arms 6 refine attempts
     pipeline.processFrame(
       makeFrame({ timestampMs: 1000, titleText: 'Consider', bottomText: '', asyncResult: true }),
     );
-    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(true);
+    const fallback = pipeline.processFrame(
+      makeFrame({ timestampMs: 1400, titleText: '', bottomText: '', ocrSkipped: true }),
+    );
+    expect(fallback.status).toBe('matched');
+    expect(fallback.scryfallId).toBe('scry-consider-mid');
+    expect(pipeline.isPendingCollectorRefinement(1400)).toBe(true);
 
     // 5 empty collector passes consume 5 of 6 attempts; refine window stays alive
     for (let i = 1; i <= 5; i++) {
       const emptyPass = pipeline.processFrame(
         makeFrame({
-          timestampMs: 1000 + i * 250,
+          timestampMs: 1400 + i * 250,
           titleText: '',
           bottomText: '',
           asyncResult: true,
         }),
       );
       expect(emptyPass.status).toBe('empty_ocr');
-      expect(pipeline.isPendingCollectorRefinement(1000 + i * 250)).toBe(true);
+      expect(pipeline.isPendingCollectorRefinement(1400 + i * 250)).toBe(true);
     }
 
-    // Attempt 6 at t=2600 (within 2000ms window of t=1000) succeeds!
+    // Attempt 6 at t=3000 (within 2000ms window of t=1400) succeeds!
     const f6 = pipeline.processFrame(
       makeFrame({
-        timestampMs: 2600,
+        timestampMs: 3000,
         titleText: '',
         bottomText: 'TLE · EN',
         asyncResult: true,
