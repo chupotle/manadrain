@@ -6,7 +6,7 @@
  * loading and offline catalog sync indicators.
  */
 
-import React, { useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   Animated,
   Easing,

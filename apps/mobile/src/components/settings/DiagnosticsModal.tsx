@@ -1,11 +1,11 @@
 /**
- * DiagnosticsModal — Dark monospaced scrollable viewer for ManaDrain's full
+ * DiagnosticsModal — Monospaced scrollable viewer for ManaDrain's full
  * crash & diagnostics report (JS errors, React boundaries, native JVM crashes,
  * Android 11+ ApplicationExitInfo, and own-PID native logcat tail).
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -25,7 +25,7 @@ import {
   utf8ByteLength,
   type DiagnosticsReport,
 } from '../../diagnostics';
-import { colors, radius, spacing } from '../../theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
 import { formatKilobytes } from '../../utils';
 
 export interface DiagnosticsModalProps {
@@ -35,6 +35,9 @@ export interface DiagnosticsModalProps {
 
 export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
   const insets = useSafeAreaInsets();
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -129,15 +132,15 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
         style={[
           styles.root,
           {
-            paddingTop: Math.max(insets.top, spacing.md),
-            paddingBottom: Math.max(insets.bottom, spacing.md),
+            paddingTop: Math.max(insets.top, tokens.space.md),
+            paddingBottom: Math.max(insets.bottom, tokens.space.md),
           },
         ]}
       >
         {/* Header */}
         <View style={styles.header}>
           <View style={styles.headerTitleWrap}>
-            <Ionicons name="terminal-outline" size={18} color={colors.accent} />
+            <Ionicons name="terminal-outline" size={18} color={scheme.primary} />
             <Text style={styles.headerTitle} numberOfLines={1}>
               Diagnostics &amp; Crash Logs
             </Text>
@@ -151,7 +154,11 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
                 <Text
                   style={[
                     styles.statusBadgeText,
-                    { color: report.hasCrash ? colors.danger : colors.pillGreen },
+                    {
+                      color: report.hasCrash
+                        ? scheme.onErrorContainer
+                        : scheme.signals.green.fg,
+                    },
                   ]}
                 >
                   {report.hasCrash ? 'Crash' : 'Clean'}
@@ -167,7 +174,7 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
             accessibilityRole="button"
             accessibilityLabel="Close diagnostics viewer"
           >
-            <Ionicons name="close" size={20} color={colors.textSecondary} />
+            <Ionicons name="close" size={20} color={scheme.onSurfaceVariant} />
           </Pressable>
         </View>
 
@@ -182,7 +189,7 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
             onPress={() => void loadReport()}
             disabled={loading}
           >
-            <Ionicons name="refresh-outline" size={15} color={colors.textPrimary} />
+            <Ionicons name="refresh-outline" size={15} color={scheme.onSurface} />
             <Text style={styles.toolBtnText}>Refresh</Text>
           </Pressable>
 
@@ -199,12 +206,12 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
             <Ionicons
               name={copied ? 'checkmark-circle' : 'copy-outline'}
               size={15}
-              color={copied ? colors.pillGreen : colors.accent}
+              color={copied ? scheme.signals.green.fg : scheme.primary}
             />
             <Text
               style={[
                 styles.toolBtnText,
-                { color: copied ? colors.pillGreen : colors.accent },
+                { color: copied ? scheme.signals.green.fg : scheme.primary },
               ]}
             >
               {copied ? 'Copied!' : 'Copy'}
@@ -220,7 +227,7 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
             onPress={() => void handleSave()}
             disabled={!report || loading || saving}
           >
-            <Ionicons name="download-outline" size={15} color={colors.textPrimary} />
+            <Ionicons name="download-outline" size={15} color={scheme.onSurface} />
             <Text style={styles.toolBtnText}>{saving ? 'Saving...' : 'Save'}</Text>
           </Pressable>
 
@@ -233,14 +240,18 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
             onPress={() => void handleShare()}
             disabled={!report || loading}
           >
-            <Ionicons name="share-outline" size={15} color={colors.textInverse} />
+            <Ionicons name="share-outline" size={15} color={scheme.onPrimary} />
             <Text style={styles.shareBtnText}>Share</Text>
           </Pressable>
         </View>
 
         {statusMessage ? (
           <View style={styles.statusBanner}>
-            <Ionicons name="information-circle-outline" size={15} color={colors.warning} />
+            <Ionicons
+              name="information-circle-outline"
+              size={15}
+              color={scheme.signals.gold.fg}
+            />
             <Text style={styles.statusBannerText}>{statusMessage}</Text>
           </View>
         ) : null}
@@ -249,7 +260,7 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
         <View style={styles.consoleContainer}>
           {loading && !report ? (
             <View style={styles.loadingWrap}>
-              <ActivityIndicator size="small" color={colors.accent} />
+              <ActivityIndicator size="small" color={scheme.primary} />
               <Text style={styles.loadingText}>Collecting native &amp; JS diagnostics...</Text>
             </View>
           ) : (
@@ -278,149 +289,151 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
   );
 }
 
-const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: colors.bg,
-    paddingHorizontal: spacing.md,
-    gap: spacing.sm,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    paddingBottom: spacing.xs,
-  },
-  headerTitleWrap: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  headerTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: colors.textPrimary,
-    flexShrink: 1,
-  },
-  statusBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-  },
-  statusBadgeCrash: {
-    backgroundColor: colors.dangerBg,
-  },
-  statusBadgeClean: {
-    backgroundColor: colors.pillGreenBg,
-  },
-  statusBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  closeBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  toolbar: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  toolBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 9,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-  },
-  toolBtnSuccess: {
-    backgroundColor: colors.pillGreenBg,
-  },
-  toolBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  shareBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 9,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
-  },
-  shareBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textInverse,
-  },
-  statusBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 8,
-    borderRadius: radius.md,
-    backgroundColor: colors.pillGoldBg,
-  },
-  statusBannerText: {
-    flex: 1,
-    fontSize: 12,
-    color: colors.pillGold,
-  },
-  consoleContainer: {
-    flex: 1,
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-    overflow: 'hidden',
-  },
-  loadingWrap: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    padding: spacing.lg,
-  },
-  loadingText: {
-    fontSize: 12,
-    color: colors.textSecondary,
-  },
-  consoleScroll: {
-    flex: 1,
-  },
-  consoleContent: {
-    padding: spacing.md,
-  },
-  consoleText: {
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    fontSize: 11,
-    lineHeight: 16,
-    color: colors.textPrimary,
-  },
-  footer: {
-    paddingTop: 2,
-  },
-  footerText: {
-    fontSize: 11,
-    color: colors.textMuted,
-    textAlign: 'center',
-  },
-  pressed: {
-    opacity: 0.78,
-  },
-  disabled: {
-    opacity: 0.5,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    root: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+      paddingHorizontal: tokens.space.md,
+      gap: tokens.space.sm,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+      paddingBottom: tokens.space.xs,
+    },
+    headerTitleWrap: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    headerTitle: {
+      fontSize: 16,
+      fontWeight: '600',
+      color: scheme.onSurface,
+      flexShrink: 1,
+    },
+    statusBadge: {
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+    },
+    statusBadgeCrash: {
+      backgroundColor: scheme.errorContainer,
+    },
+    statusBadgeClean: {
+      backgroundColor: scheme.signals.green.bg,
+    },
+    statusBadgeText: {
+      fontSize: 11,
+      fontWeight: '600',
+    },
+    closeBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    toolbar: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+    },
+    toolBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 5,
+      paddingVertical: 9,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+    },
+    toolBtnSuccess: {
+      backgroundColor: scheme.signals.green.bg,
+    },
+    toolBtnText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    shareBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 5,
+      paddingVertical: 9,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+    },
+    shareBtnText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onPrimary,
+    },
+    statusBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 8,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.signals.gold.bg,
+    },
+    statusBannerText: {
+      flex: 1,
+      fontSize: 12,
+      color: scheme.signals.gold.fg,
+    },
+    consoleContainer: {
+      flex: 1,
+      backgroundColor: scheme.surfaceContainerLowest,
+      borderRadius: tokens.corner.md,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: scheme.outlineVariant,
+      overflow: 'hidden',
+    },
+    loadingWrap: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.sm,
+      padding: tokens.space.lg,
+    },
+    loadingText: {
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+    },
+    consoleScroll: {
+      flex: 1,
+    },
+    consoleContent: {
+      padding: tokens.space.md,
+    },
+    consoleText: {
+      fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+      fontSize: 11,
+      lineHeight: 16,
+      color: scheme.onSurface,
+    },
+    footer: {
+      paddingTop: 2,
+    },
+    footerText: {
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+      textAlign: 'center',
+    },
+    pressed: {
+      opacity: 0.78,
+    },
+    disabled: {
+      opacity: 0.5,
+    },
+  });
+}

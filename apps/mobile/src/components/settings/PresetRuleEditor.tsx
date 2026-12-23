@@ -6,15 +6,8 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import {
-  getBuiltinPresetById,
-  type Currency,
-  type FlagPredicate,
-  type FlagPreset,
-  type FlagRule,
-  type PriceTierConfig,
-} from '@manadrain/core';
-import React, { useEffect, useMemo, useState } from 'react';
+import { getBuiltinPresetById, type FlagPreset } from '@manadrain/core';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -27,9 +20,16 @@ import {
   View,
 } from 'react-native';
 import { useSettingsStore } from '../../store/settingsStore';
-import { colors, radius, spacing, typography } from '../../theme';
-import { parseIntClamped } from '../../utils';
-import { PROVIDER_DEFAULT_CURRENCY, formatPriceCents } from '../common/SignalBadges';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
+import { PROVIDER_DEFAULT_CURRENCY, parseIntClamped } from '../../utils';
+import {
+  buildUpdatedPreset,
+  extractPresetDraft,
+  summarizePresetRules,
+  type EditablePresetDraft,
+} from './presetDraft';
+
+export { extractPresetDraft, summarizePresetRules, type EditablePresetDraft };
 
 export interface PresetRuleEditorProps {
   visible: boolean;
@@ -38,318 +38,6 @@ export interface PresetRuleEditorProps {
   createNew?: boolean;
   onClose: () => void;
   onSaved?: (saved: FlagPreset) => void;
-}
-
-export interface EditablePresetDraft {
-  name: string;
-  sellEnabled: boolean;
-  sellMinCents: number;
-  buylistEnabled: boolean;
-  buylistMinCents: number;
-  commanderEnabled: boolean;
-  commanderMinSynergyPct: number;
-  commanderMinInclusionPct: number;
-  stapleEnabled: boolean;
-  edhrecMaxRank: number;
-  globalPlayrateMinPct: number;
-  tier1Cents: number;
-  tier2Cents: number;
-  tier3Cents: number;
-}
-
-// ---------------------------------------------------------------------------
-// Predicate Extraction & Reconstruction Helpers
-// ---------------------------------------------------------------------------
-
-function walkPredicates(
-  pred: FlagPredicate,
-  visitor: (leaf: FlagPredicate) => void,
-): void {
-  visitor(pred);
-  if (pred.type === 'and' || pred.type === 'or') {
-    for (const child of pred.predicates) {
-      walkPredicates(child, visitor);
-    }
-  } else if (pred.type === 'not') {
-    walkPredicates(pred.predicate, visitor);
-  }
-}
-
-export function extractPresetDraft(preset: FlagPreset): EditablePresetDraft {
-  let sellEnabled = false;
-  let sellMinCents: number | null = null;
-  let buylistEnabled = false;
-  let buylistMinCents = 500;
-  let commanderEnabled = false;
-  let commanderMinSynergyPct: number | null = null;
-  let commanderMinInclusionPct: number | null = null;
-  let stapleEnabled = false;
-  let edhrecMaxRank: number | null = null;
-  let globalPlayrateMinPct: number | null = null;
-
-  for (const rule of preset.rules) {
-    const isEnabled = rule.enabled !== false;
-
-    if (rule.bucket === 'sell') {
-      if (isEnabled) sellEnabled = true;
-      walkPredicates(rule.predicate, (p) => {
-        if (p.type === 'price') {
-          if (p.metric === 'buylist') {
-            buylistEnabled = isEnabled;
-            if (p.minCents !== undefined) {
-              buylistMinCents = p.minCents;
-            }
-          } else if (p.minCents !== undefined) {
-            if (sellMinCents === null || p.minCents < sellMinCents) {
-              sellMinCents = p.minCents;
-            }
-          }
-        }
-      });
-    }
-
-    if (rule.bucket === 'commander') {
-      if (isEnabled) commanderEnabled = true;
-      walkPredicates(rule.predicate, (p) => {
-        if (p.type === 'commander_hit') {
-          if (p.minSynergy !== undefined) {
-            commanderMinSynergyPct = Math.round(p.minSynergy * 100);
-          }
-          if (p.minInclusionPct !== undefined) {
-            commanderMinInclusionPct = Math.round(p.minInclusionPct);
-          }
-        }
-      });
-    }
-
-    if (rule.bucket === 'staple') {
-      if (isEnabled) stapleEnabled = true;
-      walkPredicates(rule.predicate, (p) => {
-        if (p.type === 'edhrec_rank' && p.maxRank !== undefined) {
-          edhrecMaxRank = p.maxRank;
-        }
-        if (p.type === 'global_playrate' && p.minPct !== undefined) {
-          globalPlayrateMinPct = Math.round(p.minPct);
-        }
-      });
-    }
-  }
-
-  const tiers = [...(preset.priceTiers ?? [])].sort(
-    (a, b) => a.minCents - b.minCents,
-  );
-  const tier1Cents = tiers[0]?.minCents ?? sellMinCents ?? 100;
-  const tier2Cents = tiers[1]?.minCents ?? Math.max(tier1Cents * 5, 500);
-  const tier3Cents = tiers[2]?.minCents ?? Math.max(tier2Cents * 4, 2000);
-
-  return {
-    name: preset.name,
-    sellEnabled,
-    sellMinCents: sellMinCents ?? 100,
-    buylistEnabled,
-    buylistMinCents,
-    commanderEnabled,
-    commanderMinSynergyPct: commanderMinSynergyPct ?? 15,
-    commanderMinInclusionPct: commanderMinInclusionPct ?? 25,
-    stapleEnabled,
-    edhrecMaxRank: edhrecMaxRank ?? 1000,
-    globalPlayrateMinPct: globalPlayrateMinPct ?? 10,
-    tier1Cents,
-    tier2Cents,
-    tier3Cents,
-  };
-}
-
-export function summarizePresetRules(
-  preset: FlagPreset,
-  currency: Currency = 'USD',
-): string {
-  const draft = extractPresetDraft(preset);
-  const parts: string[] = [];
-  if (draft.sellEnabled) {
-    parts.push(`Sell ≥ ${formatPriceCents(draft.sellMinCents, currency)}`);
-  }
-  if (draft.buylistEnabled) {
-    parts.push(`BL ≥ ${formatPriceCents(draft.buylistMinCents, currency)}`);
-  }
-  if (draft.commanderEnabled) {
-    parts.push(
-      `Cmdr +${draft.commanderMinSynergyPct}% syn / ${draft.commanderMinInclusionPct}% inc`,
-    );
-  }
-  if (draft.stapleEnabled) {
-    parts.push(
-      `EDH #${draft.edhrecMaxRank} / ${draft.globalPlayrateMinPct}%`,
-    );
-  }
-  return parts.length > 0 ? parts.join(' · ') : 'All cards route to Bulk';
-}
-
-function buildUpdatedPreset(
-  base: FlagPreset,
-  draft: EditablePresetDraft,
-  currency: Currency,
-  asNewCustom: boolean,
-): FlagPreset {
-  const symbol = currency === 'EUR' ? '€' : '$';
-  const formatShortDollar = (cents: number) => {
-    const val = cents / 100;
-    return Number.isInteger(val) ? `${symbol}${val}` : `${symbol}${val.toFixed(2)}`;
-  };
-
-  // Normalize tiers in strictly non-decreasing order
-  const t1 = Math.max(0, Math.round(draft.tier1Cents));
-  const t2 = Math.max(t1, Math.round(draft.tier2Cents));
-  const t3 = Math.max(t2, Math.round(draft.tier3Cents));
-
-  const priceTiers: PriceTierConfig[] = [
-    {
-      minCents: t1,
-      audioCue: 'value_tier_1',
-      hapticCue: 'heavy',
-      label: `${formatShortDollar(t1)}+`,
-    },
-    {
-      minCents: t2,
-      audioCue: 'value_tier_2',
-      hapticCue: 'heavy',
-      label: `${formatShortDollar(t2)}+`,
-    },
-    {
-      minCents: t3,
-      audioCue: 'value_tier_3',
-      hapticCue: 'heavy',
-      label: `${formatShortDollar(t3)}+`,
-    },
-  ];
-
-  // Determine bucket precedence order from base preset
-  const bucketOrder: Array<'sell' | 'commander' | 'staple'> = [];
-  for (const r of base.rules) {
-    if (
-      (r.bucket === 'sell' || r.bucket === 'commander' || r.bucket === 'staple') &&
-      !bucketOrder.includes(r.bucket)
-    ) {
-      bucketOrder.push(r.bucket);
-    }
-  }
-  for (const b of ['sell', 'commander', 'staple'] as const) {
-    if (!bucketOrder.includes(b)) {
-      bucketOrder.push(b);
-    }
-  }
-
-  const sellPredicate: FlagPredicate = draft.buylistEnabled
-    ? {
-        type: 'or',
-        predicates: [
-          { type: 'price', minCents: Math.max(0, Math.round(draft.sellMinCents)) },
-          {
-            type: 'and',
-            predicates: [
-              {
-                type: 'price',
-                metric: 'buylist',
-                minCents: Math.max(0, Math.round(draft.buylistMinCents)),
-                requireActiveBuylist: true,
-              },
-              { type: 'buylist_qty', minQty: 1 },
-            ],
-          },
-        ],
-      }
-    : {
-        type: 'price',
-        minCents: Math.max(0, Math.round(draft.sellMinCents)),
-      };
-
-  const commanderPredicate: FlagPredicate = {
-    type: 'or',
-    predicates: [
-      {
-        type: 'commander_hit',
-        minSynergy: Math.max(0, draft.commanderMinSynergyPct) / 100,
-      },
-      {
-        type: 'commander_hit',
-        minInclusionPct: Math.max(0, draft.commanderMinInclusionPct),
-      },
-    ],
-  };
-
-  const staplePredicate: FlagPredicate =
-    draft.globalPlayrateMinPct > 0
-      ? {
-          type: 'or',
-          predicates: [
-            { type: 'edhrec_rank', maxRank: Math.max(1, Math.round(draft.edhrecMaxRank)) },
-            {
-              type: 'global_playrate',
-              minPct: Math.max(0, draft.globalPlayrateMinPct),
-            },
-          ],
-        }
-      : {
-          type: 'edhrec_rank',
-          maxRank: Math.max(1, Math.round(draft.edhrecMaxRank)),
-        };
-
-  const idPrefix = asNewCustom
-    ? `custom-${Date.now().toString(36)}`
-    : base.id;
-
-  const existingSellLabel =
-    base.rules.find((r) => r.bucket === 'sell')?.bucketLabel ?? 'Sell/Trade';
-  const existingCmdrLabel =
-    base.rules.find((r) => r.bucket === 'commander')?.bucketLabel ?? 'Commander Pulls';
-  const existingStapleLabel =
-    base.rules.find((r) => r.bucket === 'staple')?.bucketLabel ?? 'EDH Staples';
-
-  const ruleMap: Record<'sell' | 'commander' | 'staple', FlagRule> = {
-    sell: {
-      id: `${idPrefix}-sell`,
-      name: `${existingSellLabel} (${formatShortDollar(draft.sellMinCents)}+)`,
-      bucket: 'sell',
-      bucketLabel: existingSellLabel,
-      predicate: sellPredicate,
-      audioCue: 'value_tier_1',
-      hapticCue: 'heavy',
-      enabled: draft.sellEnabled,
-    },
-    commander: {
-      id: `${idPrefix}-commander`,
-      name: existingCmdrLabel,
-      bucket: 'commander',
-      bucketLabel: existingCmdrLabel,
-      predicate: commanderPredicate,
-      audioCue: 'commander',
-      hapticCue: 'double_heavy',
-      enabled: draft.commanderEnabled,
-    },
-    staple: {
-      id: `${idPrefix}-staple`,
-      name: existingStapleLabel,
-      bucket: 'staple',
-      bucketLabel: existingStapleLabel,
-      predicate: staplePredicate,
-      audioCue: 'staple',
-      hapticCue: 'double_light',
-      enabled: draft.stapleEnabled,
-    },
-  };
-
-  const trimmedName = draft.name.trim() || base.name;
-
-  return {
-    ...base,
-    id: asNewCustom ? idPrefix : base.id,
-    name: trimmedName,
-    isBuiltin: asNewCustom ? false : base.isBuiltin,
-    defaultBucket: 'bulk',
-    bulkCutoffCents: base.bulkCutoffCents ?? Math.max(0, Math.round(draft.sellMinCents)),
-    priceTiers,
-    rules: bucketOrder.map((b) => ruleMap[b]),
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +54,8 @@ interface ThresholdRowProps {
   prefix?: string;
   suffix?: string;
   disabled?: boolean;
+  styles: ReturnType<typeof createStyles>;
+  iconColor: string;
 }
 
 function ThresholdRow({
@@ -378,6 +68,8 @@ function ThresholdRow({
   prefix,
   suffix,
   disabled = false,
+  styles,
+  iconColor,
 }: ThresholdRowProps) {
   return (
     <View style={[styles.thresholdRow, disabled && styles.rowDisabled]}>
@@ -392,7 +84,7 @@ function ThresholdRow({
           disabled={disabled}
           onPress={() => onStep(-step)}
         >
-          <Ionicons name="remove" size={16} color={colors.textPrimary} />
+          <Ionicons name="remove" size={16} color={iconColor} />
         </Pressable>
 
         <View style={styles.valueInputWrap}>
@@ -413,7 +105,7 @@ function ThresholdRow({
           disabled={disabled}
           onPress={() => onStep(step)}
         >
-          <Ionicons name="add" size={16} color={colors.textPrimary} />
+          <Ionicons name="add" size={16} color={iconColor} />
         </Pressable>
       </View>
     </View>
@@ -431,6 +123,9 @@ export function PresetRuleEditor({
   onClose,
   onSaved,
 }: PresetRuleEditorProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const saveCustomPreset = useSettingsStore((s) => s.saveCustomPreset);
   const deleteCustomPreset = useSettingsStore((s) => s.deleteCustomPreset);
@@ -467,14 +162,14 @@ export function PresetRuleEditor({
   const [tier2Text, setTier2Text] = useState('5.00');
   const [tier3Text, setTier3Text] = useState('20.00');
 
-  const syncFromDraft = (next: EditablePresetDraft) => {
+  const syncFromDraft = useCallback((next: EditablePresetDraft) => {
     setDraft(next);
     setSellText((next.sellMinCents / 100).toFixed(2));
     setBuylistText((next.buylistMinCents / 100).toFixed(2));
     setTier1Text((next.tier1Cents / 100).toFixed(2));
     setTier2Text((next.tier2Cents / 100).toFixed(2));
     setTier3Text((next.tier3Cents / 100).toFixed(2));
-  };
+  }, []);
 
   useEffect(() => {
     if (!visible || !preset) return;
@@ -482,7 +177,7 @@ export function PresetRuleEditor({
     syncFromDraft(
       createNew ? { ...extracted, name: `${extracted.name} (Custom)` } : extracted,
     );
-  }, [visible, preset, createNew]);
+  }, [visible, preset, createNew, syncFromDraft]);
 
   const builtinBaseline = useMemo(
     () => (preset ? getBuiltinPresetById(preset.id) : undefined),
@@ -527,7 +222,7 @@ export function PresetRuleEditor({
         {/* Header */}
         <View style={styles.header}>
           <View style={styles.headerLeft}>
-            <Text style={typography.heading}>
+            <Text style={styles.heading}>
               {createNew ? 'New Flagging Preset' : 'Edit Flagging Rules'}
             </Text>
             <Text style={styles.subtitle}>
@@ -541,7 +236,7 @@ export function PresetRuleEditor({
             style={styles.closeBtn}
             accessibilityLabel="Close rule editor"
           >
-            <Ionicons name="close" size={22} color={colors.textPrimary} />
+            <Ionicons name="close" size={22} color={scheme.onSurface} />
           </Pressable>
         </View>
 
@@ -558,7 +253,7 @@ export function PresetRuleEditor({
               value={draft.name}
               onChangeText={(name) => setDraft((d) => ({ ...d, name }))}
               placeholder="e.g. LGS Bulk Buylist"
-              placeholderTextColor={colors.textMuted}
+              placeholderTextColor={scheme.onSurfaceVariant}
             />
           </View>
 
@@ -566,7 +261,7 @@ export function PresetRuleEditor({
           <View style={styles.sectionCard}>
             <View style={styles.sectionTitleRow}>
               <View style={styles.sectionBadgeRow}>
-                <View style={[styles.dot, { backgroundColor: colors.pillGold }]} />
+                <View style={[styles.dot, { backgroundColor: scheme.signals.gold.fg }]} />
                 <Text style={styles.sectionTitle}>Sell / Value Rule</Text>
               </View>
               <Switch
@@ -574,8 +269,8 @@ export function PresetRuleEditor({
                 onValueChange={(sellEnabled) =>
                   setDraft((d) => ({ ...d, sellEnabled }))
                 }
-                trackColor={{ false: colors.border, true: colors.pillGold }}
-                thumbColor={colors.textPrimary}
+                trackColor={{ false: scheme.outlineVariant, true: scheme.signals.gold.fg }}
+                thumbColor={scheme.onSurface}
               />
             </View>
 
@@ -586,6 +281,8 @@ export function PresetRuleEditor({
               valueText={sellText}
               disabled={!draft.sellEnabled}
               step={50}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) => {
                 setSellText(text);
                 setDraft((d) => ({
@@ -615,8 +312,8 @@ export function PresetRuleEditor({
                 onValueChange={(buylistEnabled) =>
                   setDraft((d) => ({ ...d, buylistEnabled }))
                 }
-                trackColor={{ false: colors.border, true: colors.pillGold }}
-                thumbColor={colors.textPrimary}
+                trackColor={{ false: scheme.outlineVariant, true: scheme.signals.gold.fg }}
+                thumbColor={scheme.onSurface}
               />
             </View>
 
@@ -627,6 +324,8 @@ export function PresetRuleEditor({
                 valueText={buylistText}
                 disabled={!draft.sellEnabled}
                 step={100}
+                styles={styles}
+                iconColor={scheme.onSurface}
                 onChangeText={(text) => {
                   setBuylistText(text);
                   setDraft((d) => ({
@@ -647,7 +346,7 @@ export function PresetRuleEditor({
           <View style={styles.sectionCard}>
             <View style={styles.sectionTitleRow}>
               <View style={styles.sectionBadgeRow}>
-                <View style={[styles.dot, { backgroundColor: colors.pillCyan }]} />
+                <View style={[styles.dot, { backgroundColor: scheme.signals.commander.fg }]} />
                 <Text style={styles.sectionTitle}>Commander Watchlist Rule</Text>
               </View>
               <Switch
@@ -655,8 +354,8 @@ export function PresetRuleEditor({
                 onValueChange={(commanderEnabled) =>
                   setDraft((d) => ({ ...d, commanderEnabled }))
                 }
-                trackColor={{ false: colors.border, true: colors.pillCyan }}
-                thumbColor={colors.textPrimary}
+                trackColor={{ false: scheme.outlineVariant, true: scheme.signals.commander.fg }}
+                thumbColor={scheme.onSurface}
               />
             </View>
 
@@ -668,6 +367,8 @@ export function PresetRuleEditor({
               valueText={String(draft.commanderMinSynergyPct)}
               disabled={!draft.commanderEnabled}
               step={5}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) =>
                 setDraft((d) => ({
                   ...d,
@@ -697,6 +398,8 @@ export function PresetRuleEditor({
               valueText={String(draft.commanderMinInclusionPct)}
               disabled={!draft.commanderEnabled}
               step={5}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) =>
                 setDraft((d) => ({
                   ...d,
@@ -724,7 +427,7 @@ export function PresetRuleEditor({
           <View style={styles.sectionCard}>
             <View style={styles.sectionTitleRow}>
               <View style={styles.sectionBadgeRow}>
-                <View style={[styles.dot, { backgroundColor: colors.pillPurple }]} />
+                <View style={[styles.dot, { backgroundColor: scheme.signals.staple.fg }]} />
                 <Text style={styles.sectionTitle}>Global EDHREC Staples</Text>
               </View>
               <Switch
@@ -732,8 +435,8 @@ export function PresetRuleEditor({
                 onValueChange={(stapleEnabled) =>
                   setDraft((d) => ({ ...d, stapleEnabled }))
                 }
-                trackColor={{ false: colors.border, true: colors.pillPurple }}
-                thumbColor={colors.textPrimary}
+                trackColor={{ false: scheme.outlineVariant, true: scheme.signals.staple.fg }}
+                thumbColor={scheme.onSurface}
               />
             </View>
 
@@ -744,6 +447,8 @@ export function PresetRuleEditor({
               valueText={String(draft.edhrecMaxRank)}
               disabled={!draft.stapleEnabled}
               step={250}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) =>
                 setDraft((d) => ({
                   ...d,
@@ -768,6 +473,8 @@ export function PresetRuleEditor({
               valueText={String(draft.globalPlayrateMinPct)}
               disabled={!draft.stapleEnabled}
               step={2}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) =>
                 setDraft((d) => ({
                   ...d,
@@ -794,7 +501,7 @@ export function PresetRuleEditor({
           {/* 4. Price Chime Tiers (Eyes-Free Audio/Haptic) */}
           <View style={styles.sectionCard}>
             <View style={styles.sectionBadgeRow}>
-              <Ionicons name="musical-notes-outline" size={16} color={colors.pillGreen} />
+              <Ionicons name="musical-notes-outline" size={16} color={scheme.signals.green.fg} />
               <Text style={styles.sectionTitle}>Price Chime Tiers</Text>
             </View>
             <Text style={styles.tierSubtitle}>
@@ -806,6 +513,8 @@ export function PresetRuleEditor({
               prefix={currencySymbol}
               valueText={tier1Text}
               step={50}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) => {
                 setTier1Text(text);
                 setDraft((d) => ({
@@ -825,6 +534,8 @@ export function PresetRuleEditor({
               prefix={currencySymbol}
               valueText={tier2Text}
               step={100}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) => {
                 setTier2Text(text);
                 setDraft((d) => ({
@@ -844,6 +555,8 @@ export function PresetRuleEditor({
               prefix={currencySymbol}
               valueText={tier3Text}
               step={500}
+              styles={styles}
+              iconColor={scheme.onSurface}
               onChangeText={(text) => {
                 setTier3Text(text);
                 setDraft((d) => ({
@@ -863,14 +576,14 @@ export function PresetRuleEditor({
           <View style={styles.secondaryRow}>
             {builtinBaseline && !createNew ? (
               <Pressable onPress={handleResetBuiltin} style={styles.ghostBtn}>
-                <Ionicons name="refresh-outline" size={16} color={colors.textSecondary} />
+                <Ionicons name="refresh-outline" size={16} color={scheme.onSurfaceVariant} />
                 <Text style={styles.ghostBtnText}>Reset to Built-In Defaults</Text>
               </Pressable>
             ) : null}
 
             {preset && !preset.isBuiltin && !createNew ? (
               <Pressable onPress={handleDeleteCustom} style={styles.dangerBtn}>
-                <Ionicons name="trash-outline" size={16} color={colors.danger} />
+                <Ionicons name="trash-outline" size={16} color={scheme.error} />
                 <Text style={styles.dangerBtnText}>Delete Custom Preset</Text>
               </Pressable>
             ) : null}
@@ -898,7 +611,7 @@ export function PresetRuleEditor({
               pressed && styles.btnPressed,
             ]}
           >
-            <Ionicons name="checkmark" size={18} color={colors.textInverse} />
+            <Ionicons name="checkmark" size={18} color={scheme.onPrimary} />
             <Text style={styles.savePrimaryText}>
               {createNew ? 'Create & Activate' : 'Save Rules'}
             </Text>
@@ -909,239 +622,245 @@ export function PresetRuleEditor({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.bg,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-  },
-  headerLeft: {
-    flex: 1,
-    gap: 2,
-  },
-  subtitle: {
-    ...typography.caption,
-    fontSize: 12,
-  },
-  closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  scroll: {
-    flex: 1,
-  },
-  scrollContent: {
-    padding: spacing.lg,
-    gap: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  sectionCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  sectionLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textMuted,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  nameInput: {
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 10,
-    color: colors.textPrimary,
-    fontSize: 15,
-    fontWeight: '600',
-  },
-  sectionTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  sectionBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  dot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-  },
-  sectionTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  tierSubtitle: {
-    fontSize: 12,
-    color: colors.textMuted,
-  },
-  thresholdRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    paddingTop: spacing.xs,
-  },
-  rowDisabled: {
-    opacity: 0.4,
-  },
-  thresholdLabelWrap: {
-    flex: 1,
-    gap: 2,
-  },
-  thresholdLabel: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  thresholdHint: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  subToggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingTop: spacing.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-  },
-  stepperGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  stepBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  valueInputWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.bg,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingHorizontal: spacing.sm,
-    height: 34,
-    minWidth: 78,
-    justifyContent: 'center',
-  },
-  affixText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textMuted,
-  },
-  valueInput: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 13,
-    color: colors.textPrimary,
-    minWidth: 42,
-    textAlign: 'center',
-    paddingVertical: 0,
-  },
-  secondaryRow: {
-    gap: spacing.sm,
-  },
-  ghostBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    paddingVertical: 11,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  ghostBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  dangerBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    paddingVertical: 11,
-    borderRadius: radius.pill,
-    backgroundColor: colors.dangerBg,
-  },
-  dangerBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.danger,
-  },
-  footer: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    padding: spacing.lg,
-    backgroundColor: colors.surface,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  saveCopyBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 12,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  saveCopyText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  savePrimaryBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 12,
-  },
-  savePrimaryText: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.textInverse,
-  },
-  btnPressed: {
-    opacity: 0.8,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderBottomWidth: 1,
+      borderBottomColor: scheme.outlineVariant,
+    },
+    headerLeft: {
+      flex: 1,
+      gap: 2,
+    },
+    heading: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    subtitle: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    closeBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    scroll: {
+      flex: 1,
+    },
+    scrollContent: {
+      padding: tokens.space.lg,
+      gap: tokens.space.md,
+      paddingBottom: tokens.space.xxl,
+    },
+    sectionCard: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      padding: tokens.space.md,
+      gap: tokens.space.sm,
+    },
+    sectionLabel: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+      textTransform: 'uppercase',
+      letterSpacing: 0.5,
+    },
+    nameInput: {
+      backgroundColor: scheme.surface,
+      borderRadius: tokens.corner.md,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 10,
+      color: scheme.onSurface,
+      fontSize: 15,
+      fontWeight: '600',
+    },
+    sectionTitleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    },
+    sectionBadgeRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    dot: {
+      width: 10,
+      height: 10,
+      borderRadius: 5,
+    },
+    sectionTitle: {
+      fontSize: 15,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
+    tierSubtitle: {
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+    },
+    thresholdRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+      paddingTop: tokens.space.xs,
+    },
+    rowDisabled: {
+      opacity: 0.4,
+    },
+    thresholdLabelWrap: {
+      flex: 1,
+      gap: 2,
+    },
+    thresholdLabel: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    thresholdHint: {
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+    },
+    subToggleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingTop: tokens.space.sm,
+      borderTopWidth: 1,
+      borderTopColor: scheme.outlineVariant,
+    },
+    stepperGroup: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    stepBtn: {
+      width: 32,
+      height: 32,
+      borderRadius: tokens.corner.sm,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    valueInputWrap: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: scheme.surface,
+      borderRadius: tokens.corner.sm,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      paddingHorizontal: tokens.space.sm,
+      height: 34,
+      minWidth: 78,
+      justifyContent: 'center',
+    },
+    affixText: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+    },
+    valueInput: {
+      fontWeight: '600',
+      fontVariant: ['tabular-nums'],
+      fontSize: 13,
+      color: scheme.onSurface,
+      minWidth: 42,
+      textAlign: 'center',
+      paddingVertical: 0,
+    },
+    secondaryRow: {
+      gap: tokens.space.sm,
+    },
+    ghostBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs,
+      paddingVertical: 11,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    ghostBtnText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+    },
+    dangerBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs,
+      paddingVertical: 11,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.errorContainer,
+    },
+    dangerBtnText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onErrorContainer,
+    },
+    footer: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+      padding: tokens.space.lg,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderTopWidth: 1,
+      borderTopColor: scheme.outlineVariant,
+    },
+    saveCopyBtn: {
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 12,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    saveCopyText: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
+    savePrimaryBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs,
+      backgroundColor: scheme.primary,
+      borderRadius: tokens.corner.md,
+      paddingVertical: 12,
+    },
+    savePrimaryText: {
+      fontSize: 14,
+      fontWeight: '800',
+      color: scheme.onPrimary,
+    },
+    btnPressed: {
+      opacity: 0.8,
+    },
+  });
+}

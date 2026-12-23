@@ -2,10 +2,8 @@
  * CardDetailSheet — Full offline card detail modal:
  * - Front-face card art (`image_normal`), mana cost, color identity, type line
  * - Active printing selector + "Switch Printing" modal (`PrintingPicker`)
- * - All 4 marketplace prices side-by-side (TCGplayer USD, Card Kingdom Retail +
- *   live Buylist w/ `qty_buying`, Cardmarket EUR, Mana Pool USD) across Normal/Foil/Etched
- * - Global EDHREC rank & playrate %
- * - All matching active Watchlist Commanders (inclusion % + synergy %)
+ * - All 4 marketplace prices side-by-side (`CardMarketplacePriceGrid`)
+ * - Global EDHREC & Watchlist Commander hits (`CardEdhrecSections`)
  * - Local ownership summary (`ownedQty` in Binders, `wishlistQty` in Lists)
  * - Quick 1-tap "Add to Binder" & "Add to Wishlist" actions
  */
@@ -19,11 +17,10 @@ import {
   type Container,
   type Finish,
   type FlagSignals,
-  type PricingProvider,
   type Printing,
   type ScryfallLiveCard,
 } from '@manadrain/core';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -36,29 +33,24 @@ import {
   View,
 } from 'react-native';
 import type { CardDetailResult } from '../../db/catalogQueries';
-import type { OwnershipSummary } from '../../db/userRepository';
+import { EMPTY_OWNERSHIP } from '../../db/userRepository';
 import { useCollectionStore } from '../../store/collectionStore';
 import { getAppServices, hasAppServices } from '../../store/serviceRegistry';
 import { shouldUseLiveLookup, useSettingsStore } from '../../store/settingsStore';
 import { useWatchlistStore } from '../../store/watchlistStore';
-import { colors, radius, spacing, typography } from '../../theme';
-import { PROVIDER_SUBTITLES } from '../../utils';
-import { PrintingPicker } from './PrintingPicker';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
+import { FINISH_DISPLAY_LABELS, PROVIDER_DEFAULT_CURRENCY } from '../../utils';
 import {
   BucketBadge,
   ColorIdentityPips,
   EdhrecPill,
-  FINISH_DISPLAY_LABELS,
   OwnershipPill,
-  PROVIDER_DEFAULT_CURRENCY,
-  PROVIDER_DISPLAY_NAMES,
-  PROVIDER_SHORT_LABELS,
   PricePill,
-  formatCompactCount,
-  formatPriceCents,
-  formatSignedSynergy,
   sortCommanderHitsForDisplay,
 } from '../common/SignalBadges';
+import { CardEdhrecSections } from './CardEdhrecSections';
+import { CardMarketplacePriceGrid, findPrice } from './CardMarketplacePriceGrid';
+import { PrintingPicker } from './PrintingPicker';
 
 export interface CardDetailSheetProps {
   visible: boolean;
@@ -71,31 +63,6 @@ export interface CardDetailSheetProps {
   onPrintingChanged?: (printing: Printing, finish: Finish) => void;
 }
 
-const EMPTY_OWNERSHIP: OwnershipSummary = {
-  ownedQty: 0,
-  wishlistQty: 0,
-  deckCount: 0,
-};
-
-const ALL_PROVIDERS: readonly PricingProvider[] = [
-  'tcgplayer',
-  'cardkingdom',
-  'cardmarket',
-  'manapool',
-];
-
-const ALL_FINISHES: readonly Finish[] = ['nonfoil', 'foil', 'etched'];
-
-function findPrice(
-  prices: readonly CardPrice[],
-  provider: PricingProvider,
-  finish: Finish,
-): CardPrice | null {
-  return (
-    prices.find((p) => p.provider === provider && p.finish === finish) ?? null
-  );
-}
-
 export function CardDetailSheet({
   visible,
   oracleId,
@@ -105,6 +72,9 @@ export function CardDetailSheet({
   onClose,
   onPrintingChanged,
 }: CardDetailSheetProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const lookupMode = useSettingsStore((s) => s.lookupMode);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
@@ -137,6 +107,7 @@ export function CardDetailSheet({
   const preferLive = shouldUseLiveLookup(lookupMode, catalogAttached);
 
   // Sync initial selection when opening a new card
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection when switching to a different oracleId
   useEffect(() => {
     if (!visible) {
       setPrintingPickerOpen(false);
@@ -431,7 +402,7 @@ export function CardDetailSheet({
       <SafeAreaView style={styles.container}>
         <View style={styles.header}>
           <View style={styles.headerLeft}>
-            <Text style={typography.heading} numberOfLines={1}>
+            <Text style={styles.heading} numberOfLines={1}>
               {detail?.card.name ?? 'Card Detail'}
             </Text>
             {detail ? (
@@ -460,7 +431,7 @@ export function CardDetailSheet({
             style={styles.closeBtn}
             accessibilityLabel="Close card detail"
           >
-            <Ionicons name="close" size={22} color={colors.textPrimary} />
+            <Ionicons name="close" size={22} color={scheme.onSurface} />
           </Pressable>
         </View>
 
@@ -468,16 +439,16 @@ export function CardDetailSheet({
           <View style={styles.emptyState}>
             {liveLoading ? (
               <>
-                <ActivityIndicator size="small" color={colors.accent} />
-                <Text style={typography.body}>Loading card from Scryfall...</Text>
+                <ActivityIndicator size="small" color={scheme.primary} />
+                <Text style={styles.body}>Loading card from Scryfall...</Text>
               </>
             ) : (
               <>
-                <Ionicons name="alert-circle-outline" size={32} color={colors.textMuted} />
-                <Text style={typography.body}>
+                <Ionicons name="alert-circle-outline" size={32} color={scheme.onSurfaceVariant} />
+                <Text style={styles.body}>
                   {liveError ? 'Could not load live card details.' : 'Card details unavailable.'}
                 </Text>
-                <Text style={typography.caption}>
+                <Text style={styles.caption}>
                   {liveError ??
                     'Ensure you have a connection or download the offline catalog in Settings.'}
                 </Text>
@@ -496,8 +467,8 @@ export function CardDetailSheet({
                 <Image source={{ uri: artUri }} style={styles.cardArt} resizeMode="contain" />
               ) : (
                 <View style={styles.cardArtPlaceholder}>
-                  <Ionicons name="image-outline" size={32} color={colors.textMuted} />
-                  <Text style={typography.micro}>Offline Art</Text>
+                  <Ionicons name="image-outline" size={32} color={scheme.onSurfaceVariant} />
+                  <Text style={styles.micro}>Offline Art</Text>
                 </View>
               )}
 
@@ -578,14 +549,14 @@ export function CardDetailSheet({
                     pressed && styles.btnPressed,
                   ]}
                 >
-                  <Ionicons name="layers-outline" size={16} color={colors.accent} />
+                  <Ionicons name="layers-outline" size={16} color={scheme.primary} />
                   <Text style={styles.switchPrintingText}>
                     Switch Printing ({detail.printings.length})
                   </Text>
                   <Ionicons
                     name="chevron-forward"
                     size={16}
-                    color={colors.textMuted}
+                    color={scheme.onSurfaceVariant}
                     style={{ marginLeft: 'auto' }}
                   />
                 </Pressable>
@@ -595,7 +566,7 @@ export function CardDetailSheet({
             {/* Quick Ownership & Add to Binder / Wishlist */}
             <View style={styles.sectionCard}>
               <View style={styles.sectionHeader}>
-                <Text style={styles.sectionTitle}>Collection & Ownership</Text>
+                <Text style={styles.sectionTitle}>Collection &amp; Ownership</Text>
                 <OwnershipPill
                   ownedQty={detail.ownership.ownedQty}
                   wishlistQty={detail.ownership.wishlistQty}
@@ -656,7 +627,7 @@ export function CardDetailSheet({
                     pressed && styles.btnPressed,
                   ]}
                 >
-                  <Ionicons name="add-circle-outline" size={18} color={colors.textInverse} />
+                  <Ionicons name="add-circle-outline" size={18} color={scheme.onPrimary} />
                   <Text style={styles.primaryActionText} numberOfLines={1}>
                     Add to {activeBinder?.name ?? 'Binder'}
                   </Text>
@@ -669,7 +640,7 @@ export function CardDetailSheet({
                     pressed && styles.btnPressed,
                   ]}
                 >
-                  <Ionicons name="bookmark-outline" size={18} color={colors.accent} />
+                  <Ionicons name="bookmark-outline" size={18} color={scheme.primary} />
                   <Text style={styles.secondaryActionText} numberOfLines={1}>
                     {activeList?.name ?? 'Wishlist'}
                   </Text>
@@ -706,271 +677,23 @@ export function CardDetailSheet({
 
               {actionToast ? (
                 <View style={styles.toastBanner}>
-                  <Ionicons name="checkmark-circle" size={16} color={colors.success} />
+                  <Ionicons name="checkmark-circle" size={16} color={scheme.signals.green.fg} />
                   <Text style={styles.toastText}>{actionToast}</Text>
                 </View>
               ) : null}
             </View>
 
-            {/* All 4 Marketplace Prices Side-by-Side across Normal / Foil / Etched */}
-            <View style={styles.sectionCard}>
-              <View style={styles.sectionHeader}>
-                <Text style={styles.sectionTitle}>All 4 Marketplaces</Text>
-                <Text style={typography.micro}>
-                  Active: {PROVIDER_SHORT_LABELS[pricingProvider]}
-                </Text>
-              </View>
+            <CardMarketplacePriceGrid
+              prices={activePrintingPrices}
+              pricingProvider={pricingProvider}
+              effectiveFinish={effectiveFinish}
+            />
 
-              {/* Column header */}
-              <View style={styles.priceTableHeader}>
-                <Text style={[styles.priceHeaderCell, styles.providerCol]}>
-                  Marketplace
-                </Text>
-                {ALL_FINISHES.map((finish) => (
-                  <Text
-                    key={finish}
-                    style={[
-                      styles.priceHeaderCell,
-                      styles.finishCol,
-                      finish === effectiveFinish && styles.priceHeaderCellActive,
-                    ]}
-                  >
-                    {FINISH_DISPLAY_LABELS[finish]}
-                  </Text>
-                ))}
-              </View>
-
-              {/* 4 provider rows */}
-              {ALL_PROVIDERS.map((provider) => {
-                const isActiveProvider = provider === pricingProvider;
-                const defaultCurrency = PROVIDER_DEFAULT_CURRENCY[provider];
-                const isCardKingdom = provider === 'cardkingdom';
-
-                return (
-                  <View
-                    key={provider}
-                    style={[
-                      styles.priceRow,
-                      isActiveProvider && styles.priceRowActive,
-                    ]}
-                  >
-                    <View style={styles.priceRowMain}>
-                      <View style={styles.providerCol}>
-                        <View style={styles.providerNameRow}>
-                          <Text
-                            style={[
-                              styles.providerName,
-                              isActiveProvider && styles.providerNameActive,
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {PROVIDER_DISPLAY_NAMES[provider]}
-                          </Text>
-                        </View>
-                        <Text style={styles.providerSub} numberOfLines={1}>
-                          {PROVIDER_SUBTITLES[provider]}
-                        </Text>
-                      </View>
-
-                      {ALL_FINISHES.map((finish) => {
-                        const row = findPrice(activePrintingPrices, provider, finish);
-                        const isSelectedCell =
-                          isActiveProvider && finish === effectiveFinish;
-                        const currency = row?.currency ?? defaultCurrency;
-                        const marketStr = formatPriceCents(row?.marketCents, currency);
-                        const lowStr =
-                          row?.lowCents !== null && row?.lowCents !== undefined
-                            ? formatPriceCents(row.lowCents, currency)
-                            : null;
-
-                        return (
-                          <View
-                            key={finish}
-                            style={[
-                              styles.finishCol,
-                              styles.priceCell,
-                              isSelectedCell && styles.priceCellActive,
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.priceValue,
-                                row?.marketCents == null && styles.priceMuted,
-                                isSelectedCell && styles.priceValueActive,
-                              ]}
-                            >
-                              {marketStr}
-                            </Text>
-                            {lowStr ? (
-                              <Text style={styles.priceLowText}>Low {lowStr}</Text>
-                            ) : null}
-                          </View>
-                        );
-                      })}
-                    </View>
-
-                    {/* Card Kingdom Live Buylist sub-row with qty_buying */}
-                    {isCardKingdom ? (
-                      <View style={styles.buylistSubRow}>
-                        <View style={styles.providerCol}>
-                          <Text style={styles.buylistLabel}>CK Live Buylist</Text>
-                        </View>
-                        {ALL_FINISHES.map((finish) => {
-                          const row = findPrice(
-                            activePrintingPrices,
-                            'cardkingdom',
-                            finish,
-                          );
-                          const hasBuylist =
-                            row?.buylistCents !== null &&
-                            row?.buylistCents !== undefined;
-                          const qty = row?.buylistQty ?? 0;
-                          const isBuying = hasBuylist && qty > 0;
-
-                          return (
-                            <View key={finish} style={[styles.finishCol, styles.priceCell]}>
-                              <Text
-                                style={[
-                                  styles.buylistPrice,
-                                  isBuying ? styles.buylistBuying : styles.priceMuted,
-                                ]}
-                              >
-                                {hasBuylist
-                                  ? formatPriceCents(row!.buylistCents, 'USD')
-                                  : '—'}
-                              </Text>
-                              {hasBuylist ? (
-                                <Text
-                                  style={[
-                                    styles.buylistQtyText,
-                                    isBuying
-                                      ? styles.buylistQtyActive
-                                      : styles.buylistQtyZero,
-                                  ]}
-                                >
-                                  {isBuying ? `Buy ×${qty}` : 'Qty 0'}
-                                </Text>
-                              ) : null}
-                            </View>
-                          );
-                        })}
-                      </View>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
-
-            {/* Global EDHREC Section */}
-            <View style={styles.sectionCard}>
-              <View style={styles.sectionHeader}>
-                <Text style={styles.sectionTitle}>Global EDHREC</Text>
-                <EdhrecPill
-                  rank={detail.card.edhrecRank}
-                  playratePct={detail.card.globalPlayratePct}
-                />
-              </View>
-              <View style={styles.edhrecMetricsRow}>
-                <View style={styles.edhrecMetric}>
-                  <Text style={styles.metricLabel}>Rank</Text>
-                  <Text style={styles.metricValue}>
-                    {detail.card.edhrecRank !== null
-                      ? `#${detail.card.edhrecRank.toLocaleString()}`
-                      : 'Unranked'}
-                  </Text>
-                </View>
-                <View style={styles.edhrecMetric}>
-                  <Text style={styles.metricLabel}>Playrate</Text>
-                  <Text style={styles.metricValue}>
-                    {detail.card.globalPlayratePct !== null
-                      ? `${detail.card.globalPlayratePct.toFixed(1)}%`
-                      : '—'}
-                  </Text>
-                </View>
-                <View style={styles.edhrecMetric}>
-                  <Text style={styles.metricLabel}>Decks</Text>
-                  <Text style={styles.metricValue}>
-                    {detail.card.globalNumDecks !== null
-                      ? `${formatCompactCount(detail.card.globalNumDecks)}${
-                          detail.card.globalPotentialDecks
-                            ? ` / ${formatCompactCount(detail.card.globalPotentialDecks)}`
-                            : ''
-                        }`
-                      : '—'}
-                  </Text>
-                </View>
-                {detail.card.salt !== null ? (
-                  <View style={styles.edhrecMetric}>
-                    <Text style={styles.metricLabel}>Salt</Text>
-                    <Text style={styles.metricValue}>{detail.card.salt.toFixed(2)}</Text>
-                  </View>
-                ) : null}
-              </View>
-            </View>
-
-            {/* Watchlist Commander Hits Section */}
-            <View style={styles.sectionCard}>
-              <View style={styles.sectionHeader}>
-                <Text style={styles.sectionTitle}>Watchlist Commanders</Text>
-                <Text style={typography.micro}>
-                  {commanderHits.length} {commanderHits.length === 1 ? 'hit' : 'hits'} ·{' '}
-                  {ramStats.activeCommanderCount} active
-                </Text>
-              </View>
-
-              {commanderHits.length === 0 ? (
-                <Text style={typography.caption}>
-                  {ramStats.activeCommanderCount === 0
-                    ? 'No active commanders in your Watchlist. Add commanders in the Watchlist tab for instant offline synergy hits.'
-                    : 'Not listed in the top EDHREC recommendations for your active Watchlist commanders.'}
-                </Text>
-              ) : (
-                <View style={styles.commanderList}>
-                  {commanderHits.map((hit) => {
-                    const synPct = Math.round(hit.synergy * 100);
-                    return (
-                      <View
-                        key={`${hit.commanderId}-${hit.cardSlug}`}
-                        style={styles.commanderHitRow}
-                      >
-                        <View style={styles.commanderHitLeft}>
-                          <View style={styles.commanderNameLine}>
-                            <ColorIdentityPips
-                              colorIdentity={hit.colorIdentity}
-                              size="sm"
-                            />
-                            <Text style={styles.commanderName} numberOfLines={1}>
-                              {hit.commanderName}
-                            </Text>
-                          </View>
-                          <Text style={styles.commanderCategory}>
-                            {hit.category} · {formatCompactCount(hit.numDecks)} /{' '}
-                            {formatCompactCount(hit.potentialDecks)} decks
-                          </Text>
-                        </View>
-                        <View style={styles.commanderHitStats}>
-                          <Text style={styles.inclusionVal}>
-                            {Math.round(hit.inclusionPct)}%
-                          </Text>
-                          <Text
-                            style={[
-                              styles.synergyVal,
-                              synPct >= 15
-                                ? styles.synergyHigh
-                                : synPct >= 0
-                                  ? styles.synergyPos
-                                  : styles.synergyNeg,
-                            ]}
-                          >
-                            {formatSignedSynergy(hit.synergy)} syn
-                          </Text>
-                        </View>
-                      </View>
-                    );
-                  })}
-                </View>
-              )}
-            </View>
+            <CardEdhrecSections
+              card={detail.card}
+              commanderHits={commanderHits}
+              activeCommanderCount={ramStats.activeCommanderCount}
+            />
           </ScrollView>
         )}
 
@@ -992,511 +715,332 @@ export function CardDetailSheet({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.bg,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    gap: spacing.md,
-  },
-  headerLeft: {
-    flex: 1,
-    gap: 4,
-  },
-  headerSubRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    flexWrap: 'wrap',
-  },
-  manaCostText: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 12,
-    color: colors.textSecondary,
-  },
-  closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  scroll: {
-    flex: 1,
-  },
-  scrollContent: {
-    padding: spacing.lg,
-    gap: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  emptyState: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: spacing.xl,
-    gap: spacing.sm,
-  },
-  heroCard: {
-    flexDirection: 'row',
-    gap: spacing.md,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-  },
-  cardArt: {
-    width: 120,
-    height: 168,
-    borderRadius: radius.md,
-    backgroundColor: colors.bg,
-  },
-  cardArtPlaceholder: {
-    width: 120,
-    height: 168,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-  },
-  heroMeta: {
-    flex: 1,
-    gap: spacing.sm,
-  },
-  typeLine: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  printingSummary: {
-    gap: 3,
-  },
-  printingBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    flexWrap: 'wrap',
-  },
-  setCodePill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  setCodeText: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  rarityCapitalized: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-    textTransform: 'capitalize',
-  },
-  releaseYear: {
-    fontSize: 11,
-    color: colors.textMuted,
-    fontVariant: ['tabular-nums'],
-  },
-  setNameText: {
-    fontSize: 12,
-    color: colors.textMuted,
-  },
-  heroSignals: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  finishSelectorRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  finishToggle: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 5,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.bg,
-  },
-  finishToggleActive: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  finishToggleText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  finishToggleTextActive: {
-    color: colors.accent,
-  },
-  switchPrintingBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 8,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  switchPrintingText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  sectionCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  sectionTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  ownershipStatsRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  ownershipStatBox: {
-    flex: 1,
-    backgroundColor: colors.bg,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.sm,
-    alignItems: 'center',
-    gap: 2,
-  },
-  ownershipStatVal: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 18,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  ownershipStatLabel: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  containerChips: {
-    gap: spacing.xs,
-  },
-  containerChip: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  containerChipActive: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  containerChipText: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    fontWeight: '600',
-  },
-  containerChipTextActive: {
-    color: colors.accent,
-  },
-  quickActionRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  primaryActionBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.md,
-  },
-  primaryActionText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-  secondaryActionBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.accent,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.md,
-  },
-  secondaryActionText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  btnPressed: {
-    opacity: 0.78,
-  },
-  toastBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.pillGreenBg,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 8,
-  },
-  toastText: {
-    flex: 1,
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.pillGreen,
-  },
-  priceTableHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingBottom: spacing.xs,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-  },
-  priceHeaderCell: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.textMuted,
-    textTransform: 'uppercase',
-    letterSpacing: 0.4,
-  },
-  priceHeaderCellActive: {
-    color: colors.accent,
-  },
-  providerCol: {
-    flex: 1.45,
-    paddingRight: spacing.xs,
-  },
-  finishCol: {
-    flex: 1,
-    alignItems: 'flex-end',
-  },
-  priceRow: {
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    backgroundColor: colors.bg,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.sm,
-    gap: spacing.xs,
-  },
-  priceRowActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.surfaceElevated,
-  },
-  priceRowMain: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  providerNameRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  providerName: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  providerNameActive: {
-    color: colors.accent,
-  },
-  providerSub: {
-    fontSize: 10,
-    color: colors.textMuted,
-  },
-  priceCell: {
-    paddingHorizontal: 4,
-    paddingVertical: 2,
-    borderRadius: 4,
-  },
-  priceCellActive: {
-    backgroundColor: colors.accentMuted,
-  },
-  priceValue: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 13,
-    color: colors.textPrimary,
-  },
-  priceValueActive: {
-    color: colors.accent,
-    fontWeight: '800',
-  },
-  priceMuted: {
-    color: colors.textMuted,
-  },
-  priceLowText: {
-    fontSize: 10,
-    color: colors.textMuted,
-    fontVariant: ['tabular-nums'],
-  },
-  buylistSubRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingTop: spacing.xs,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-  },
-  buylistLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.pillGold,
-  },
-  buylistPrice: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 12,
-  },
-  buylistBuying: {
-    color: colors.pillGold,
-  },
-  buylistQtyText: {
-    fontSize: 10,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  buylistQtyActive: {
-    color: colors.pillGreen,
-  },
-  buylistQtyZero: {
-    color: colors.textMuted,
-  },
-  edhrecMetricsRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  edhrecMetric: {
-    flex: 1,
-    backgroundColor: colors.bg,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    padding: spacing.sm,
-    gap: 2,
-  },
-  metricLabel: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  metricValue: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  commanderList: {
-    gap: spacing.xs,
-  },
-  commanderHitRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: colors.bg,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.sm,
-    gap: spacing.sm,
-  },
-  commanderHitLeft: {
-    flex: 1,
-    gap: 3,
-  },
-  commanderNameLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  commanderName: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  commanderCategory: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  commanderHitStats: {
-    alignItems: 'flex-end',
-    gap: 2,
-  },
-  inclusionVal: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.pillCyan,
-  },
-  synergyVal: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  synergyHigh: {
-    color: colors.pillGreen,
-  },
-  synergyPos: {
-    color: colors.textSecondary,
-  },
-  synergyNeg: {
-    color: colors.danger,
-  },
-  liveChip: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillCyanBg,
-    borderWidth: 1,
-    borderColor: colors.pillCyan,
-  },
-  liveChipText: {
-    fontSize: 9,
-    fontWeight: '800',
-    color: colors.pillCyan,
-    letterSpacing: 0.4,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderBottomWidth: 1,
+      borderBottomColor: scheme.outlineVariant,
+      gap: tokens.space.md,
+    },
+    headerLeft: {
+      flex: 1,
+      gap: 4,
+    },
+    heading: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    body: {
+      ...tokens.typeScale.bodyLarge,
+      color: scheme.onSurface,
+    },
+    caption: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    micro: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+    },
+    headerSubRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+      flexWrap: 'wrap',
+    },
+    manaCostText: {
+      fontWeight: '600',
+      fontVariant: ['tabular-nums'],
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+    },
+    closeBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    scroll: {
+      flex: 1,
+    },
+    scrollContent: {
+      padding: tokens.space.lg,
+      gap: tokens.space.md,
+      paddingBottom: tokens.space.xxl,
+    },
+    emptyState: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: tokens.space.xl,
+      gap: tokens.space.sm,
+    },
+    heroCard: {
+      flexDirection: 'row',
+      gap: tokens.space.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      padding: tokens.space.md,
+    },
+    cardArt: {
+      width: 120,
+      height: 168,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surface,
+    },
+    cardArtPlaceholder: {
+      width: 120,
+      height: 168,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs,
+    },
+    heroMeta: {
+      flex: 1,
+      gap: tokens.space.sm,
+    },
+    typeLine: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+    },
+    printingSummary: {
+      gap: 3,
+    },
+    printingBadgeRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      flexWrap: 'wrap',
+    },
+    setCodePill: {
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+    },
+    setCodeText: {
+      fontSize: 11,
+      fontWeight: '800',
+      color: scheme.onSurface,
+    },
+    rarityCapitalized: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+      textTransform: 'capitalize',
+    },
+    releaseYear: {
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+      fontVariant: ['tabular-nums'],
+    },
+    setNameText: {
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+    },
+    heroSignals: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: tokens.space.xs,
+    },
+    finishSelectorRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: tokens.space.xs,
+    },
+    finishToggle: {
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 5,
+      borderRadius: tokens.corner.sm,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      backgroundColor: scheme.surface,
+    },
+    finishToggleActive: {
+      backgroundColor: scheme.primaryContainer,
+      borderColor: scheme.primary,
+    },
+    finishToggleText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+    },
+    finishToggleTextActive: {
+      color: scheme.onPrimaryContainer,
+    },
+    switchPrintingBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 8,
+      borderRadius: tokens.corner.sm,
+      backgroundColor: scheme.surfaceContainer,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+    },
+    switchPrintingText: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
+    sectionCard: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      padding: tokens.space.md,
+      gap: tokens.space.sm,
+    },
+    sectionHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+    },
+    sectionTitle: {
+      fontSize: 15,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
+    ownershipStatsRow: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+    },
+    ownershipStatBox: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+      borderRadius: tokens.corner.sm,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      paddingVertical: tokens.space.sm,
+      paddingHorizontal: tokens.space.sm,
+      alignItems: 'center',
+      gap: 2,
+    },
+    ownershipStatVal: {
+      fontVariant: ['tabular-nums'],
+      fontSize: 18,
+      fontWeight: '800',
+      color: scheme.onSurface,
+    },
+    ownershipStatLabel: {
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+    },
+    containerChips: {
+      gap: tokens.space.xs,
+    },
+    containerChip: {
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 4,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surface,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    containerChipActive: {
+      backgroundColor: scheme.primaryContainer,
+      borderColor: scheme.primary,
+    },
+    containerChipText: {
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+      fontWeight: '600',
+    },
+    containerChipTextActive: {
+      color: scheme.onPrimaryContainer,
+    },
+    quickActionRow: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+    },
+    primaryActionBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs,
+      backgroundColor: scheme.primary,
+      borderRadius: tokens.corner.md,
+      paddingVertical: 11,
+      paddingHorizontal: tokens.space.md,
+    },
+    primaryActionText: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.onPrimary,
+    },
+    secondaryActionBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs,
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      borderWidth: 1,
+      borderColor: scheme.primary,
+      paddingVertical: 11,
+      paddingHorizontal: tokens.space.md,
+    },
+    secondaryActionText: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.primary,
+    },
+    btnPressed: {
+      opacity: 0.78,
+    },
+    toastBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+      backgroundColor: scheme.signals.green.bg,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 8,
+    },
+    toastText: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.signals.green.fg,
+    },
+    liveChip: {
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.commander.bg,
+      borderWidth: 1,
+      borderColor: scheme.signals.commander.fg,
+    },
+    liveChipText: {
+      fontSize: 9,
+      fontWeight: '800',
+      color: scheme.signals.commander.fg,
+      letterSpacing: 0.4,
+    },
+  });
+}

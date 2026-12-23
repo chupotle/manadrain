@@ -8,14 +8,10 @@ import {
   formatErrorRowsCsv,
   importCsvContent,
   type CardPrice,
-  type Container,
   type CsvFormat,
   type CsvImportMode,
-  type CsvRowError,
   type Currency,
-  type FlagBadge,
   type FlagSignals,
-  type ImportMergeableEntry,
   type ManaBoxExportRow,
   type MoxfieldExportRow,
   type OracleCard,
@@ -23,33 +19,27 @@ import {
 } from '@manadrain/core';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
-import * as Sharing from 'expo-sharing';
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Alert,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { Alert, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { EMPTY_OWNERSHIP } from '../../db/userRepository';
 import {
   useCollectionStore,
   type TriagedImportItem,
 } from '../../store/collectionStore';
 import { getAppServices, hasAppServices } from '../../store/serviceRegistry';
 import { useSettingsStore } from '../../store/settingsStore';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
+import { BUCKET_ORDER } from '../../utils';
+import { shareCsvFile } from '../../utils/shareCsv';
 import {
-  badgeToneColors,
-  bucketTheme,
-  colors,
-  radius,
-  spacing,
-  typography,
-} from '../../theme';
-import { BUCKET_ORDER, formatPriceCents } from '../../utils';
+  FORMAT_LABELS,
+  groupByBucket,
+  type FormatSelection,
+  type MergeableEntryWithNotes,
+  type TriageSessionState,
+} from './csvTriageHelpers';
+import { CsvTriageInputPhase } from './CsvTriageInputPhase';
+import { CsvTriageResultsPhase } from './CsvTriageResultsPhase';
 
 export interface CsvTriageModalProps {
   visible: boolean;
@@ -58,134 +48,15 @@ export interface CsvTriageModalProps {
   onCompleted?: () => void;
 }
 
-type FormatSelection = 'auto' | CsvFormat;
-
-interface TriageSessionState {
-  format: CsvFormat;
-  mode: CsvImportMode;
-  totalRows: number;
-  matchedCount: number;
-  elapsedMs: number;
-  directImported: boolean;
-  errors: CsvRowError[];
-  errorCsv: string | null;
-  itemsByBucket: Record<TriageBucket, TriagedImportItem[]>;
-  committedBuckets: Partial<Record<TriageBucket, string>>;
-  bulkDiscarded: boolean;
-}
-
-interface MergeableEntryWithNotes extends ImportMergeableEntry {
-  notes?: string | null;
-}
-
-interface CommanderSubGroup {
-  commanderSlug: string;
-  commanderName: string;
-  items: TriagedImportItem[];
-  totalCards: number;
-  totalCents: number;
-}
-
-const FORMAT_LABELS: Record<CsvFormat, string> = {
-  manabox: 'ManaBox CSV',
-  moxfield: 'Moxfield CSV',
-  mtga: 'MTGA / Decklist Text',
-};
-
-const IMPORT_MODES: ReadonlyArray<{
-  value: CsvImportMode;
-  label: string;
-  hint: string;
-}> = [
-  { value: 'merge', label: 'Merge', hint: 'Combine matching printings & sum qty' },
-  { value: 'add', label: 'Add', hint: 'Append as separate lots' },
-  { value: 'replace', label: 'Replace', hint: 'Overwrite target container' },
-];
-
-async function writeAndShareCsv(
-  filename: string,
-  csvContent: string,
-  dialogTitle: string,
-): Promise<void> {
-  const baseDir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
-  if (!baseDir) {
-    Alert.alert('Export Ready', `Generated ${filename} (${csvContent.length} bytes).`);
-    return;
-  }
-  const fileUri = `${baseDir}${filename}`;
-  await FileSystem.writeAsStringAsync(fileUri, csvContent, {
-    encoding: FileSystem.EncodingType.UTF8,
-  });
-
-  const canShare = await Sharing.isAvailableAsync();
-  if (canShare) {
-    await Sharing.shareAsync(fileUri, {
-      mimeType: 'text/csv',
-      UTI: 'public.comma-separated-values-text',
-      dialogTitle,
-    });
-  } else {
-    Alert.alert('CSV Exported', `Saved ${filename} to:\n${fileUri}`);
-  }
-}
-
-function groupByBucket(items: readonly TriagedImportItem[]): Record<TriageBucket, TriagedImportItem[]> {
-  const grouped: Record<TriageBucket, TriagedImportItem[]> = {
-    sell: [],
-    commander: [],
-    staple: [],
-    bulk: [],
-  };
-  for (const item of items) {
-    grouped[item.evaluation.bucket].push(item);
-  }
-  return grouped;
-}
-
-function groupCommanderItems(items: readonly TriagedImportItem[]): CommanderSubGroup[] {
-  const bySlug = new Map<string, CommanderSubGroup>();
-  for (const item of items) {
-    const top = item.evaluation.topCommanderHit;
-    const slug = top?.commanderSlug ?? '_other';
-    const name = top?.commanderName ?? 'Watchlist Commander';
-    let group = bySlug.get(slug);
-    if (!group) {
-      group = {
-        commanderSlug: slug,
-        commanderName: name,
-        items: [],
-        totalCards: 0,
-        totalCents: 0,
-      };
-      bySlug.set(slug, group);
-    }
-    group.items.push(item);
-    group.totalCards += item.entry.quantity;
-    group.totalCents += (item.evaluation.evaluatedPriceCents ?? 0) * item.entry.quantity;
-  }
-  return Array.from(bySlug.values()).sort((a, b) => b.totalCards - a.totalCards);
-}
-
-function computeBucketStats(items: readonly TriagedImportItem[]): {
-  totalCards: number;
-  uniqueRows: number;
-  totalCents: number;
-} {
-  let totalCards = 0;
-  let totalCents = 0;
-  for (const item of items) {
-    totalCards += item.entry.quantity;
-    totalCents += (item.evaluation.evaluatedPriceCents ?? 0) * item.entry.quantity;
-  }
-  return { totalCards, uniqueRows: items.length, totalCents };
-}
-
 export function CsvTriageModal({
   visible,
   defaultContainerId,
   onClose,
   onCompleted,
 }: CsvTriageModalProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const containers = useCollectionStore((s) => s.containers);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const priceMetric = useSettingsStore((s) => s.priceMetric);
@@ -209,7 +80,10 @@ export function CsvTriageModal({
   useEffect(() => {
     if (visible) {
       const initialTarget =
-        defaultContainerId ?? containers.find((c) => c.type === 'binder')?.id ?? containers[0]?.id ?? null;
+        defaultContainerId ??
+        containers.find((c) => c.type === 'binder')?.id ??
+        containers[0]?.id ??
+        null;
       setTargetContainerId(defaultContainerId ?? null);
       setCommitTargetId(initialTarget);
     }
@@ -294,11 +168,7 @@ export function CsvTriageModal({
       }
 
       const commanderHits = ramCache.lookup(entry.oracleId, oracle?.edhrecSlug);
-      const ownership = ownershipMap[entry.oracleId] ?? {
-        ownedQty: 0,
-        wishlistQty: 0,
-        deckCount: 0,
-      };
+      const ownership = ownershipMap[entry.oracleId] ?? EMPTY_OWNERSHIP;
 
       const signals: FlagSignals = {
         oracleId: entry.oracleId,
@@ -487,7 +357,7 @@ export function CsvTriageModal({
 
     Alert.alert(
       'Bucket Committed',
-      `Committed ${committedCardCount} card${committedCardCount === 1 ? '' : 's'} from ${bucketTheme[bucket].label} to "${destination.name}" (${importMode} mode).`,
+      `Committed ${committedCardCount} card${committedCardCount === 1 ? '' : 's'} from ${scheme.buckets[bucket].label} to "${destination.name}" (${importMode} mode).`,
     );
   };
 
@@ -500,7 +370,7 @@ export function CsvTriageModal({
     if (items.length === 0) return;
 
     const { catalogQueries } = getAppServices();
-    const bucketLabel = bucketTheme[bucket].label;
+    const bucketLabel = scheme.buckets[bucket].label;
     let csvContent: string;
 
     if (format === 'moxfield') {
@@ -546,11 +416,11 @@ export function CsvTriageModal({
     }
 
     try {
-      await writeAndShareCsv(
-        `manadrain-${bucket}-${format}.csv`,
+      await shareCsvFile({
+        filename: `manadrain-${bucket}-${format}.csv`,
         csvContent,
-        `Export ${bucketLabel} (${format === 'manabox' ? 'ManaBox' : 'Moxfield'} CSV)`,
-      );
+        dialogTitle: `Export ${bucketLabel} (${format === 'manabox' ? 'ManaBox' : 'Moxfield'} CSV)`,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       Alert.alert('Export Failed', message);
@@ -583,11 +453,11 @@ export function CsvTriageModal({
     const csvContent = triage.errorCsv ?? formatErrorRowsCsv(triage.errors);
     if (!csvContent) return;
     try {
-      await writeAndShareCsv(
-        'manadrain-import-errors.csv',
+      await shareCsvFile({
+        filename: 'manadrain-import-errors.csv',
         csvContent,
-        'Export Unmatched Import Rows CSV',
-      );
+        dialogTitle: 'Export Unmatched Import Rows CSV',
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       Alert.alert('Export Failed', message);
@@ -599,80 +469,6 @@ export function CsvTriageModal({
     setShowErrorsDetail(false);
     onClose();
   };
-
-  const renderBadge = (badge: FlagBadge, idx: number) => {
-    const tone = badgeToneColors[badge.tone];
-    return (
-      <View
-        key={`${badge.kind}-${badge.label}-${idx}`}
-        style={[
-          styles.signalPill,
-          { backgroundColor: tone.bg, borderColor: tone.border },
-        ]}
-      >
-        <Text style={[styles.signalPillText, { color: tone.text }]} numberOfLines={1}>
-          {badge.label}
-        </Text>
-      </View>
-    );
-  };
-
-  const renderTriagedRow = (item: TriagedImportItem, index: number) => {
-    const unitCents = item.evaluation.evaluatedPriceCents;
-    const lineCents = unitCents !== null ? unitCents * item.entry.quantity : null;
-    const visibleBadges = item.evaluation.badges.filter((b) => b.kind !== 'ownership');
-
-    return (
-      <View
-        key={`${item.entry.scryfallId}-${item.entry.finish}-${index}`}
-        style={styles.triageRow}
-      >
-        <View style={styles.triageRowTop}>
-          <View style={styles.triageQtyBadge}>
-            <Text style={styles.triageQtyText}>{item.entry.quantity}×</Text>
-          </View>
-          <View style={styles.triageCardInfo}>
-            <Text style={styles.triageCardName} numberOfLines={1}>
-              {item.signals.cardName}
-            </Text>
-            <Text style={styles.triageCardMeta} numberOfLines={1}>
-              {item.entry.card.setCode.toUpperCase()} #{item.entry.card.collectorNumber}
-              {item.entry.finish !== 'nonfoil' ? ` · ${item.entry.finish.toUpperCase()}` : ''}
-              {' · '}
-              {item.entry.condition} · {item.entry.language.toUpperCase()}
-            </Text>
-          </View>
-          <View style={styles.triagePriceCol}>
-            <Text style={styles.triagePriceText}>
-              {lineCents !== null ? formatPriceCents(lineCents, item.signals.currency) : '—'}
-            </Text>
-            {item.entry.quantity > 1 && unitCents !== null && (
-              <Text style={styles.triageUnitPrice}>
-                {formatPriceCents(unitCents, item.signals.currency)} ea
-              </Text>
-            )}
-          </View>
-        </View>
-
-        {visibleBadges.length > 0 && (
-          <View style={styles.badgeWrap}>
-            {visibleBadges.slice(0, 5).map(renderBadge)}
-          </View>
-        )}
-      </View>
-    );
-  };
-
-  const activeItems = triage ? triage.itemsByBucket[activeBucket] : [];
-  const activeStats = computeBucketStats(activeItems);
-  const commanderGroups = useMemo(
-    () => (triage && activeBucket === 'commander' ? groupCommanderItems(activeItems) : []),
-    [triage, activeBucket, activeItems],
-  );
-
-  const selectedCommitContainer: Container | undefined = containers.find(
-    (c) => c.id === commitTargetId,
-  );
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={handleResetAndClose}>
@@ -686,10 +482,10 @@ export function CsvTriageModal({
                 style={styles.backBtn}
                 accessibilityLabel="Back to import input"
               >
-                <Ionicons name="arrow-back" size={20} color={colors.textPrimary} />
+                <Ionicons name="arrow-back" size={20} color={scheme.onSurface} />
               </Pressable>
             ) : (
-              <Ionicons name="cloud-upload-outline" size={22} color={colors.accent} />
+              <Ionicons name="cloud-upload-outline" size={22} color={scheme.primary} />
             )}
             <View>
               <Text style={styles.topBarTitle}>
@@ -708,976 +504,95 @@ export function CsvTriageModal({
             style={styles.closeBtn}
             accessibilityLabel="Close import modal"
           >
-            <Ionicons name="close" size={20} color={colors.textSecondary} />
+            <Ionicons name="close" size={20} color={scheme.onSurfaceVariant} />
           </Pressable>
         </View>
 
         {!triage ? (
-          /* ======================= PHASE 1: INPUT ======================= */
-          <ScrollView
-            style={styles.bodyScroll}
-            contentContainerStyle={styles.bodyContent}
-            keyboardShouldPersistTaps="handled"
-          >
-            {/* File Picker Card */}
-            <View style={styles.card}>
-              <View style={styles.cardHeaderRow}>
-                <Text style={styles.sectionLabel}>1. Load CSV / Decklist File</Text>
-                {pickedFileName && (
-                  <View style={styles.fileChip}>
-                    <Ionicons name="document-text-outline" size={12} color={colors.accent} />
-                    <Text style={styles.fileChipText} numberOfLines={1}>
-                      {pickedFileName}
-                    </Text>
-                  </View>
-                )}
-              </View>
-
-              <Pressable
-                onPress={handlePickFile}
-                style={({ pressed }) => [styles.filePickBtn, pressed && styles.pressed]}
-              >
-                <Ionicons name="folder-open-outline" size={18} color={colors.accent} />
-                <Text style={styles.filePickBtnText}>Pick .csv or .txt File</Text>
-              </Pressable>
-
-              <View style={styles.pasteHeaderRow}>
-                <Text style={styles.sectionLabel}>Or Paste Raw CSV / MTGA Text</Text>
-                {rawText.length > 0 && (
-                  <Pressable
-                    onPress={() => {
-                      setRawText('');
-                      setPickedFileName(null);
-                    }}
-                  >
-                    <Text style={styles.clearLink}>Clear</Text>
-                  </Pressable>
-                )}
-              </View>
-
-              <TextInput
-                value={rawText}
-                onChangeText={setRawText}
-                placeholder={
-                  'Paste ManaBox CSV, Moxfield CSV, or MTGA list:\n4 Rhystic Study (WOT) 25\n1 Sol Ring\n1 Ingenious Infiltrator (MH1) 204'
-                }
-                placeholderTextColor={colors.textMuted}
-                multiline
-                numberOfLines={6}
-                textAlignVertical="top"
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={styles.pasteBox}
-              />
-
-              {/* Auto-Detected Format Badge + Override */}
-              <View style={styles.detectedRow}>
-                <View style={styles.detectedBadge}>
-                  <Ionicons name="sparkles-outline" size={13} color={colors.pillCyan} />
-                  <Text style={styles.detectedBadgeText}>
-                    {formatSelection === 'auto' ? 'Auto-detected: ' : 'Format: '}
-                    {FORMAT_LABELS[detectedFormat]}
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.chipRow}>
-                {(
-                  [
-                    { key: 'auto', label: 'Auto' },
-                    { key: 'manabox', label: 'ManaBox' },
-                    { key: 'moxfield', label: 'Moxfield' },
-                    { key: 'mtga', label: 'MTGA' },
-                  ] as const
-                ).map((opt) => {
-                  const selected = formatSelection === opt.key;
-                  return (
-                    <Pressable
-                      key={opt.key}
-                      onPress={() => setFormatSelection(opt.key)}
-                      style={[styles.modeChip, selected && styles.modeChipSelected]}
-                    >
-                      <Text
-                        style={[
-                          styles.modeChipText,
-                          selected && styles.modeChipTextSelected,
-                        ]}
-                      >
-                        {opt.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-
-            {/* Target Container & Import Mode */}
-            <View style={styles.card}>
-              <Text style={styles.sectionLabel}>2. Import Mode</Text>
-              <View style={styles.chipRow}>
-                {IMPORT_MODES.map((m) => {
-                  const selected = importMode === m.value;
-                  return (
-                    <Pressable
-                      key={m.value}
-                      onPress={() => setImportMode(m.value)}
-                      style={[styles.modeChip, selected && styles.modeChipSelected]}
-                    >
-                      <Text
-                        style={[
-                          styles.modeChipText,
-                          selected && styles.modeChipTextSelected,
-                        ]}
-                      >
-                        {m.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              <Text style={styles.modeHint}>
-                {IMPORT_MODES.find((m) => m.value === importMode)?.hint}
-              </Text>
-
-              <Text style={[styles.sectionLabel, { marginTop: spacing.sm }]}>
-                3. Default Target Container
-              </Text>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.containerChipScroll}
-              >
-                <Pressable
-                  onPress={() => setTargetContainerId(null)}
-                  style={[
-                    styles.containerChip,
-                    targetContainerId === null && styles.modeChipSelected,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.modeChipText,
-                      targetContainerId === null && styles.modeChipTextSelected,
-                    ]}
-                  >
-                    CSV Binder Columns
-                  </Text>
-                </Pressable>
-                {containers.map((c) => {
-                  const selected = targetContainerId === c.id;
-                  return (
-                    <Pressable
-                      key={c.id}
-                      onPress={() => setTargetContainerId(c.id)}
-                      style={[styles.containerChip, selected && styles.modeChipSelected]}
-                    >
-                      <Text
-                        style={[
-                          styles.modeChipText,
-                          selected && styles.modeChipTextSelected,
-                        ]}
-                      >
-                        {c.name} ({c.type})
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            </View>
-
-            {/* Run Actions */}
-            <View style={styles.runActions}>
-              <Pressable
-                onPress={handleAnalyzeTriage}
-                style={({ pressed }) => [styles.primaryCta, pressed && styles.pressed]}
-              >
-                <Ionicons name="funnel-outline" size={18} color={colors.textInverse} />
-                <Text style={styles.primaryCtaText}>Analyze & Triage Buckets</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={handleDirectImportAll}
-                style={({ pressed }) => [styles.secondaryCta, pressed && styles.pressed]}
-              >
-                <Ionicons name="download-outline" size={18} color={colors.accent} />
-                <Text style={styles.secondaryCtaText}>Import All Directly + View Triage</Text>
-              </Pressable>
-            </View>
-          </ScrollView>
+          <CsvTriageInputPhase
+            rawText={rawText}
+            pickedFileName={pickedFileName}
+            formatSelection={formatSelection}
+            detectedFormat={detectedFormat}
+            importMode={importMode}
+            targetContainerId={targetContainerId}
+            containers={containers}
+            onChangeRawText={setRawText}
+            onClearText={() => {
+              setRawText('');
+              setPickedFileName(null);
+            }}
+            onPickFile={() => void handlePickFile()}
+            onSelectFormat={setFormatSelection}
+            onSelectImportMode={setImportMode}
+            onSelectTargetContainer={setTargetContainerId}
+            onAnalyzeTriage={handleAnalyzeTriage}
+            onDirectImportAll={handleDirectImportAll}
+          />
         ) : (
-          /* ======================= PHASE 2: TRIAGE BUCKETS ======================= */
-          <View style={styles.triageRoot}>
-            {/* Unmatched Error Rows Banner */}
-            {triage.errors.length > 0 && (
-              <View style={styles.errorBanner}>
-                <View style={styles.errorBannerTop}>
-                  <View style={styles.errorTitleRow}>
-                    <Ionicons name="warning-outline" size={18} color={colors.warning} />
-                    <Text style={styles.errorBannerTitle}>
-                      {triage.errors.length} unmatched row{triage.errors.length === 1 ? '' : 's'}
-                    </Text>
-                  </View>
-                  <View style={styles.errorBannerActions}>
-                    <Pressable
-                      onPress={() => setShowErrorsDetail((v) => !v)}
-                      style={styles.errorGhostBtn}
-                    >
-                      <Text style={styles.errorGhostBtnText}>
-                        {showErrorsDetail ? 'Hide' : 'Inspect'}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={handleExportErrorRowsCsv}
-                      style={styles.errorExportBtn}
-                    >
-                      <Ionicons name="share-outline" size={13} color={colors.textInverse} />
-                      <Text style={styles.errorExportBtnText}>Export Error CSV</Text>
-                    </Pressable>
-                  </View>
-                </View>
-
-                {showErrorsDetail && (
-                  <View style={styles.errorList}>
-                    {triage.errors.slice(0, 8).map((err, idx) => (
-                      <Text key={`${err.rowNumber}-${idx}`} style={styles.errorLine} numberOfLines={2}>
-                        Row #{err.rowNumber}: {err.reason}
-                      </Text>
-                    ))}
-                    {triage.errors.length > 8 && (
-                      <Text style={styles.errorLine}>
-                        +{triage.errors.length - 8} more (export Error CSV for all rows)
-                      </Text>
-                    )}
-                  </View>
-                )}
-              </View>
-            )}
-
-            {/* 4-Bucket Summary Strip */}
-            <View style={styles.bucketGrid}>
-              {BUCKET_ORDER.map((bucket) => {
-                const stats = computeBucketStats(triage.itemsByBucket[bucket]);
-                const meta = bucketTheme[bucket];
-                const isSelected = activeBucket === bucket;
-                const committedTo = triage.committedBuckets[bucket];
-
-                return (
-                  <Pressable
-                    key={bucket}
-                    onPress={() => setActiveBucket(bucket)}
-                    style={[
-                      styles.bucketTile,
-                      isSelected && {
-                        borderColor: meta.color,
-                        backgroundColor: meta.bg,
-                      },
-                    ]}
-                  >
-                    <View style={styles.bucketTileHeader}>
-                      <Text
-                        style={[styles.bucketTileShort, { color: meta.color }]}
-                        numberOfLines={1}
-                      >
-                        {meta.shortLabel}
-                      </Text>
-                      {committedTo && (
-                        <Ionicons name="checkmark-circle" size={13} color={colors.success} />
-                      )}
-                    </View>
-                    <Text style={styles.bucketTileCount}>{stats.totalCards}</Text>
-                    <Text style={styles.bucketTileValue} numberOfLines={1}>
-                      {formatPriceCents(stats.totalCents, defaultCurrency)}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Active Bucket Controls Bar */}
-            <View style={styles.bucketControlsCard}>
-              <View style={styles.bucketControlsHeader}>
-                <View>
-                  <Text
-                    style={[
-                      styles.activeBucketTitle,
-                      { color: bucketTheme[activeBucket].color },
-                    ]}
-                  >
-                    {bucketTheme[activeBucket].label}
-                  </Text>
-                  <Text style={styles.activeBucketSub}>
-                    {activeStats.totalCards} cards ({activeStats.uniqueRows} rows) ·{' '}
-                    {formatPriceCents(activeStats.totalCents, defaultCurrency)}
-                    {triage.committedBuckets[activeBucket]
-                      ? ` · Committed to ${triage.committedBuckets[activeBucket]}`
-                      : ''}
-                  </Text>
-                </View>
-
-                {activeBucket === 'bulk' && activeItems.length > 0 && !triage.directImported && (
-                  <Pressable
-                    onPress={handleDiscardBulk}
-                    style={styles.discardBulkBtn}
-                    accessibilityRole="button"
-                    accessibilityLabel="Discard Bulk"
-                  >
-                    <Ionicons name="trash-outline" size={14} color={colors.danger} />
-                    <Text style={styles.discardBulkText}>Discard Bulk</Text>
-                  </Pressable>
-                )}
-              </View>
-
-              {/* Target Container Quick Picker for 1-Tap Commit */}
-              {activeItems.length > 0 && (
-                <>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.containerChipScroll}
-                  >
-                    {containers.map((c) => {
-                      const selected = commitTargetId === c.id;
-                      return (
-                        <Pressable
-                          key={c.id}
-                          onPress={() => setCommitTargetId(c.id)}
-                          style={[
-                            styles.smallContainerChip,
-                            selected && styles.modeChipSelected,
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.smallContainerChipText,
-                              selected && styles.modeChipTextSelected,
-                            ]}
-                          >
-                            {c.name} ({c.type})
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </ScrollView>
-
-                  <View style={styles.bucketActionRow}>
-                    <Pressable
-                      onPress={() => handleCommitBucket(activeBucket)}
-                      style={({ pressed }) => [styles.commitBucketBtn, pressed && styles.pressed]}
-                    >
-                      <Ionicons name="checkmark-done-outline" size={16} color={colors.textInverse} />
-                      <Text style={styles.commitBucketBtnText} numberOfLines={1}>
-                        Commit to {selectedCommitContainer?.name ?? 'Binder'}
-                      </Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() => handleExportBucketCsv(activeBucket, 'manabox')}
-                      style={({ pressed }) => [styles.exportBucketBtn, pressed && styles.pressed]}
-                    >
-                      <Ionicons name="share-outline" size={14} color={colors.accent} />
-                      <Text style={styles.exportBucketBtnText}>ManaBox</Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() => handleExportBucketCsv(activeBucket, 'moxfield')}
-                      style={({ pressed }) => [styles.exportBucketBtn, pressed && styles.pressed]}
-                    >
-                      <Ionicons name="share-outline" size={14} color={colors.accent} />
-                      <Text style={styles.exportBucketBtnText}>Moxfield</Text>
-                    </Pressable>
-                  </View>
-                </>
-              )}
-            </View>
-
-            {/* Active Bucket Card List (Commander Pulls sub-grouped by commander!) */}
-            <ScrollView
-              style={styles.bodyScroll}
-              contentContainerStyle={styles.triageListContent}
-              showsVerticalScrollIndicator={false}
-            >
-              {activeItems.length === 0 ? (
-                <View style={styles.emptyBucket}>
-                  <Ionicons
-                    name={
-                      activeBucket === 'bulk' && triage.bulkDiscarded
-                        ? 'checkmark-circle-outline'
-                        : 'albums-outline'
-                    }
-                    size={32}
-                    color={
-                      activeBucket === 'bulk' && triage.bulkDiscarded
-                        ? colors.success
-                        : colors.textMuted
-                    }
-                  />
-                  <Text style={styles.emptyBucketText}>
-                    {activeBucket === 'bulk' && triage.bulkDiscarded
-                      ? 'Bulk discarded — collection stays clean.'
-                      : `No cards routed to ${bucketTheme[activeBucket].label}.`}
-                  </Text>
-                </View>
-              ) : activeBucket === 'commander' ? (
-                commanderGroups.map((group) => (
-                  <View key={group.commanderSlug} style={styles.commanderGroup}>
-                    <View style={styles.commanderGroupHeader}>
-                      <View style={styles.commanderGroupTitleRow}>
-                        <Ionicons name="star" size={14} color={colors.pillCyan} />
-                        <Text style={styles.commanderGroupTitle} numberOfLines={1}>
-                          {group.commanderName}
-                        </Text>
-                      </View>
-                      <Text style={styles.commanderGroupMeta}>
-                        {group.totalCards} cards · {formatPriceCents(group.totalCents, defaultCurrency)}
-                      </Text>
-                    </View>
-                    <View style={styles.commanderGroupItems}>
-                      {group.items.map(renderTriagedRow)}
-                    </View>
-                  </View>
-                ))
-              ) : (
-                activeItems.map(renderTriagedRow)
-              )}
-            </ScrollView>
-          </View>
+          <CsvTriageResultsPhase
+            triage={triage}
+            activeBucket={activeBucket}
+            commitTargetId={commitTargetId}
+            containers={containers}
+            defaultCurrency={defaultCurrency}
+            showErrorsDetail={showErrorsDetail}
+            onSelectBucket={setActiveBucket}
+            onSelectCommitTarget={setCommitTargetId}
+            onToggleErrorsDetail={() => setShowErrorsDetail((v) => !v)}
+            onExportErrorRowsCsv={() => void handleExportErrorRowsCsv()}
+            onDiscardBulk={handleDiscardBulk}
+            onCommitBucket={handleCommitBucket}
+            onExportBucketCsv={(bucket, format) => void handleExportBucketCsv(bucket, format)}
+          />
         )}
       </View>
     </Modal>
   );
 }
 
-const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-    backgroundColor: colors.bg,
-  },
-  topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.xl,
-    paddingBottom: spacing.md,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  topBarLeft: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  backBtn: {
-    padding: 6,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-  },
-  topBarTitle: {
-    ...typography.heading,
-  },
-  topBarSub: {
-    ...typography.caption,
-    fontSize: 12,
-  },
-  closeBtn: {
-    padding: 8,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-  },
-  bodyScroll: {
-    flex: 1,
-  },
-  bodyContent: {
-    padding: spacing.lg,
-    gap: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  card: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  cardHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  sectionLabel: {
-    ...typography.micro,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  fileChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    maxWidth: 180,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accentMuted,
-  },
-  fileChipText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.accent,
-  },
-  filePickBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.md,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: colors.accent,
-  },
-  filePickBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  pasteHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: spacing.xs,
-  },
-  clearLink: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.danger,
-  },
-  pasteBox: {
-    minHeight: 132,
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    padding: spacing.md,
-    fontSize: 13,
-    color: colors.textPrimary,
-    fontFamily: 'monospace',
-  },
-  detectedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  detectedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillCyanBg,
-  },
-  detectedBadgeText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.pillCyan,
-  },
-  chipRow: {
-    flexDirection: 'row',
-    gap: spacing.xs + 2,
-  },
-  modeChip: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-  },
-  modeChipSelected: {
-    backgroundColor: colors.accentMuted,
-    borderColor: 'transparent',
-  },
-  modeChipText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  modeChipTextSelected: {
-    color: colors.accent,
-  },
-  modeHint: {
-    ...typography.caption,
-    fontSize: 12,
-  },
-  containerChipScroll: {
-    gap: spacing.xs + 2,
-    paddingVertical: 2,
-  },
-  containerChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-  },
-  runActions: {
-    gap: spacing.sm,
-  },
-  primaryCta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    backgroundColor: colors.accent,
-    paddingVertical: spacing.md,
-    borderRadius: radius.pill,
-  },
-  primaryCtaText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: colors.textInverse,
-  },
-  secondaryCta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.sm,
-    backgroundColor: colors.accentMuted,
-    paddingVertical: spacing.md - 2,
-    borderRadius: radius.pill,
-  },
-  secondaryCtaText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.accent,
-  },
-  pressed: {
-    opacity: 0.8,
-  },
-  triageRoot: {
-    flex: 1,
-    padding: spacing.md,
-    gap: spacing.md,
-  },
-  errorBanner: {
-    backgroundColor: colors.pillGoldBg,
-    borderRadius: 16,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  errorBannerTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  errorTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 1,
-  },
-  errorBannerTitle: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.pillGold,
-  },
-  errorBannerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
-  },
-  errorGhostBtn: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 5,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface,
-  },
-  errorGhostBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  errorExportBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 5,
-    borderRadius: radius.sm,
-    backgroundColor: colors.warning,
-  },
-  errorExportBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-  errorList: {
-    gap: 4,
-    paddingTop: spacing.xs,
-    borderTopWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.35)',
-  },
-  errorLine: {
-    fontSize: 12,
-    color: colors.pillGold,
-  },
-  bucketGrid: {
-    flexDirection: 'row',
-    gap: spacing.xs + 2,
-  },
-  bucketTile: {
-    flex: 1,
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    padding: spacing.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 2,
-  },
-  bucketTileHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  bucketTileShort: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.4,
-  },
-  bucketTileCount: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  bucketTileValue: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-    fontVariant: ['tabular-nums'],
-  },
-  bucketControlsCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  bucketControlsHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  activeBucketTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  activeBucketSub: {
-    ...typography.caption,
-    fontSize: 12,
-  },
-  discardBulkBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
-  },
-  discardBulkText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.danger,
-  },
-  smallContainerChip: {
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  smallContainerChipText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  bucketActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
-  },
-  commitBucketBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: spacing.sm + 2,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.accent,
-  },
-  commitBucketBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-  exportBucketBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: spacing.sm + 2,
-    paddingHorizontal: spacing.sm + 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  exportBucketBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  triageListContent: {
-    gap: spacing.sm,
-    paddingBottom: spacing.xxl,
-  },
-  commanderGroup: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.pillCyan,
-    overflow: 'hidden',
-  },
-  commanderGroupHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    backgroundColor: colors.pillCyanBg,
-    gap: spacing.sm,
-  },
-  commanderGroupTitleRow: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  commanderGroupTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.pillCyan,
-    flexShrink: 1,
-  },
-  commanderGroupMeta: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  commanderGroupItems: {
-    padding: spacing.sm,
-    gap: spacing.xs + 2,
-  },
-  triageRow: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.xs + 2,
-  },
-  triageRowTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  triageQtyBadge: {
-    minWidth: 32,
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-  },
-  triageQtyText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  triageCardInfo: {
-    flex: 1,
-    gap: 2,
-  },
-  triageCardName: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  triageCardMeta: {
-    fontSize: 12,
-    color: colors.textMuted,
-  },
-  triagePriceCol: {
-    alignItems: 'flex-end',
-  },
-  triagePriceText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.pillGreen,
-    fontVariant: ['tabular-nums'],
-  },
-  triageUnitPrice: {
-    fontSize: 11,
-    color: colors.textMuted,
-    fontVariant: ['tabular-nums'],
-  },
-  badgeWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  signalPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    maxWidth: '100%',
-  },
-  signalPillText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  emptyBucket: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.xxl,
-    paddingHorizontal: spacing.lg,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  emptyBucketText: {
-    ...typography.caption,
-    textAlign: 'center',
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    screen: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+    },
+    topBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingTop: tokens.space.xl,
+      paddingBottom: tokens.space.md,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderBottomWidth: 1,
+      borderColor: scheme.outlineVariant,
+      gap: tokens.space.sm,
+    },
+    topBarLeft: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    backBtn: {
+      padding: 6,
+      borderRadius: tokens.corner.sm,
+      backgroundColor: scheme.surfaceContainer,
+    },
+    topBarTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    topBarSub: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+      fontSize: 12,
+    },
+    closeBtn: {
+      padding: 8,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+    },
+  });
+}

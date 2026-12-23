@@ -52,6 +52,12 @@ export interface OwnershipSummary {
   deckCount: number;
 }
 
+export const EMPTY_OWNERSHIP: OwnershipSummary = {
+  ownedQty: 0,
+  wishlistQty: 0,
+  deckCount: 0,
+};
+
 export interface UpsertWatchlistCommanderInput {
   slug: string;
   displayName: string;

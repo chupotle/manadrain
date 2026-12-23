@@ -550,6 +550,7 @@ export default function ScanScreen() {
       resetDedupLatch,
       syncLatchState,
       showTemporaryHint,
+      setFocusLocked,
     ],
   );
 

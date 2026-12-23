@@ -9,7 +9,7 @@
  *
  * End-of-session 1-tap actions per bucket:
  * - Commit Bucket to Binder / List (`commitBucketToContainer`)
- * - Export Bucket CSV (`exportBucketCsv` -> ManaBox CSV via expo-sharing / Share)
+ * - Export Bucket CSV (`exportBucketCsv` -> ManaBox CSV via `shareCsvFile`)
  * - Discard Bulk (`discardBucket('bulk')`) without polluting the collection
  */
 
@@ -20,15 +20,12 @@ import {
   type ScanStateItem,
   type TriageBucket,
 } from '@manadrain/core';
-import * as FileSystem from 'expo-file-system';
-import * as Sharing from 'expo-sharing';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Alert,
   Modal,
   Pressable,
   ScrollView,
-  Share,
   StyleSheet,
   Text,
   View,
@@ -36,8 +33,9 @@ import {
 import { useCollectionStore } from '../../store/collectionStore';
 import { useScanSessionStore } from '../../store/scanSessionStore';
 import { useSettingsStore } from '../../store/settingsStore';
-import { bucketTheme, colors, radius, spacing, typography } from '../../theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
 import { BUCKET_ORDER, formatPriceCents } from '../../utils';
+import { shareCsvFile } from '../../utils/shareCsv';
 
 export interface ScanBucketSheetProps {
   visible: boolean;
@@ -77,6 +75,9 @@ export function ScanBucketSheet({
   onClose,
   onStartNewSession,
 }: ScanBucketSheetProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const [committingBucket, setCommittingBucket] = useState<TriageBucket | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
 
@@ -117,31 +118,18 @@ export function ScanBucketSheet({
   const handleExportBucket = async (bucket: TriageBucket) => {
     const csv = exportBucketCsv(bucket, 'manabox');
     if (!csv.trim()) return;
+    const label = scheme.buckets[bucket].label;
 
     try {
-      const cacheDir = FileSystem.cacheDirectory;
-      if (cacheDir && (await Sharing.isAvailableAsync())) {
-        const fileUri = `${cacheDir}manadrain-${bucket}-${Date.now()}.csv`;
-        await FileSystem.writeAsStringAsync(fileUri, csv, {
-          encoding: FileSystem.EncodingType.UTF8,
-        });
-        await Sharing.shareAsync(fileUri, {
-          mimeType: 'text/csv',
-          dialogTitle: `Export ${bucketTheme[bucket].label} CSV`,
-        });
-        setFeedbackBanner(`Exported ${bucketTheme[bucket].label} CSV`);
-        return;
-      }
-    } catch {
-      // Fall back to plain Share sheet below
-    }
-
-    try {
-      await Share.share({
-        title: `ManaDrain ${bucketTheme[bucket].label} CSV`,
-        message: csv,
+      const result = await shareCsvFile({
+        filename: `manadrain-${bucket}-${Date.now()}.csv`,
+        csvContent: csv,
+        dialogTitle: `Export ${label} CSV`,
+        plainShareTitle: `ManaDrain ${label} CSV`,
       });
-      setFeedbackBanner(`Shared ${bucketTheme[bucket].label} CSV`);
+      setFeedbackBanner(
+        result === 'shared_text' ? `Shared ${label} CSV` : `Exported ${label} CSV`,
+      );
     } catch (err) {
       Alert.alert('Export failed', err instanceof Error ? err.message : String(err));
     }
@@ -187,14 +175,14 @@ export function ScanBucketSheet({
             onPress={() => decrementQuantity(item.key, 1)}
             style={styles.inlineQtyBtn}
           >
-            <Ionicons name="remove" size={14} color={colors.textSecondary} />
+            <Ionicons name="remove" size={14} color={scheme.onSurfaceVariant} />
           </Pressable>
           <Text style={styles.inlineQtyText}>{item.quantity}</Text>
           <Pressable
             onPress={() => incrementQuantity(item.key, 1)}
             style={styles.inlineQtyBtn}
           >
-            <Ionicons name="add" size={14} color={colors.accent} />
+            <Ionicons name="add" size={14} color={scheme.primary} />
           </Pressable>
         </View>
       </View>
@@ -215,8 +203,8 @@ export function ScanBucketSheet({
           {/* Header */}
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
-              <Text style={typography.heading}>Session Triage Buckets</Text>
-              <Text style={typography.caption}>
+              <Text style={styles.heading}>Session Triage Buckets</Text>
+              <Text style={styles.caption}>
                 {totalCopies} card{totalCopies === 1 ? '' : 's'} · Session Total{' '}
                 {formatPriceCents(sessionTotal.totalCents, currency)}
               </Text>
@@ -233,13 +221,13 @@ export function ScanBucketSheet({
               </Pressable>
             ) : null}
             <Pressable onPress={onClose} style={styles.closeBtn}>
-              <Ionicons name="close" size={22} color={colors.textSecondary} />
+              <Ionicons name="close" size={22} color={scheme.onSurfaceVariant} />
             </Pressable>
           </View>
 
           {feedbackBanner ? (
             <View style={styles.banner}>
-              <Ionicons name="checkmark-circle" size={15} color={colors.success} />
+              <Ionicons name="checkmark-circle" size={15} color={scheme.signals.green.fg} />
               <Text style={styles.bannerText}>{feedbackBanner}</Text>
             </View>
           ) : null}
@@ -250,7 +238,7 @@ export function ScanBucketSheet({
           >
             {totalCopies === 0 ? (
               <View style={styles.emptyState}>
-                <Ionicons name="layers-outline" size={34} color={colors.textMuted} />
+                <Ionicons name="layers-outline" size={34} color={scheme.onSurfaceVariant} />
                 <Text style={styles.emptyTitle}>No cards scanned yet</Text>
                 <Text style={styles.emptySub}>
                   Hold a card inside the frame guide to route it into Sell, Commander, Staple, or Bulk piles.
@@ -259,7 +247,7 @@ export function ScanBucketSheet({
             ) : (
               BUCKET_ORDER.map((bucket) => {
                 const items = buckets[bucket];
-                const meta = bucketTheme[bucket];
+                const meta = scheme.buckets[bucket];
                 const copies = copyCount(items);
                 const subtotal = subtotalCents(items);
                 const committedId = committedBuckets[bucket];
@@ -292,12 +280,16 @@ export function ScanBucketSheet({
                           <Ionicons
                             name={committedId !== undefined ? 'checkmark-done' : 'albums-outline'}
                             size={14}
-                            color={committedId !== undefined ? colors.success : colors.accent}
+                            color={
+                              committedId !== undefined
+                                ? scheme.signals.green.fg
+                                : scheme.primary
+                            }
                           />
                           <Text
                             style={[
                               styles.actionBtnText,
-                              committedId !== undefined && { color: colors.success },
+                              committedId !== undefined && { color: scheme.signals.green.fg },
                             ]}
                           >
                             {committedId !== undefined ? 'Committed' : 'Commit to Binder'}
@@ -308,7 +300,7 @@ export function ScanBucketSheet({
                           onPress={() => void handleExportBucket(bucket)}
                           style={styles.actionBtn}
                         >
-                          <Ionicons name="share-outline" size={14} color={colors.textPrimary} />
+                          <Ionicons name="share-outline" size={14} color={scheme.onSurface} />
                           <Text style={styles.actionBtnText}>Export CSV</Text>
                         </Pressable>
 
@@ -317,8 +309,8 @@ export function ScanBucketSheet({
                             onPress={handleDiscardBulk}
                             style={[styles.actionBtn, styles.discardBtn]}
                           >
-                            <Ionicons name="trash-outline" size={14} color={colors.danger} />
-                            <Text style={[styles.actionBtnText, { color: colors.danger }]}>
+                            <Ionicons name="trash-outline" size={14} color={scheme.error} />
+                            <Text style={[styles.actionBtnText, { color: scheme.onErrorContainer }]}>
                               Discard Bulk
                             </Text>
                           </Pressable>
@@ -374,260 +366,270 @@ export function ScanBucketSheet({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    justifyContent: 'flex-end',
-  },
-  backdropDismiss: {
-    flex: 1,
-  },
-  sheet: {
-    backgroundColor: colors.surface,
-    borderTopLeftRadius: 28,
-    borderTopRightRadius: 28,
-    maxHeight: '86%',
-  },
-  dragHandle: {
-    alignSelf: 'center',
-    width: 32,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: colors.borderStrong,
-    marginTop: 12,
-    marginBottom: 4,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.borderSubtle,
-  },
-  newSessionBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surfaceElevated,
-  },
-  newSessionText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  closeBtn: {
-    padding: spacing.xs,
-  },
-  banner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    backgroundColor: colors.pillGreenBg,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-  },
-  bannerText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.pillGreen,
-  },
-  body: {
-    padding: spacing.md,
-    gap: spacing.md,
-    paddingBottom: spacing.xxl,
-  },
-  emptyState: {
-    alignItems: 'center',
-    paddingVertical: spacing.xxl,
-    paddingHorizontal: spacing.xl,
-    gap: spacing.sm,
-  },
-  emptyTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  emptySub: {
-    fontSize: 13,
-    color: colors.textSecondary,
-    textAlign: 'center',
-    lineHeight: 19,
-  },
-  bucketCard: {
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    gap: spacing.sm,
-  },
-  bucketHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  bucketTitleWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  bucketDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-  },
-  bucketTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  bucketCount: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  bucketSubtotal: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  actionRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  actionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.pill,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-  },
-  actionBtnCommitted: {
-    borderColor: colors.success,
-    backgroundColor: colors.pillGreenBg,
-  },
-  discardBtn: {
-    borderColor: colors.danger,
-    backgroundColor: colors.dangerBg,
-  },
-  actionBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  containerPicker: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.sm,
-    padding: spacing.sm,
-    gap: spacing.xs,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  containerPickerTitle: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.textMuted,
-  },
-  containerChips: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-  },
-  containerChip: {
-    backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 5,
-  },
-  containerChipText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.accent,
-  },
-  emptyBucketText: {
-    fontSize: 12,
-    color: colors.textMuted,
-    fontStyle: 'italic',
-  },
-  commanderGroups: {
-    gap: spacing.sm,
-  },
-  commanderSubGroup: {
-    gap: 6,
-  },
-  commanderSubHeader: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.pillCyan,
-    letterSpacing: 0.3,
-  },
-  itemList: {
-    gap: 6,
-  },
-  itemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: colors.surface,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.sm,
-    gap: spacing.sm,
-  },
-  itemLeft: {
-    flex: 1,
-    gap: 2,
-  },
-  itemName: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  itemMeta: {
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
-  itemRight: {
-    alignItems: 'flex-end',
-    gap: 4,
-  },
-  itemPrice: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  inlineQty: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  inlineQtyBtn: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  inlineQtyText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    minWidth: 16,
-    textAlign: 'center',
-    fontVariant: ['tabular-nums'],
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: scheme.backdrop,
+      justifyContent: 'flex-end',
+    },
+    backdropDismiss: {
+      flex: 1,
+    },
+    sheet: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderTopLeftRadius: tokens.corner.xl,
+      borderTopRightRadius: tokens.corner.xl,
+      maxHeight: '86%',
+    },
+    dragHandle: {
+      alignSelf: 'center',
+      width: 32,
+      height: 4,
+      borderRadius: 2,
+      backgroundColor: scheme.outline,
+      marginTop: 12,
+      marginBottom: 4,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.md,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderColor: scheme.outlineVariant,
+    },
+    heading: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    caption: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    newSessionBtn: {
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 6,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+    },
+    newSessionText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    closeBtn: {
+      padding: tokens.space.xs,
+    },
+    banner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+      backgroundColor: scheme.signals.green.bg,
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.sm,
+    },
+    bannerText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.signals.green.fg,
+    },
+    body: {
+      padding: tokens.space.md,
+      gap: tokens.space.md,
+      paddingBottom: tokens.space.xxl,
+    },
+    emptyState: {
+      alignItems: 'center',
+      paddingVertical: tokens.space.xxl,
+      paddingHorizontal: tokens.space.xl,
+      gap: tokens.space.sm,
+    },
+    emptyTitle: {
+      fontSize: 16,
+      fontWeight: '700',
+      color: scheme.onSurface,
+    },
+    emptySub: {
+      fontSize: 13,
+      color: scheme.onSurfaceVariant,
+      textAlign: 'center',
+      lineHeight: 19,
+    },
+    bucketCard: {
+      backgroundColor: scheme.surfaceContainer,
+      borderRadius: tokens.corner.md,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+      padding: tokens.space.md,
+      gap: tokens.space.sm,
+    },
+    bucketHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    },
+    bucketTitleWrap: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    bucketDot: {
+      width: 10,
+      height: 10,
+      borderRadius: 5,
+    },
+    bucketTitle: {
+      fontSize: 15,
+      fontWeight: '700',
+    },
+    bucketCount: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: scheme.onSurfaceVariant,
+    },
+    bucketSubtotal: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: scheme.onSurface,
+      fontVariant: ['tabular-nums'],
+    },
+    actionRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: tokens.space.sm,
+    },
+    actionBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      borderRadius: tokens.corner.full,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 6,
+    },
+    actionBtnCommitted: {
+      borderColor: scheme.signals.green.fg,
+      backgroundColor: scheme.signals.green.bg,
+    },
+    discardBtn: {
+      borderColor: scheme.error,
+      backgroundColor: scheme.errorContainer,
+    },
+    actionBtnText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    containerPicker: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.sm,
+      padding: tokens.space.sm,
+      gap: tokens.space.xs,
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    containerPickerTitle: {
+      fontSize: 11,
+      fontWeight: '700',
+      color: scheme.onSurfaceVariant,
+    },
+    containerChips: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: tokens.space.xs,
+    },
+    containerChip: {
+      backgroundColor: scheme.primaryContainer,
+      borderWidth: 1,
+      borderColor: scheme.primary,
+      borderRadius: tokens.corner.full,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 5,
+    },
+    containerChipText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: scheme.onPrimaryContainer,
+    },
+    emptyBucketText: {
+      fontSize: 12,
+      color: scheme.onSurfaceVariant,
+      fontStyle: 'italic',
+    },
+    commanderGroups: {
+      gap: tokens.space.sm,
+    },
+    commanderSubGroup: {
+      gap: 6,
+    },
+    commanderSubHeader: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: scheme.signals.commander.fg,
+      letterSpacing: 0.3,
+    },
+    itemList: {
+      gap: 6,
+    },
+    itemRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.sm,
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: tokens.space.sm,
+      gap: tokens.space.sm,
+    },
+    itemLeft: {
+      flex: 1,
+      gap: 2,
+    },
+    itemName: {
+      fontSize: 14,
+      fontWeight: '600',
+      color: scheme.onSurface,
+    },
+    itemMeta: {
+      fontSize: 11,
+      color: scheme.onSurfaceVariant,
+    },
+    itemRight: {
+      alignItems: 'flex-end',
+      gap: 4,
+    },
+    itemPrice: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.onSurface,
+      fontVariant: ['tabular-nums'],
+    },
+    inlineQty: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    inlineQtyBtn: {
+      width: 24,
+      height: 24,
+      borderRadius: 12,
+      backgroundColor: scheme.surfaceContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1,
+      borderColor: scheme.outlineVariant,
+    },
+    inlineQtyText: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: scheme.onSurface,
+      minWidth: 16,
+      textAlign: 'center',
+      fontVariant: ['tabular-nums'],
+    },
+  });
+}

@@ -13,7 +13,6 @@ import {
   groupScanItemsByBucket,
   type Currency,
   type FlagBadge,
-  type PricingProvider,
   type ScanStateItem,
   type TriageBucket,
 } from '@manadrain/core';
@@ -305,12 +304,15 @@ export function ScannerHUD({
 
               {/* Consistent left-to-right 3-slot pill strip */}
               <View style={styles.threePillRow}>
-                {[buildSlot1(focusedItem), buildSlot2(focusedItem), buildSlot3(focusedItem)].map(
-                  (slot, idx) => {
+                {[
+                  { id: 'price', ...buildSlot1(focusedItem) },
+                  { id: 'edhrec', ...buildSlot2(focusedItem) },
+                  { id: 'commander', ...buildSlot3(focusedItem) },
+                ].map((slot) => {
                     const palette = badgeToneColors[slot.tone];
                     return (
                       <View
-                        key={idx}
+                        key={slot.id}
                         style={[
                           styles.signalPill,
                           {

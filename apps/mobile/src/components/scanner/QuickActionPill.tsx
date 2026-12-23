@@ -14,7 +14,6 @@ import { Ionicons } from '@expo/vector-icons';
 import {
   getAvailableFinishes,
   type Currency,
-  type Finish,
   type Printing,
   type ScanStateItem,
 } from '@manadrain/core';

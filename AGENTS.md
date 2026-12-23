@@ -10,7 +10,7 @@ Engineering guide for AI coding agents working in `chupotle/manadrain`.
 - **`pnpm-workspace.yaml` MUST keep `nodeLinker: hoisted`** — required for Expo/Gradle native autolinking and Metro resolution. Also preserves `allowBuilds` for `better-sqlite3` and `esbuild`.
 - **Core verification (run before every commit/PR):**
   ```bash
-  pnpm typecheck && pnpm build && pnpm test
+  pnpm lint && pnpm typecheck && pnpm build && pnpm test
   ```
 - **Android Metro production bundle check (matches CI):**
   ```bash
@@ -41,7 +41,7 @@ Engineering guide for AI coding agents working in `chupotle/manadrain`.
   - Expo SDK 53 (`expo ~53.0.27`, React Native `0.79.6`, React `19.0.0`, New Architecture enabled).
   - Storage: `expo-sqlite` v15 JSI synchronous API (`src/db/`, row mappers in `src/db/mappers/`).
   - Camera & Scanner: `react-native-vision-camera` v4 + `react-native-worklets-core` (`src/camera/`, pipeline stages in `src/camera/pipeline/`, rear-lens controller in `src/camera/useRearCameraController.ts`).
-  - UI & Helpers: feature-grouped components in `src/components/{common,scanner,cards,collection,watchlist,settings}/`, Material Design 3 tokens/schemes in `src/theme/` (with compatibility facade in `src/theme/legacy.ts`), and shared formatters/labels in `src/utils/`.
+  - UI & Helpers: feature-grouped components in `src/components/{common,scanner,cards,collection,watchlist,settings}/` (including extracted helpers/subcomponents `settings/presetDraft.ts`, `cards/CardMarketplacePriceGrid.tsx`, `cards/CardEdhrecSections.tsx`, `watchlist/commanderPairHelpers.ts`, `watchlist/PairSlotsPanel.tsx`, `collection/csvTriageHelpers.ts`, `collection/CsvTriageInputPhase.tsx`, `collection/CsvTriageResultsPhase.tsx`), Material Design 3 tokens/schemes in `src/theme/` (with compatibility facade in `src/theme/legacy.ts`), and shared formatters/labels in `src/utils/` (plus Expo-only `src/utils/shareCsv.ts`, intentionally outside `src/utils/index.ts` so Node tests stay RN-free).
   - State: Zustand stores (`src/store/`).
   - Custom native plugins in `apps/mobile/modules/manadrain-ocr/` injected at prebuild time by `apps/mobile/plugins/withManadrainOcr.js`:
     - **Android (`android/src/main/java/com/manadrain/ocr/`):** `ManadrainOcrFrameProcessorPlugin.kt`, `ArtHashIndex.kt`, `ManadrainCatalogIoModule.kt`, `ManadrainDiagnosticsModule.kt`, `ManadrainCrashReportActivity.kt` (isolated `:crash` process + launcher shortcut), `TombstoneProtoDecoder.kt`.

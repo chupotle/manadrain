@@ -10,7 +10,6 @@ import type {
   OracleCard,
 } from '../types/index.js';
 import { type CollectorStripResult, parseCollectorStrip } from './collectorParser.js';
-import { normalizeOcrTitle } from './ocrNormalizer.js';
 import { rankTitleCandidates } from './titleMatcher.js';
 
 // ---------------------------------------------------------------------------
