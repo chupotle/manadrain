@@ -157,4 +157,54 @@ describe('CatalogQueries', () => {
     expect(backgrounds.map((c) => c.slug)).toEqual(['hardy-outlander']);
     expect(backgrounds[0]!.pairRole).toBe('background');
   });
+
+  it('resolves printings by art_id and handles empty or legacy pre-art-hash catalogs safely', async () => {
+    // Initially test catalog has art_hashes table (empty) and NULL art_id
+    expect(queries.hasArtHashes()).toBe(false);
+    expect(queries.getArtHashCount()).toBe(0);
+    expect(queries.getPrintingsByArtId(1)).toEqual([]);
+
+    // Build a second catalog with populated art_hashes + printings.art_id and swap it in
+    const { default: Database } = await import('better-sqlite3');
+    const v2Path = path.join(tmpDir, 'catalog-v2.db');
+    buildTestCatalogFile(v2Path, { catalogVersion: 2 });
+    const v2Db = new Database(v2Path);
+    try {
+      v2Db
+        .prepare('INSERT INTO art_hashes (art_id, oracle_row_id, hash) VALUES (?, ?, ?)')
+        .run(7, 1, Buffer.alloc(32, 0xab));
+      v2Db
+        .prepare("UPDATE printings SET art_id = 7 WHERE scryfall_id IN ('sf-sol-cmm', 'sf-sol-cmr')")
+        .run();
+    } finally {
+      v2Db.close();
+    }
+
+    dbManager.swapCatalog(v2Path, 2);
+    expect(queries.hasArtHashes()).toBe(true);
+    expect(queries.getArtHashCount()).toBe(1);
+
+    const matches = queries.getPrintingsByArtId(7);
+    expect(matches).toHaveLength(2);
+    expect(matches.map((m) => m.printing.setCode)).toEqual(['cmm', 'cmr']);
+    expect(matches[0]!.printing.artId).toBe(7);
+    expect(matches[0]!.card.oracleId).toBe('orc-sol-ring');
+
+    // Build a legacy pre-art-hash catalog (no art_hashes table, no printings.art_id column)
+    const legacyPath = path.join(tmpDir, 'catalog-v3-legacy.db');
+    buildTestCatalogFile(legacyPath, { catalogVersion: 3 });
+    const legacyDb = new Database(legacyPath);
+    try {
+      legacyDb.exec('DROP TABLE art_hashes;');
+      legacyDb.exec('DROP INDEX idx_printings_art_id;');
+      legacyDb.exec('ALTER TABLE printings DROP COLUMN art_id;');
+    } finally {
+      legacyDb.close();
+    }
+
+    dbManager.swapCatalog(legacyPath, 3);
+    expect(queries.hasArtHashes()).toBe(false);
+    expect(queries.getArtHashCount()).toBe(0);
+    expect(queries.getPrintingsByArtId(7)).toEqual([]);
+  });
 });

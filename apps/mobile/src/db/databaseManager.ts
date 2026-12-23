@@ -13,6 +13,7 @@ import {
   USER_SCHEMA_VERSION,
 } from '@manadrain/core';
 import type { SqlDriver } from './driver';
+import { loadNativeArtHashIndex } from './artHashLoader';
 
 export const CATALOG_ALIAS = 'catalog';
 
@@ -24,12 +25,13 @@ export const DEFAULT_USER_SETTINGS: Readonly<Record<string, string>> = {
   active_preset_id: DEFAULT_FLAG_PRESET_ID,
   quick_mode: 'true',
   sound_enabled: 'true',
-  haptics_enabled: 'true',
+  haptics_enabled: 'false',
   exclude_bulk_from_total: 'false',
   bulk_cutoff_cents: '100',
 };
 
 export type FileRemover = (filePath: string) => Promise<void> | void;
+export type ArtHashIndexLoader = (catalogDbPath: string) => Promise<number>;
 
 export interface DatabaseManagerOptions {
   driver: SqlDriver;
@@ -37,6 +39,8 @@ export interface DatabaseManagerOptions {
   initialCatalogVersion?: number | null;
   removeFile?: FileRemover;
   nowIso?: () => string;
+  /** Optional override for loading the native art-hash index on catalog attach/swap. */
+  loadArtHashIndex?: ArtHashIndexLoader;
 }
 
 export interface CatalogState {
@@ -61,6 +65,7 @@ export class DatabaseManager {
   private readonly driver: SqlDriver;
   private readonly removeFile?: FileRemover;
   private readonly nowIso: () => string;
+  private readonly artHashLoader: ArtHashIndexLoader;
 
   private initialized = false;
   private closed = false;
@@ -79,6 +84,7 @@ export class DatabaseManager {
     this.driver = options.driver;
     this.removeFile = options.removeFile;
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
+    this.artHashLoader = options.loadArtHashIndex ?? loadNativeArtHashIndex;
     if (options.initialCatalogPath) {
       this.catalogPath = options.initialCatalogPath;
     }
@@ -201,6 +207,9 @@ export class DatabaseManager {
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       [filePath],
     );
+
+    // Asynchronously load native perceptual art-hash index (non-fatal on legacy catalogs / Node)
+    void Promise.resolve(this.artHashLoader(filePath)).catch(() => 0);
   }
 
   /**

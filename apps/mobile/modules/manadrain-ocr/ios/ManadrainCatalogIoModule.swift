@@ -291,4 +291,16 @@ public class ManadrainCatalogIo: NSObject {
       }
     }
   }
+
+  @objc(loadArtHashIndex:resolver:rejecter:)
+  public func loadArtHashIndex(
+    _ catalogPath: String,
+    resolver resolve: @escaping (Any?) -> Void,
+    rejecter reject: @escaping (String?, String?, Error?) -> Void
+  ) {
+    DispatchQueue.global(qos: .utility).async {
+      let count = ArtHashIndex.shared.loadFromCatalogDb(catalogPath)
+      resolve(count)
+    }
+  }
 }

@@ -89,13 +89,21 @@ export const CATALOG_DDL_STATEMENTS: readonly string[] = [
   tcgplayer_etched_id INTEGER,
   cardmarket_id INTEGER,
   image_small TEXT,
-  image_normal TEXT
+  image_normal TEXT,
+  art_id INTEGER
 );`,
 
   `CREATE INDEX IF NOT EXISTS idx_printings_oracle_rel ON printings(oracle_id, released_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_printings_set_col ON printings(set_code, collector_norm);`,
   `CREATE INDEX IF NOT EXISTS idx_printings_tcg ON printings(tcgplayer_id) WHERE tcgplayer_id IS NOT NULL;`,
   `CREATE INDEX IF NOT EXISTS idx_printings_tcg_etched ON printings(tcgplayer_etched_id) WHERE tcgplayer_etched_id IS NOT NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_printings_art_id ON printings(art_id) WHERE art_id IS NOT NULL;`,
+
+  `CREATE TABLE IF NOT EXISTS art_hashes (
+  art_id INTEGER PRIMARY KEY,
+  oracle_row_id INTEGER NOT NULL,
+  hash BLOB NOT NULL
+);`,
 
   `CREATE TABLE IF NOT EXISTS prices (
   scryfall_id TEXT NOT NULL,

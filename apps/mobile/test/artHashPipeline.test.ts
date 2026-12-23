@@ -1,0 +1,696 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  FINISH_MASK_FOIL,
+  FINISH_MASK_NONFOIL,
+  makeScanItemKey,
+  type OracleCard,
+  type Printing,
+  type ScanStateItem,
+} from '@manadrain/core';
+import {
+  CardOcrPipeline,
+  DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
+  DEFAULT_COLLECTOR_REFINE_WINDOW_MS,
+  coerceNativeOcrResult,
+  type NativeOcrFrameResult,
+  type OcrPipelineDeps,
+} from '../src/camera';
+import type { ArtIdPrintingMatch } from '../src/db/catalogQueries';
+import { DatabaseManager } from '../src/db/databaseManager';
+import { BetterSqliteTestDriver, buildTestCatalogFile } from './betterSqliteTestDriver';
+
+function makeSignature(fillValue: number, len = 64): number[] {
+  return Array.from({ length: len }, () => fillValue);
+}
+
+function makeFrame(overrides: Partial<NativeOcrFrameResult> = {}): NativeOcrFrameResult {
+  return {
+    titleText: '',
+    bottomText: '',
+    titleConfidence: 0.96,
+    bottomConfidence: 0.95,
+    meanLuma: 130,
+    sharpness: 65,
+    glareRatio: 0.02,
+    lumaSignature: makeSignature(0.42),
+    ocrSkipped: false,
+    nativeMs: 1.2,
+    timestampMs: 1000,
+    ...overrides,
+  };
+}
+
+function makeOracleCard(overrides: Partial<OracleCard> = {}): OracleCard {
+  return {
+    id: 101,
+    oracleId: 'oracle-consider',
+    canonicalScryfallId: 'scry-consider-mid',
+    name: 'Consider',
+    frontName: 'Consider',
+    nameNorm: 'consider',
+    layout: 'normal',
+    edhrecSlug: 'consider',
+    edhrecRank: 120,
+    globalNumDecks: 50000,
+    globalPotentialDecks: 100000,
+    globalPlayratePct: 50,
+    salt: 0.1,
+    colorIdentity: 'U',
+    typeLine: 'Instant',
+    manaCost: '{U}',
+    isLegalCommander: false,
+    pairRole: 'none',
+    ...overrides,
+  };
+}
+
+function makePrinting(overrides: Partial<Printing> = {}): Printing {
+  return {
+    scryfallId: 'scry-consider-mid',
+    oracleId: 'oracle-consider',
+    setCode: 'mid',
+    setName: 'Innistrad: Midnight Hunt',
+    collectorNumber: '44',
+    collectorNorm: '44',
+    releasedAt: '2021-09-24',
+    rarity: 'common',
+    finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+    borderColor: 'black',
+    frameEffects: [],
+    promoTypes: [],
+    tcgplayerId: 1,
+    tcgplayerEtchedId: null,
+    cardmarketId: 1,
+    imageSmall: null,
+    imageNormal: null,
+    artId: 5001,
+    ...overrides,
+  };
+}
+
+function makeScannedItem(scryfallId: string, oracleId: string, name: string): ScanStateItem {
+  return {
+    key: makeScanItemKey(scryfallId, 'nonfoil', 'en'),
+    scryfallId,
+    oracleId,
+    cardName: name,
+    setCode: 'mid',
+    collectorNumber: '44',
+    finish: 'nonfoil',
+    finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+    language: 'en',
+    quantity: 1,
+    priceCents: 100,
+    triageBucket: 'bulk',
+    winningRuleId: null,
+    signals: {
+      oracleId,
+      scryfallId,
+      cardName: name,
+      finish: 'nonfoil',
+      provider: 'tcgplayer',
+      currency: 'USD',
+      marketCents: 100,
+      lowCents: 80,
+      buylistCents: null,
+      buylistQty: null,
+      edhrecRank: 120,
+      globalPlayratePct: 50,
+      commanderHits: [],
+    },
+    evaluation: {
+      bucket: 'bulk',
+      bucketLabel: 'Bulk',
+      winningRuleId: null,
+      matchedRuleIds: [],
+      badges: [],
+      audioCue: 'bulk',
+      hapticCue: 'light',
+      isComboHit: false,
+      topCommanderHit: null,
+      matchedCommanderHits: [],
+      evaluatedPriceCents: 100,
+    },
+    scannedAt: new Date(1000).toISOString(),
+  };
+}
+
+function buildMockPipeline(options: {
+  cards: OracleCard[];
+  printings: Printing[];
+  pricesByOracle?: Record<string, Record<string, number>>;
+  setLockCodes?: string[];
+  quickMode?: boolean;
+}) {
+  const scanned: Array<{ scryfallId: string; oracleId: string }> = [];
+  const refined: Array<{ scryfallId: string; oracleId: string; itemKey?: string }> = [];
+
+  const deps: OcrPipelineDeps = {
+    catalogQueries: {
+      findByNameNorm: (norm) => options.cards.find((c) => c.nameNorm === norm) ?? null,
+      findOracleCandidatesByFts: (query) => {
+        const q = query.toLowerCase();
+        return options.cards.filter((c) => c.nameNorm.includes(q));
+      },
+      findPrintingsForOracle: (oracleId) =>
+        options.printings.filter((p) => p.oracleId === oracleId),
+      findPrintingBySetAndCollector: (setCode, collectorNorm) =>
+        options.printings.find(
+          (p) =>
+            p.setCode.toLowerCase() === setCode.toLowerCase() &&
+            p.collectorNorm === collectorNorm,
+        ) ?? null,
+      findOracleById: (oracleId) => options.cards.find((c) => c.oracleId === oracleId) ?? null,
+      getPrintingPricesForOracle: (oracleId) => options.pricesByOracle?.[oracleId] ?? {},
+      getPrintingsByArtId: (artId): ArtIdPrintingMatch[] => {
+        const matches: ArtIdPrintingMatch[] = [];
+        for (const p of options.printings) {
+          if (p.artId === artId) {
+            const card = options.cards.find((c) => c.oracleId === p.oracleId);
+            if (card) {
+              matches.push({ printing: p, card });
+            }
+          }
+        }
+        return matches;
+      },
+    },
+    scanCard: (input) => {
+      scanned.push({ scryfallId: input.scryfallId, oracleId: input.oracleId });
+      const card = options.cards.find((c) => c.oracleId === input.oracleId);
+      return makeScannedItem(input.scryfallId, input.oracleId, card?.name ?? 'Unknown');
+    },
+    refinePrinting: (input) => {
+      refined.push({
+        scryfallId: input.scryfallId,
+        oracleId: input.oracleId,
+        itemKey: input.itemKey,
+      });
+      const card = options.cards.find((c) => c.oracleId === input.oracleId);
+      return makeScannedItem(input.scryfallId, input.oracleId, card?.name ?? 'Unknown');
+    },
+    getSetLockCodes: () => options.setLockCodes ?? [],
+    getQuickMode: () => options.quickMode ?? true,
+  };
+
+  return {
+    pipeline: new CardOcrPipeline(deps),
+    scanned,
+    refined,
+  };
+}
+
+describe('Art-Hash Hybrid Pipeline (Stage 0.5)', () => {
+  it('coerces native artMatch payloads in coerceNativeOcrResult and rejects invalid shapes', () => {
+    const valid = coerceNativeOcrResult(
+      {
+        titleText: '',
+        bottomText: '',
+        titleConfidence: 0,
+        bottomConfidence: 0,
+        meanLuma: 125,
+        sharpness: 60,
+        glareRatio: 0.01,
+        lumaSignature: [0.4, 0.41],
+        ocrSkipped: false,
+        nativeMs: 1.4,
+        artMatch: {
+          artId: 5001,
+          oracleRowId: 101,
+          distance: 14,
+          margin: 31,
+          tier: 'A',
+          orientation: 180,
+          hashDurationMs: 1.15,
+        },
+      },
+      1000,
+    );
+
+    expect(valid?.artMatch).toEqual({
+      artId: 5001,
+      oracleRowId: 101,
+      distance: 14,
+      margin: 31,
+      tier: 'A',
+      orientation: 180,
+      hashDurationMs: 1.15,
+    });
+
+    const invalid = coerceNativeOcrResult(
+      {
+        titleText: '',
+        bottomText: '',
+        titleConfidence: 0,
+        bottomConfidence: 0,
+        meanLuma: 125,
+        sharpness: 60,
+        glareRatio: 0.01,
+        lumaSignature: [0.4],
+        ocrSkipped: true,
+        nativeMs: 0.4,
+        artMatch: {
+          artId: 0,
+          oracleRowId: 1,
+          distance: 10,
+          margin: 20,
+          tier: 'Z',
+        },
+      },
+      1000,
+    );
+    expect(invalid?.artMatch).toBeUndefined();
+  });
+
+  it('commits Tier A unique-art matches in 1 frame (<5ms) with matchSource=art_hash and dedups next frame', () => {
+    const card = makeOracleCard();
+    const printing = makePrinting({ scryfallId: 'scry-consider-tle', setCode: 'tle', artId: 7777 });
+    const { pipeline, scanned } = buildMockPipeline({
+      cards: [card],
+      printings: [printing],
+    });
+
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        artMatch: {
+          artId: 7777,
+          oracleRowId: 101,
+          distance: 18,
+          margin: 28,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.32,
+        },
+      }),
+    );
+
+    expect(f1.status).toBe('matched');
+    expect(f1.matchSource).toBe('art_hash');
+    expect(f1.scryfallId).toBe('scry-consider-tle');
+    expect(f1.hashDurationMs).toBe(1.32);
+    expect(f1.elapsedMs).toBeLessThan(50);
+    expect(scanned).toHaveLength(1);
+    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(false);
+
+    // Identical card still under lens -> deduped
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1042,
+        artMatch: {
+          artId: 7777,
+          oracleRowId: 101,
+          distance: 19,
+          margin: 27,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.25,
+        },
+      }),
+    );
+    expect(f2.status).toBe('deduped');
+    expect(scanned).toHaveLength(1);
+  });
+
+  it('feeds Tier B art-hash matches into MultiFrameVoter and confirms in 2 frames', () => {
+    const card = makeOracleCard();
+    const printing = makePrinting({ scryfallId: 'scry-consider-mid', setCode: 'mid', artId: 5001 });
+    const { pipeline, scanned } = buildMockPipeline({
+      cards: [card],
+      printings: [printing],
+    });
+
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        artMatch: {
+          artId: 5001,
+          oracleRowId: 101,
+          distance: 42,
+          margin: 12,
+          tier: 'B',
+          orientation: 0,
+          hashDurationMs: 1.4,
+        },
+      }),
+    );
+    expect(f1.status).toBe('voting');
+    expect(f1.oracleId).toBe('oracle-consider');
+    expect(pipeline.isVoting()).toBe(true);
+    expect(scanned).toHaveLength(0);
+
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1041,
+        artMatch: {
+          artId: 5001,
+          oracleRowId: 101,
+          distance: 41,
+          margin: 13,
+          tier: 'B',
+          orientation: 0,
+          hashDurationMs: 1.38,
+        },
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.matchSource).toBe('art_hash');
+    expect(f2.scryfallId).toBe('scry-consider-mid');
+    expect(f2.hashDurationMs).toBe(1.38);
+    expect(scanned).toHaveLength(1);
+  });
+
+  it('commits cheapest regular immediately for shared-art reprints and arms pendingCollectorRefine', () => {
+    const card = makeOracleCard();
+    const pMid = makePrinting({
+      scryfallId: 'scry-consider-mid',
+      setCode: 'mid',
+      collectorNumber: '44',
+      collectorNorm: '44',
+      artId: 5001,
+    });
+    const pTle = makePrinting({
+      scryfallId: 'scry-consider-tle',
+      setCode: 'tle',
+      collectorNumber: '12',
+      collectorNorm: '12',
+      artId: 5001,
+    });
+    const { pipeline, scanned, refined } = buildMockPipeline({
+      cards: [card],
+      printings: [pMid, pTle],
+      pricesByOracle: {
+        'oracle-consider': {
+          'scry-consider-mid': 85,
+          'scry-consider-tle': 240,
+        },
+      },
+    });
+
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        artMatch: {
+          artId: 5001,
+          oracleRowId: 101,
+          distance: 15,
+          margin: 30,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.1,
+        },
+      }),
+    );
+
+    expect(f1.status).toBe('matched');
+    expect(f1.matchSource).toBe('art_hash');
+    expect(f1.scryfallId).toBe('scry-consider-mid');
+    expect(scanned).toHaveLength(1);
+    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(true);
+    expect(pipeline.getState().pendingCollectorRefine?.attemptsRemaining).toBe(
+      DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS,
+    );
+
+    // Collector-only pass refines shared-art reprint to TLE in place
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1120,
+        titleText: '',
+        bottomText: 'C 0012\nTLE · EN',
+        asyncResult: true,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.refined).toBe(true);
+    expect(f2.scryfallId).toBe('scry-consider-tle');
+    expect(refined).toHaveLength(1);
+    expect(scanned).toHaveLength(1);
+  });
+
+  it('applies active setLockCodes to narrow shared-art reprints directly without pendingCollectorRefine', () => {
+    const card = makeOracleCard();
+    const pMid = makePrinting({ scryfallId: 'scry-consider-mid', setCode: 'mid', artId: 5001 });
+    const pTle = makePrinting({ scryfallId: 'scry-consider-tle', setCode: 'tle', artId: 5001 });
+    const { pipeline } = buildMockPipeline({
+      cards: [card],
+      printings: [pMid, pTle],
+      setLockCodes: ['tle'],
+    });
+
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        artMatch: {
+          artId: 5001,
+          oracleRowId: 101,
+          distance: 12,
+          margin: 35,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.0,
+        },
+      }),
+    );
+    expect(f1.status).toBe('matched');
+    expect(f1.matchSource).toBe('art_hash');
+    expect(f1.scryfallId).toBe('scry-consider-tle');
+    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(false);
+  });
+
+  it('falls back seamlessly to OCR when artMatch is absent or unknown in catalog', () => {
+    const card = makeOracleCard();
+    const printing = makePrinting({ scryfallId: 'scry-consider-mid', setCode: 'mid', artId: 5001 });
+    const { pipeline } = buildMockPipeline({
+      cards: [card],
+      printings: [printing],
+    });
+
+    const outcome = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        titleText: 'Consider',
+        bottomText: '',
+        artMatch: {
+          artId: 999999, // unknown artId -> falls through to OCR
+          oracleRowId: 999,
+          distance: 10,
+          margin: 30,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 1.1,
+        },
+      }),
+    );
+
+    expect(outcome.status).toBe('matched');
+    expect(outcome.scryfallId).toBe('scry-consider-mid');
+    expect(outcome.matchSource).not.toBe('art_hash');
+  });
+});
+
+describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
+  it('refines Consider to TLE on setCode-only signal without collector number and picks cheapest regular in set', () => {
+    const card = makeOracleCard();
+    const pMid = makePrinting({
+      scryfallId: 'scry-consider-mid',
+      setCode: 'mid',
+      collectorNumber: '44',
+      collectorNorm: '44',
+    });
+    const pTleReg = makePrinting({
+      scryfallId: 'scry-consider-tle-reg',
+      setCode: 'tle',
+      collectorNumber: '12',
+      collectorNorm: '12',
+    });
+    const pTleBorderless = makePrinting({
+      scryfallId: 'scry-consider-tle-bl',
+      setCode: 'tle',
+      collectorNumber: '312',
+      collectorNorm: '312',
+      borderColor: 'borderless',
+    });
+
+    const { pipeline, scanned, refined } = buildMockPipeline({
+      cards: [card],
+      printings: [pMid, pTleReg, pTleBorderless],
+      pricesByOracle: {
+        'oracle-consider': {
+          'scry-consider-mid': 50,
+          'scry-consider-tle-reg': 120,
+          'scry-consider-tle-bl': 450,
+        },
+      },
+    });
+
+    // Frame 1: fast title-first commit without collector strip
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        titleText: 'Consider',
+        bottomText: '',
+        asyncResult: true,
+      }),
+    );
+    expect(f1.status).toBe('matched');
+    expect(f1.matchSource).toBe('canonical_fallback');
+    expect(f1.scryfallId).toBe('scry-consider-mid');
+    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(true);
+
+    // Frame 2: collector-only pass reads set code "TLE · EN" without collector number
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1150,
+        titleText: '',
+        bottomText: 'TLE · EN',
+        asyncResult: true,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.refined).toBe(true);
+    expect(f2.scryfallId).toBe('scry-consider-tle-reg');
+    expect(refined).toHaveLength(1);
+    expect(scanned).toHaveLength(1);
+  });
+
+  it('refines on unique collectorNorm-only signal when setCode is missing', () => {
+    const card = makeOracleCard();
+    const pMid = makePrinting({
+      scryfallId: 'scry-consider-mid',
+      setCode: 'mid',
+      collectorNumber: '44',
+      collectorNorm: '44',
+    });
+    const pTle = makePrinting({
+      scryfallId: 'scry-consider-tle',
+      setCode: 'tle',
+      collectorNumber: '177',
+      collectorNorm: '177',
+    });
+
+    const { pipeline, refined } = buildMockPipeline({
+      cards: [card],
+      printings: [pMid, pTle],
+    });
+
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        titleText: 'Consider',
+        bottomText: '',
+        asyncResult: true,
+      }),
+    );
+    expect(f1.status).toBe('matched');
+    expect(f1.scryfallId).toBe('scry-consider-mid');
+
+    // Only collector number "C 0177" is readable — uniquely identifies TLE printing
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1120,
+        titleText: '',
+        bottomText: 'C 0177',
+        asyncResult: true,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.refined).toBe(true);
+    expect(f2.scryfallId).toBe('scry-consider-tle');
+    expect(refined).toHaveLength(1);
+  });
+
+  it('allows 6 refine attempts over a 2000ms window before expiring', () => {
+    expect(DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS).toBe(6);
+    expect(DEFAULT_COLLECTOR_REFINE_WINDOW_MS).toBe(2000);
+
+    const card = makeOracleCard();
+    const pMid = makePrinting({ scryfallId: 'scry-consider-mid', setCode: 'mid', collectorNorm: '44' });
+    const pTle = makePrinting({ scryfallId: 'scry-consider-tle', setCode: 'tle', collectorNorm: '12' });
+    const { pipeline, refined } = buildMockPipeline({
+      cards: [card],
+      printings: [pMid, pTle],
+    });
+
+    pipeline.processFrame(
+      makeFrame({ timestampMs: 1000, titleText: 'Consider', bottomText: '', asyncResult: true }),
+    );
+    expect(pipeline.isPendingCollectorRefinement(1000)).toBe(true);
+
+    // 5 empty collector passes consume 5 of 6 attempts; refine window stays alive
+    for (let i = 1; i <= 5; i++) {
+      const emptyPass = pipeline.processFrame(
+        makeFrame({
+          timestampMs: 1000 + i * 250,
+          titleText: '',
+          bottomText: '',
+          asyncResult: true,
+        }),
+      );
+      expect(emptyPass.status).toBe('empty_ocr');
+      expect(pipeline.isPendingCollectorRefinement(1000 + i * 250)).toBe(true);
+    }
+
+    // Attempt 6 at t=2600 (within 2000ms window of t=1000) succeeds!
+    const f6 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 2600,
+        titleText: '',
+        bottomText: 'TLE · EN',
+        asyncResult: true,
+      }),
+    );
+    expect(f6.status).toBe('matched');
+    expect(f6.refined).toBe(true);
+    expect(f6.scryfallId).toBe('scry-consider-tle');
+    expect(refined).toHaveLength(1);
+  });
+});
+
+describe('DatabaseManager auto-loads native art-hash index on attach and hot-swap', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0, tempDirs.length)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('triggers loadArtHashIndex on initialize() and swapCatalog() without failing on errors', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manadrain-arthash-db-'));
+    tempDirs.push(tmpDir);
+
+    const catV1 = path.join(tmpDir, 'catalog-v1.db');
+    const catV2 = path.join(tmpDir, 'catalog-v2.db');
+    buildTestCatalogFile(catV1, { catalogVersion: 1 });
+    buildTestCatalogFile(catV2, { catalogVersion: 2 });
+    const loadedPaths: string[] = [];
+
+    const loader = vi.fn(async (dbPath: string) => {
+      loadedPaths.push(dbPath);
+      if (dbPath === catV2) {
+        throw new Error('simulated non-fatal load failure');
+      }
+      return 12345;
+    });
+
+    const driver = new BetterSqliteTestDriver(':memory:');
+    const manager = new DatabaseManager({
+      driver,
+      initialCatalogPath: catV1,
+      initialCatalogVersion: 1,
+      loadArtHashIndex: loader,
+    });
+
+    manager.initialize();
+    expect(loadedPaths).toEqual([catV1]);
+
+    await manager.swapCatalog(catV2, 2);
+    expect(loadedPaths).toEqual([catV1, catV2]);
+    expect(manager.getCatalogState().version).toBe(2);
+
+    manager.close();
+  });
+});

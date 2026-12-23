@@ -35,6 +35,7 @@ const KOTLIN_CRASH_ACTIVITY_IMPORT = 'com.manadrain.ocr.ManadrainCrashReportActi
 const CRASH_ACTIVITY_CLASS = 'com.manadrain.ocr.ManadrainCrashReportActivity';
 
 const ANDROID_FILES = [
+  'ArtHashIndex.kt',
   'ManadrainOcrFrameProcessorPlugin.kt',
   'ManadrainOcrFrameProcessorPluginPackage.kt',
   'ManadrainCatalogIoModule.kt',
@@ -43,6 +44,7 @@ const ANDROID_FILES = [
   'ManadrainCrashReportActivity.kt',
 ];
 const IOS_FILES = [
+  'ArtHashIndex.swift',
   'ManadrainOcrFrameProcessorPlugin.swift',
   'ManadrainOcrFrameProcessorPlugin.m',
   'ManadrainCatalogIoModule.swift',

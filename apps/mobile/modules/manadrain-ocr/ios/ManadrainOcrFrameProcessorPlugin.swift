@@ -21,33 +21,33 @@ import VisionCamera
 ///
 /// Stage 1 (100% non-blocking async Apple Vision):
 /// - Fresh card scan (`!collectorOnlyPass`):
-///   - Fast Title-First Pass: crops ONLY the upper-half title band (`x = 0..1, y = 0.04..0.52`,
-///     `maxTargetWidth = 480`, normal polarity, 2x3 local-band contrast stretch) and runs a SINGLE
-///     Vision OCR pass to commit the card to the HUD immediately!
-///   - Smart Fallback: ONLY if the fast upper-half pass returns zero usable title lines (e.g.
-///     dark-on-dark extended-art title like `Warleader's Call`, or card sitting in the bottom half
-///     of the frame), runs inverted upper-half + lower-half (`y = 0.48..1.0`) passes in the same
-///     worker cycle before publishing `completedOcr`.
+///   - Fast Title-First Pass: crops the upper title band (`x = 0..1, y = 0.0..0.60`,
+///     `maxTargetWidth = 640`, normal polarity, 3x3 local-band contrast stretch) and runs a SINGLE
+///     Vision OCR pass to commit the card to the HUD immediately with full 640px crispness!
+///   - Smart Fallback: if the fast upper-half pass returns no plausible title line (no line with
+///     at least 3 `[A-Za-z]` letters — e.g. dark-on-dark extended-art title like `Warleader's Call`,
+///     1–2 char noise hit, or card sitting in the bottom half of the frame), runs inverted upper-half
+///     + lower-half (`y = 0.48..1.0`) passes in the same worker cycle before publishing `completedOcr`.
 /// - Collector-Strip Refine Pass (`isLatched && pendingRefine` while card is steady):
-///   - Runs ONLY the high-res bottom-left dark-inverted collector crop (`x = 0..0.65, y = 0.58..0.98`,
+///   - Runs ONLY the high-res bottom-left dark-inverted collector crop (`x = 0..0.85, y = 0.55..1.0`,
 ///     `maxTargetWidth = 640`, ALWAYS inverted `255 - v` + up to 2x bilinear upscale) to silently
 ///     refine exact printing/set in place without delaying the initial scan.
 @objc(ManadrainOcrFrameProcessorPlugin)
 public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
 
   private static let latchMotionSpikeThreshold = 0.055
-  private static let latchSettledMotionThreshold = 0.052
+  private static let latchSettledMotionThreshold = 0.045
   private static let motionWakeRetryPasses = 3
   private static let zScoreMinStd = 2.0
   private static let maxCandidateLines = 8
   private static let defaultFallbackConfidence = 0.95
   private static let glareLumaThreshold = 250
-  private static let fastTitleMaxWidth = 480
+  private static let fastTitleMaxWidth = 640
 
   private static let fullFrameStatsRect = CGRect(x: 0.05, y: 0.05, width: 0.90, height: 0.90)
-  private static let fastTitleOcrRect = CGRect(x: 0.0, y: 0.04, width: 1.0, height: 0.48)
+  private static let fastTitleOcrRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 0.60)
   private static let lowerFallbackOcrRect = CGRect(x: 0.0, y: 0.48, width: 1.0, height: 0.52)
-  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.58, width: 0.65, height: 0.40)
+  private static let lowerCollectorOcrRect = CGRect(x: 0.0, y: 0.55, width: 0.85, height: 0.45)
 
   private static let knownLangPattern =
     "(?:EN|JP|JA|DE|FR|IT|ES|SP|PT|KO|KR|RU|CS|CT|ZHS|ZHT|PH)"
@@ -360,9 +360,43 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         stats.glareRatio <= maxGlareRatio
       )
 
+    let collectorOnlyPass =
+      isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
+
+    // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    if ArtHashIndex.shared.isLoaded() && runOcr && !latchedIdle && gatesPass && !collectorOnlyPass {
+      stateLock.lock()
+      let isBusy = ocrInFlight
+      stateLock.unlock()
+
+      if !isBusy,
+         let artMatch = ArtHashIndex.shared.computeAndMatchFromPixelBuffer(
+           pixelBuffer,
+           rotationDegrees: rotationDegrees,
+           uprightWidth: uprightWidth,
+           uprightHeight: uprightHeight
+         ) {
+        if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
+          motionWakeRetriesRemaining -= 1
+        }
+        return buildResult(
+          titleText: "",
+          bottomText: "",
+          titleConfidence: 0.0,
+          bottomConfidence: 0.0,
+          candidateLines: [],
+          stats: stats,
+          ocrSkipped: false,
+          asyncResult: false,
+          startTime: startTime,
+          artMatch: artMatch
+        )
+      }
+    }
+
     // 3. Crop compact upright grayscale buffers & dispatch decoupled Apple Vision asynchronously:
     //    - Collector-Only Refine Pass when latched + pendingRefine + steady (skips title pass!)
-    //    - Fast Title-First Pass (480px upper half) otherwise, with smart fallback ONLY on 0 lines
+    //    - Fast Title-First Pass (640px upper 60%) otherwise, with smart fallback on no plausible title line
     if runOcr && !latchedIdle && gatesPass {
       var acquiredFlight = false
       stateLock.lock()
@@ -378,9 +412,6 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
           motionWakeRetriesRemaining -= 1
         }
 
-        let collectorOnlyPass =
-          isLatched && pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
-
         if collectorOnlyPass {
           let collectorCrop = cropUprightGrayscale(
             uprightWidth: uprightWidth,
@@ -389,6 +420,21 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
             maxTargetWidth: 640,
             enhanceContrast: enhanceContrast,
             forceInvert: true,
+            upscaleIfNarrow: true,
+            bandRows: 2,
+            bandCols: 2,
+            sampleLuma: sampleUprightLuma
+          )
+
+          // Normal-polarity fallback crop prepared while CVPixelBuffer is locked; only sent to
+          // Apple Vision if the inverted pass returns no usable collector lines.
+          let collectorNormalCrop = cropUprightGrayscale(
+            uprightWidth: uprightWidth,
+            uprightHeight: uprightHeight,
+            roi: Self.lowerCollectorOcrRect,
+            maxTargetWidth: 640,
+            enhanceContrast: enhanceContrast,
+            forceInvert: false,
             upscaleIfNarrow: true,
             bandRows: 2,
             bandCols: 2,
@@ -412,13 +458,34 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
                 linesB = self.extractDetectedLines(from: req, imgW: cc.width, imgH: cc.height)
               }
 
-              let combinedCollector = self.combineCollectorLines(
+              var combinedCollector = self.combineCollectorLines(
                 taskBLines: linesB,
                 taskBImgW: cc.width,
                 taskBImgH: cc.height,
                 taskACollectorLines: [],
                 taskACollectorConfidence: 0.0
               )
+
+              if combinedCollector.text.isEmpty, let normalCrop = collectorNormalCrop {
+                var normalLines: [DetectedLine] = []
+                let normalReq = self.makeTextRequest(level: recognitionLevel)
+                let normalHandler = VNImageRequestHandler(cgImage: normalCrop.image, orientation: .up, options: [:])
+                if (try? normalHandler.perform([normalReq])) != nil {
+                  normalLines = self.extractDetectedLines(
+                    from: normalReq,
+                    imgW: normalCrop.width,
+                    imgH: normalCrop.height
+                  )
+                }
+                combinedCollector = self.combineCollectorLines(
+                  taskBLines: normalLines,
+                  taskBImgW: normalCrop.width,
+                  taskBImgH: normalCrop.height,
+                  taskACollectorLines: [],
+                  taskACollectorConfidence: 0.0
+                )
+              }
+
               let ocrDurationMs = (CFAbsoluteTimeGetCurrent() - ocrStartTime) * 1000.0
               let payload = CompletedOcrPayload(
                 titleText: "",
@@ -440,7 +507,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
             stateLock.unlock()
           }
         } else {
-          // Fast Title-First Pass: single 480px upper-half Vision pass
+          // Fast Title-First Pass: single 640px upper-half Vision pass (3x3 local contrast bands)
           let titleCrop = cropUprightGrayscale(
             uprightWidth: uprightWidth,
             uprightHeight: uprightHeight,
@@ -449,13 +516,13 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
             enhanceContrast: enhanceContrast,
             forceInvert: false,
             upscaleIfNarrow: false,
-            bandRows: 2,
+            bandRows: 3,
             bandCols: 3,
             sampleLuma: sampleUprightLuma
           )
 
           // Lightweight CPU crop prepared while CVPixelBuffer is locked; NEVER sent to Vision
-          // unless the fast upper-half pass returns zero usable title lines!
+          // unless the fast upper-half pass returns no plausible title line!
           let lowerFallbackCrop = cropUprightGrayscale(
             uprightWidth: uprightWidth,
             uprightHeight: uprightHeight,
@@ -464,7 +531,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
             enhanceContrast: enhanceContrast,
             forceInvert: false,
             upscaleIfNarrow: false,
-            bandRows: 2,
+            bandRows: 3,
             bandCols: 3,
             sampleLuma: sampleUprightLuma
           )
@@ -491,9 +558,10 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
               var titleRes = self.extractTitleFromLines(linesTitle, imgW: tc.width, imgH: tc.height)
               var collectorRes = self.extractTaskACollectorLines(linesTitle, imgW: tc.width, imgH: tc.height)
 
-              // Smart Fallback: ONLY when fast upper-half returns 0 usable title lines
-              // (dark-on-dark extended-art title OR card positioned in bottom half of frame)
-              if titleRes.candidateLines.isEmpty {
+              // Smart Fallback: when fast upper-half returns no plausible title line
+              // (no line with >= 3 [A-Za-z] letters: e.g. 1-2 char noise hit, dark-on-dark
+              // extended-art title, OR card positioned in bottom half of frame)
+              if !self.hasPlausibleTitleLine(titleRes.candidateLines) {
                 var invLines: [DetectedLine] = []
                 var invW = 0
                 var invH = 0
@@ -546,11 +614,14 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
                 let lowerTitle = self.extractTitleFromLines(lowerLines, imgW: lowW, imgH: lowH)
                 let lowerCollector = self.extractTaskACollectorLines(lowerLines, imgW: lowW, imgH: lowH)
 
-                let merged = self.mergeCandidateLists(invTitle.candidateLines, lowerTitle.candidateLines)
+                let mergedFallback = self.mergeCandidateLists(invTitle.candidateLines, lowerTitle.candidateLines)
+                let merged = self.mergeCandidateLists(mergedFallback, titleRes.candidateLines)
                 let finalTitle = merged.first ?? ""
                 let finalConf: Double = !invTitle.titleText.isEmpty
                   ? invTitle.titleConfidence
-                  : (!lowerTitle.titleText.isEmpty ? lowerTitle.titleConfidence : 0.0)
+                  : (!lowerTitle.titleText.isEmpty
+                    ? lowerTitle.titleConfidence
+                    : (!titleRes.titleText.isEmpty ? titleRes.titleConfidence : 0.0))
                 titleRes = ExtractedTitle(
                   titleText: finalTitle,
                   titleConfidence: finalConf,
@@ -657,6 +728,20 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       if ch.isLetter { count += 1 }
     }
     return count
+  }
+
+  private func countAsciiLetters(_ text: String) -> Int {
+    var count = 0
+    for scalar in text.unicodeScalars {
+      if (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122) {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  private func hasPlausibleTitleLine(_ candidateLines: [String]) -> Bool {
+    return candidateLines.contains { countAsciiLetters($0) >= 3 }
   }
 
   private func countAlnum(_ text: String) -> Int {
@@ -1512,7 +1597,8 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     ocrSkipped: Bool,
     asyncResult: Bool,
     startTime: CFAbsoluteTime,
-    ocrDurationMs: Double = 0.0
+    ocrDurationMs: Double = 0.0,
+    artMatch: ArtHashMatchResult? = nil
   ) -> [String: Any] {
     let nativeMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
     var dict: [String: Any] = [
@@ -1535,6 +1621,17 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     }
     if asyncResult {
       dict["asyncResult"] = true
+    }
+    if let match = artMatch {
+      dict["artMatch"] = [
+        "artId": match.artId,
+        "oracleRowId": match.oracleRowId,
+        "distance": match.distance,
+        "margin": match.margin,
+        "tier": match.tier,
+        "orientation": match.orientation,
+        "hashDurationMs": match.hashDurationMs,
+      ]
     }
     return dict
   }

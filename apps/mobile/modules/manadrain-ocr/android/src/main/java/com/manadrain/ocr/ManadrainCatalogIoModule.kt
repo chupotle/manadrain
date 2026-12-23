@@ -228,4 +228,20 @@ class ManadrainCatalogIoModule(
       }
     }
   }
+
+  @ReactMethod
+  fun loadArtHashIndex(catalogPath: String, promise: Promise) {
+    executor.execute {
+      try {
+        val count = ArtHashIndex.loadFromCatalogDb(catalogPath)
+        promise.resolve(count)
+      } catch (err: Throwable) {
+        promise.reject(
+          "ART_HASH_LOAD_ERROR",
+          err.message ?: "Failed to load art-hash index",
+          err,
+        )
+      }
+    }
+  }
 }

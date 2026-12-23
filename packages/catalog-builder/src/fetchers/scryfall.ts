@@ -85,6 +85,7 @@ export interface RawScryfallCardFace {
   type_line?: string;
   oracle_text?: string;
   oracle_id?: string;
+  illustration_id?: string;
   image_uris?: RawScryfallImageUris;
 }
 
@@ -100,6 +101,7 @@ export interface RawScryfallPrices {
 export interface RawScryfallCard {
   id: string;
   oracle_id?: string;
+  illustration_id?: string;
   name: string;
   lang?: string;
   released_at?: string;
@@ -174,6 +176,8 @@ export interface ParsedScryfallCard {
   cardmarketId: number | null;
   imageSmall: string | null;
   imageNormal: string | null;
+  illustrationId: string | null;
+  artCropUrl: string | null;
   fallbackPrices: ScryfallFallbackPrices;
 }
 
@@ -203,7 +207,7 @@ export function computeFinishesMask(raw: Pick<RawScryfallCard, 'finishes' | 'non
 
 export function extractFrontAwareImageUris(
   raw: Pick<RawScryfallCard, 'layout' | 'image_uris' | 'card_faces'>,
-): { imageSmall: string | null; imageNormal: string | null } {
+): { imageSmall: string | null; imageNormal: string | null; artCropUrl: string | null } {
   const layout = (raw.layout ?? 'normal').toLowerCase();
   const uris = DFC_IMAGE_LAYOUTS.has(layout)
     ? (raw.card_faces?.[0]?.image_uris ?? raw.image_uris)
@@ -212,6 +216,7 @@ export function extractFrontAwareImageUris(
   return {
     imageSmall: uris?.small ?? null,
     imageNormal: uris?.normal ?? null,
+    artCropUrl: uris?.art_crop ?? null,
   };
 }
 
@@ -295,7 +300,8 @@ export function parseScryfallCard(
   const deriveSlug = options?.deriveSlug ?? deriveEdhrecSlug;
   const frontName = extractFrontName(raw.name, raw.card_faces);
   const nameNorm = normalizeCardName(raw.name);
-  const { imageSmall, imageNormal } = extractFrontAwareImageUris(raw);
+  const { imageSmall, imageNormal, artCropUrl } = extractFrontAwareImageUris(raw);
+  const illustrationId = raw.illustration_id ?? raw.card_faces?.[0]?.illustration_id ?? null;
 
   const typeLine =
     raw.type_line ??
@@ -356,6 +362,8 @@ export function parseScryfallCard(
     cardmarketId: parseOptionalInt(raw.cardmarket_id),
     imageSmall,
     imageNormal,
+    illustrationId,
+    artCropUrl,
     fallbackPrices,
   };
 }

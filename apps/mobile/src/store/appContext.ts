@@ -18,6 +18,7 @@ import { openExpoSqliteDriver, type SqlDriver } from '../db/driver';
 import { UserRepository } from '../db/userRepository';
 import {
   AudioHapticsService,
+  getDefaultAudioCueSources,
   type AudioHapticsServiceOptions,
 } from '../services/audioHaptics';
 import {
@@ -158,7 +159,10 @@ export function initializeAppContext(
     nowMs: options.nowMs,
   });
 
-  const audioHaptics = new AudioHapticsService(options.audioHapticsOptions);
+  const audioHaptics = new AudioHapticsService({
+    ...options.audioHapticsOptions,
+    sources: options.audioHapticsOptions?.sources ?? getDefaultAudioCueSources(),
+  });
 
   const scryfallClient = new ScryfallLiveClient({
     ...options.scryfallClientOptions,
