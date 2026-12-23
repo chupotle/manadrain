@@ -92,8 +92,8 @@ export interface PendingPrintingHoldState {
 
 export const DEFAULT_COLLECTOR_REFINE_WINDOW_MS = 2000;
 export const DEFAULT_COLLECTOR_REFINE_MAX_ATTEMPTS = 6;
-export const DEFAULT_PRINTING_HOLD_WINDOW_MS = 350;
-export const DEFAULT_PRINTING_HOLD_MAX_ATTEMPTS = 2;
+export const DEFAULT_PRINTING_HOLD_WINDOW_MS = 900;
+export const DEFAULT_PRINTING_HOLD_MAX_ATTEMPTS = 3;
 
 export interface OcrPipelineDeps {
   catalogQueries: Pick<

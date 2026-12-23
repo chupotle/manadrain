@@ -188,7 +188,60 @@ export function computeTitleSimilarity(a: string, b: string): number {
 
   // Short titles (<= 5 chars like `Opt`, `Hex`, `Vex`) suffer disproportionate trigram drop on 1 typo
   const levWeight = maxLen <= 5 ? 0.8 : 0.65;
-  const blended = levWeight * levSim + (1 - levWeight) * triSim;
+  let blended = levWeight * levSim + (1 - levWeight) * triSim;
+
+  // Distinctive multi-token overlap boost: when OCR corrupts a leading/trailing token next to
+  // a frame icon or punctuation (e.g. `"N QUENCH YAI"` for `"It'll Quench Ya!"`), boost the
+  // score into 2-frame consensus range (`>= 0.78`, capped `< 0.88` so it never single-frame
+  // false-commits) iff a distinctive 5+ char token matches verbatim AND >= 60% of tokens align.
+  if (blended >= 0.55 && blended < 0.86) {
+    const tokensA = normA.split(' ').filter((t) => t.length > 0);
+    const tokensB = normB.split(' ').filter((t) => t.length > 0);
+    if (
+      tokensA.length >= 2 &&
+      tokensB.length >= 2 &&
+      Math.abs(tokensA.length - tokensB.length) <= 1
+    ) {
+      const usedB = new Array<boolean>(tokensB.length).fill(false);
+      let hasDistinctiveExact = false;
+      let alignedTokens = 0;
+
+      for (const ta of tokensA) {
+        let bestIdx = -1;
+        let bestSim = 0;
+        for (let j = 0; j < tokensB.length; j++) {
+          if (usedB[j]) continue;
+          const tb = tokensB[j]!;
+          if (ta === tb) {
+            bestIdx = j;
+            bestSim = 1;
+            break;
+          }
+          const tMax = Math.max(ta.length, tb.length);
+          const tDist = boundedOcrLevenshtein(ta, tb, 1);
+          if (tDist <= 1) {
+            const tSim = 1 - tDist / tMax;
+            if (tSim > bestSim) {
+              bestSim = tSim;
+              bestIdx = j;
+            }
+          }
+        }
+        if (bestIdx >= 0 && bestSim >= 0.65) {
+          usedB[bestIdx] = true;
+          alignedTokens += 1;
+          if (bestSim === 1 && ta.length >= 5) {
+            hasDistinctiveExact = true;
+          }
+        }
+      }
+
+      const maxTokens = Math.max(tokensA.length, tokensB.length);
+      if (hasDistinctiveExact && alignedTokens >= 2 && alignedTokens / maxTokens >= 0.6) {
+        blended = Math.min(0.86, blended + 0.18);
+      }
+    }
+  }
 
   return Math.max(0, Math.min(1, Math.round(blended * 10000) / 10000));
 }

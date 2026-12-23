@@ -1807,11 +1807,20 @@ class ManadrainOcrFrameProcessorPlugin(
       map["artMatch"] = artMap
     }
     if (artHashDebug != null) {
-      val debugMap = HashMap<String, Any>(4)
+      val debugMap = HashMap<String, Any>(5)
       debugMap["loadedCount"] = artHashDebug.loadedCount
       debugMap["usedBounds"] = artHashDebug.usedBounds
       debugMap["bestDist"] = artHashDebug.bestDist
       debugMap["margin"] = artHashDebug.margin
+      val r = artHashDebug.rect
+      if (r != null) {
+        val rectMap = HashMap<String, Any>(4)
+        rectMap["x"] = Math.round(r.x * 1000.0) / 1000.0
+        rectMap["y"] = Math.round(r.y * 1000.0) / 1000.0
+        rectMap["width"] = Math.round(r.width * 1000.0) / 1000.0
+        rectMap["height"] = Math.round(r.height * 1000.0) / 1000.0
+        debugMap["rect"] = rectMap
+      }
       map["artHashDebug"] = debugMap
     }
     return map

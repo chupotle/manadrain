@@ -1694,12 +1694,21 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       ]
     }
     if let dbg = artHashDebug {
-      dict["artHashDebug"] = [
+      var debugDict: [String: Any] = [
         "loadedCount": dbg.loadedCount,
         "usedBounds": dbg.usedBounds,
         "bestDist": dbg.bestDist,
         "margin": dbg.margin,
       ]
+      if let r = dbg.rect {
+        debugDict["rect"] = [
+          "x": (Double(r.origin.x) * 1000.0).rounded() / 1000.0,
+          "y": (Double(r.origin.y) * 1000.0).rounded() / 1000.0,
+          "width": (Double(r.size.width) * 1000.0).rounded() / 1000.0,
+          "height": (Double(r.size.height) * 1000.0).rounded() / 1000.0,
+        ]
+      }
+      dict["artHashDebug"] = debugDict
     }
     return dict
   }

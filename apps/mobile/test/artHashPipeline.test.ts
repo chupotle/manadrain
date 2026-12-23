@@ -547,7 +547,7 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
     expect(f2.status).toBe('voting');
     expect(scanned).toHaveLength(0);
 
-    // Frame 3: second pass still has no collector number -> commits cheapest regular in narrowed TLE set!
+    // Frame 3: second pass still has no collector number -> waits final 3rd attempt
     const f3 = pipeline.processFrame(
       makeFrame({
         timestampMs: 1280,
@@ -556,10 +556,22 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
         asyncResult: true,
       }),
     );
-    expect(f3.status).toBe('matched');
-    expect(f3.scryfallId).toBe('scry-consider-tle-reg');
+    expect(f3.status).toBe('voting');
+    expect(scanned).toHaveLength(0);
+
+    // Frame 4: 3rd attempt still has no collector number -> commits cheapest regular in narrowed TLE set!
+    const f4 = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1410,
+        titleText: '',
+        bottomText: 'TLE · EN',
+        asyncResult: true,
+      }),
+    );
+    expect(f4.status).toBe('matched');
+    expect(f4.scryfallId).toBe('scry-consider-tle-reg');
     expect(scanned).toHaveLength(1);
-    expect(pipeline.isPendingCollectorRefinement(1300)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(1450)).toBe(true);
   });
 
   it('commits exact printing on unique collectorNorm-only signal during Zero-Flash hold when setCode is missing', () => {
@@ -620,35 +632,35 @@ describe('Collector-Refinement Regression Fix (Consider TLE)', () => {
       printings: [pMid, pTle],
     });
 
-    // Title-only Frame 1 enters hold; timeout at t=1400 commits fallback MID and arms 6 refine attempts
+    // Title-only Frame 1 enters hold; timeout at t=1950 (>900ms) commits fallback MID and arms 6 refine attempts
     pipeline.processFrame(
       makeFrame({ timestampMs: 1000, titleText: 'Consider', bottomText: '', asyncResult: true }),
     );
     const fallback = pipeline.processFrame(
-      makeFrame({ timestampMs: 1400, titleText: '', bottomText: '', ocrSkipped: true }),
+      makeFrame({ timestampMs: 1950, titleText: '', bottomText: '', ocrSkipped: true }),
     );
     expect(fallback.status).toBe('matched');
     expect(fallback.scryfallId).toBe('scry-consider-mid');
-    expect(pipeline.isPendingCollectorRefinement(1400)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(1950)).toBe(true);
 
     // 5 empty collector passes consume 5 of 6 attempts; refine window stays alive
     for (let i = 1; i <= 5; i++) {
       const emptyPass = pipeline.processFrame(
         makeFrame({
-          timestampMs: 1400 + i * 250,
+          timestampMs: 1950 + i * 250,
           titleText: '',
           bottomText: '',
           asyncResult: true,
         }),
       );
       expect(emptyPass.status).toBe('empty_ocr');
-      expect(pipeline.isPendingCollectorRefinement(1400 + i * 250)).toBe(true);
+      expect(pipeline.isPendingCollectorRefinement(1950 + i * 250)).toBe(true);
     }
 
-    // Attempt 6 at t=3000 (within 2000ms window of t=1400) succeeds!
+    // Attempt 6 at t=3550 (within 2000ms window of t=1950) succeeds!
     const f6 = pipeline.processFrame(
       makeFrame({
-        timestampMs: 3000,
+        timestampMs: 3550,
         titleText: '',
         bottomText: 'TLE · EN',
         asyncResult: true,

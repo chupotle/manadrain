@@ -53,6 +53,7 @@ public struct ArtHashDebugInfo {
   public let usedBounds: Bool
   public let bestDist: Int
   public let margin: Int
+  public let rect: CGRect?
 }
 
 public final class ArtHashIndex {
@@ -70,8 +71,8 @@ public final class ArtHashIndex {
   private static let monoMaxDist = 16
   private static let monoMinMargin = 7
 
-  private static let cardAspectMin = 0.55
-  private static let cardAspectMax = 0.88
+  private static let cardAspectMin = 0.58
+  private static let cardAspectMax = 0.86
   private static let boundsGridSize = 64
 
   public static let defaultCardGuideRect = CGRect(x: 0.08, y: 0.14, width: 0.84, height: 0.66)
@@ -719,7 +720,8 @@ public final class ArtHashIndex {
         loadedCount: uprightScan.loadedCount,
         usedBounds: usedBounds,
         bestDist: uprightScan.bestDist,
-        margin: uprightScan.margin
+        margin: uprightScan.margin,
+        rect: usedBounds ? cardRect : nil
       )
       lock.unlock()
       return uprightMatch
@@ -749,7 +751,8 @@ public final class ArtHashIndex {
       loadedCount: bestScan.loadedCount,
       usedBounds: usedBounds,
       bestDist: bestScan.bestDist,
-      margin: bestScan.margin
+      margin: bestScan.margin,
+      rect: usedBounds ? cardRect : nil
     )
     lock.unlock()
     return invertedScan.match
@@ -795,9 +798,9 @@ public final class ArtHashIndex {
     return bestStart >= 0 ? (bestStart, bestEnd) : nil
   }
 
-  /// Fast `< 0.25 ms` 64x64 light-background card bounds detector using chute-ring `p80`
-  /// background luma + center-seeded 4-connected BFS flood-fill so dark desk/stand pixels
-  /// at the outer edges of the frame never pollute the isolated MTG card rectangle.
+  /// Fast `< 0.25 ms` 64x64 light-background card bounds detector using dual-strip chute `p25`
+  /// (left/right + top/bottom margin strips, handling both 0.5x and 1x zoom with or without flash)
+  /// + center-seeded 4-connected BFS flood-fill bounded away from outer desk edges.
   func detectCardBoundsOnLightBg(
     uprightWidth: Int,
     uprightHeight: Int,
@@ -806,66 +809,63 @@ public final class ArtHashIndex {
     guard uprightWidth >= 64 && uprightHeight >= 64 else { return nil }
     let g = Self.boundsGridSize
     var grid = [Int](repeating: 0, count: g * g)
-    var chuteHist = [Int](repeating: 0, count: 256)
-    var chuteCount = 0
-    var centerSum = 0
-    var centerCount = 0
+    var lrHist = [Int](repeating: 0, count: 256)
+    var lrCount = 0
+    var tbHist = [Int](repeating: 0, count: 256)
+    var tbCount = 0
 
     for gy in 0..<g {
       let uy = min(max(Int(((Double(gy) + 0.5) * Double(uprightHeight)) / Double(g)), 0), uprightHeight - 1)
       let rowOffset = gy * g
-      let isCenterRow = gy >= 20 && gy <= 43
+      let inLrY = gy >= 12 && gy < 48
+      let inTbY = (gy >= 2 && gy < 10) || (gy >= 54 && gy < 62)
       for gx in 0..<g {
         let ux = min(max(Int(((Double(gx) + 0.5) * Double(uprightWidth)) / Double(g)), 0), uprightWidth - 1)
         let luma = min(max(sampleLuma(ux, uy), 0), 255)
         grid[rowOffset + gx] = luma
-        if isCenterRow && gx >= 20 && gx <= 43 {
-          centerSum += luma
-          centerCount += 1
-        } else {
-          chuteHist[luma] += 1
-          chuteCount += 1
+        if inLrY && ((gx >= 4 && gx < 12) || (gx >= 52 && gx < 60)) {
+          lrHist[luma] += 1
+          lrCount += 1
+        }
+        if inTbY && gx >= 12 && gx < 52 {
+          tbHist[luma] += 1
+          tbCount += 1
         }
       }
     }
 
-    guard chuteCount > 0 && centerCount > 0 else { return nil }
-    let p80Target = (chuteCount * 80) / 100
-    var acc = 0
-    var bgLuma = 0
-    for i in 0..<256 {
-      acc += chuteHist[i]
-      if acc >= p80Target {
-        bgLuma = i
-        break
-      }
-    }
-    let centerLuma = Double(centerSum) / Double(centerCount)
-    guard bgLuma >= 120 && (Double(bgLuma) - centerLuma) >= 18.0 else { return nil }
+    guard lrCount > 0 || tbCount > 0 else { return nil }
 
-    let darkCutoff = bgLuma - 28
-    let edgeLumaCutoff = bgLuma - 8
+    func histP25(_ hist: [Int], _ count: Int) -> Int {
+      guard count > 0 else { return 0 }
+      let target = (count * 25) / 100
+      var acc = 0
+      for i in 0..<256 {
+        acc += hist[i]
+        if acc >= target { return i }
+      }
+      return 255
+    }
+
+    let lrP25 = histP25(lrHist, lrCount)
+    let tbP25 = histP25(tbHist, tbCount)
+    let chuteP25 = max(lrP25, tbP25)
+    guard chuteP25 >= 48 else { return nil }
+
+    let darkCutoff = min(92, (chuteP25 * 72) / 100)
     var isCard = [Bool](repeating: false, count: g * g)
-    for gy in 1..<(g - 1) {
+    for gy in 2..<(g - 2) {
       let rowOffset = gy * g
       for gx in 1..<(g - 1) {
         let idx = rowOffset + gx
-        let c = grid[idx]
-        if c < darkCutoff {
+        if grid[idx] < darkCutoff {
           isCard[idx] = true
-        } else if c < edgeLumaCutoff {
-          let maxGrad = max(
-            max(abs(c - grid[idx - 1]), abs(c - grid[idx + 1])),
-            max(abs(c - grid[idx - g]), abs(c - grid[idx + g]))
-          )
-          if maxGrad >= 18 {
-            isCard[idx] = true
-          }
         }
       }
     }
 
-    // 4-connected BFS flood-fill seeded from dark/edge pixels near the center (gx: 24..40, gy: 20..42).
+    // 4-connected BFS flood-fill seeded from dark card pixels near the center (gx: 18..46, gy: 16..42),
+    // bounded to ny in 2..<(g - 2), nx in 1..<(g - 1) so dark desk edges never connect.
     var visited = [Bool](repeating: false, count: g * g)
     var queue = [Int](repeating: 0, count: g * g)
     var bestCount = 0
@@ -874,9 +874,9 @@ public final class ArtHashIndex {
     var bestMinY = g
     var bestMaxY = -1
 
-    for sy in 20...42 {
+    for sy in 16...42 {
       let rowOff = sy * g
-      for sx in 24...40 {
+      for sx in 18...46 {
         let seedIdx = rowOff + sx
         if !isCard[seedIdx] || visited[seedIdx] { continue }
 
@@ -919,7 +919,7 @@ public final class ArtHashIndex {
               tail += 1
             }
           }
-          if cy > 1 {
+          if cy > 2 {
             let nIdx = cur - g
             if isCard[nIdx] && !visited[nIdx] {
               visited[nIdx] = true
@@ -927,7 +927,7 @@ public final class ArtHashIndex {
               tail += 1
             }
           }
-          if cy < g - 2 {
+          if cy < g - 3 {
             let nIdx = cur + g
             if isCard[nIdx] && !visited[nIdx] {
               visited[nIdx] = true
@@ -953,7 +953,10 @@ public final class ArtHashIndex {
     let y = Double(bestMinY) / Double(g)
     let width = Double(bestMaxX - bestMinX + 1) / Double(g)
     let height = Double(bestMaxY - bestMinY + 1) / Double(g)
-    guard width >= 0.25 && width <= 0.95 && height >= 0.22 && height <= 0.92 else { return nil }
+    guard width >= 0.25 && width <= 0.97 && height >= 0.22 && height <= 0.95 else { return nil }
+
+    let physAspect = (width * Double(uprightWidth)) / max(1.0, height * Double(uprightHeight))
+    guard physAspect >= Self.cardAspectMin && physAspect <= Self.cardAspectMax else { return nil }
 
     let clampedX = min(max(x, 0.0), 0.9)
     let clampedY = min(max(y, 0.0), 0.9)

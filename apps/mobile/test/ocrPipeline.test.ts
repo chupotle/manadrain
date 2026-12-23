@@ -1186,7 +1186,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(peekingRes.normalizedTitle).toBe('rhystic study');
 
     // 2. Partial-frame card: only top half of "Sol Ring" is in frame -> bottom collector strip cut off (`bottomText = ''`)!
-    //    Multi-printing card enters Zero-Flash hold on Frame 1, then commits cleanly once the 350ms hold window expires!
+    //    Multi-printing card enters Zero-Flash hold on Frame 1, then commits cleanly once the 900ms hold window expires!
     const partialHold = pipeline.processFrame(
       makeFrame({
         titleText: 'Sol Ring',
@@ -1208,7 +1208,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         bottomText: '',
         ocrSkipped: true,
         lumaSignature: makeSignature(0.42),
-        timestampMs: 5600,
+        timestampMs: 6150,
       }),
     );
     expect(partialRes.status).toBe('matched');
@@ -1418,13 +1418,13 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
         bottomText: '',
         ocrSkipped: true,
         lumaSignature: cardSig,
-        timestampMs: 20400,
+        timestampMs: 20950,
       }),
     );
     expect(f1.status).toBe('matched');
     expect(f1.scryfallId).toBe('sf-coulson-msh-112');
     expect(pipeline.isLatched()).toBe(true);
-    expect(pipeline.isPendingCollectorRefinement(20450)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(21000)).toBe(true);
 
     // 2. User manually selects extended-art #402 in QuickActionPill printing picker (no explicit preserveDedupLatch needed!)
     const updated = useScanSessionStore
@@ -2459,19 +2459,19 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(hold2.status).toBe('voting');
     expect(scannedCalls).toHaveLength(0);
 
-    // Timeout (>350ms) with unreadable collector strip commits fallback FRA #38 and arms pendingCollectorRefine
+    // Timeout (>900ms) with unreadable collector strip commits fallback FRA #38 and arms pendingCollectorRefine
     const fallbackCommit = pipeline.processFrame(
       makeFrame({
         titleText: '',
         bottomText: '',
         ocrSkipped: true,
         lumaSignature: sig,
-        timestampMs: 2400,
+        timestampMs: 2950,
       }),
     );
     expect(fallbackCommit.status).toBe('matched');
     expect(fallbackCommit.scryfallId).toBe('sf-cryo-fra-38');
-    expect(pipeline.isPendingCollectorRefinement(2450)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(3000)).toBe(true);
     expect(scannedCalls).toHaveLength(1);
 
     // Post-commit Pass 1: "FRA · EN" (multi-variant setCode-only) MUST keep pendingCollectorRefine armed!
@@ -2480,13 +2480,13 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
         titleText: '',
         bottomText: 'FRA · EN',
         lumaSignature: sig,
-        timestampMs: 2550,
+        timestampMs: 3100,
         asyncResult: true,
       }),
     );
     expect(refinePass1.status).toBe('deduped');
     expect(refinePass1.scryfallId).toBe('sf-cryo-fra-38');
-    expect(pipeline.isPendingCollectorRefinement(2600)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(3150)).toBe(true);
     expect(refinedCalls).toHaveLength(0);
 
     // Post-commit Pass 2: "M 0324\nFRA · EN" refines in-place to FRA #0324 and clears!
@@ -2495,14 +2495,14 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
         titleText: '',
         bottomText: 'M 0324\nFRA · EN',
         lumaSignature: sig,
-        timestampMs: 2700,
+        timestampMs: 3250,
         asyncResult: true,
       }),
     );
     expect(refinePass2.status).toBe('matched');
     expect(refinePass2.refined).toBe(true);
     expect(refinePass2.scryfallId).toBe('sf-cryo-fra-324');
-    expect(pipeline.isPendingCollectorRefinement(2750)).toBe(false);
+    expect(pipeline.isPendingCollectorRefinement(3300)).toBe(false);
     expect(refinedCalls).toHaveLength(1);
     expect(refinedCalls[0]?.scryfallId).toBe('sf-cryo-fra-324');
 
@@ -2514,7 +2514,7 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     pipeline.processFrame(
       makeFrame({
         lumaSignature: sig,
-        timestampMs: 3000,
+        timestampMs: 4000,
         artMatch: {
           artId: 77701,
           oracleRowId: 1,
@@ -2532,24 +2532,158 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
         bottomText: '',
         ocrSkipped: true,
         lumaSignature: sig,
-        timestampMs: 3400,
+        timestampMs: 4950,
       }),
     );
-    expect(pipeline.isPendingCollectorRefinement(3450)).toBe(true);
+    expect(pipeline.isPendingCollectorRefinement(5000)).toBe(true);
 
     const singleSetPass = pipeline.processFrame(
       makeFrame({
         titleText: '',
         bottomText: 'TLE · EN',
         lumaSignature: sig,
-        timestampMs: 3550,
+        timestampMs: 5100,
         asyncResult: true,
       }),
     );
     expect(singleSetPass.status).toBe('matched');
     expect(singleSetPass.refined).toBe(true);
     expect(singleSetPass.scryfallId).toBe('sf-cryo-tle-19');
-    expect(pipeline.isPendingCollectorRefinement(3600)).toBe(false);
+    expect(pipeline.isPendingCollectorRefinement(5150)).toBe(false);
+  });
+
+  it('resolves icon/punctuation-corrupted "N QUENCH YAI" to "It\'ll Quench Ya!" via token FTS fallback + distinctive-token boost in 2 agreeing frames', () => {
+    const quenchYaCard = {
+      oracleId: 'orc-quench-ya',
+      name: "It'll Quench Ya!",
+      nameNorm: 'itll quench ya',
+      frontName: null,
+      canonicalScryfallId: 'sf-quench-ya-tla-58',
+      layout: 'normal',
+      manaCost: '{1}{U}',
+      typeLine: 'Instant — Lesson',
+      oracleText: 'Counter target spell unless its controller pays {2}.',
+      colorIdentity: ['U'],
+      edhrecRank: 12000,
+    };
+    const quenchCard = {
+      oracleId: 'orc-quench',
+      name: 'Quench',
+      nameNorm: 'quench',
+      frontName: null,
+      canonicalScryfallId: 'sf-quench-rna-48',
+      layout: 'normal',
+      manaCost: '{1}{U}',
+      typeLine: 'Instant',
+      oracleText: 'Counter target spell unless its controller pays {2}.',
+      colorIdentity: ['U'],
+      edhrecRank: 9000,
+    };
+    const printingTla = {
+      scryfallId: 'sf-quench-ya-tla-58',
+      oracleId: 'orc-quench-ya',
+      setCode: 'tla',
+      setName: 'Avatar: The Last Airbender',
+      collectorNumber: '58',
+      collectorNorm: '58',
+      rarity: 'common',
+      finishes: ['nonfoil'],
+      frameEffects: [],
+      borderColor: 'black',
+      fullArt: false,
+      promo: false,
+      releasedAt: '2025-11-21',
+      imageUriSmall: null,
+      imageUriNormal: null,
+      tcgplayerId: null,
+      cardmarketId: null,
+    };
+
+    const scanned: string[] = [];
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: {
+        findByNameNorm: () => null,
+        findOracleCandidatesByFts: (query: string) => {
+          // Simulate FTS5 AND-query: full "n quench yai" returns 0, single token "quench" returns both cards
+          if (query.trim().toLowerCase() === 'quench') {
+            return [quenchCard, quenchYaCard];
+          }
+          return [];
+        },
+        findOracleById: (id: string) => (id === 'orc-quench-ya' ? quenchYaCard : null),
+        findPrintingsForOracle: (id: string) => (id === 'orc-quench-ya' ? [printingTla] : []),
+        findPrintingBySetAndCollector: () => null,
+        getPrintingPricesForOracle: () => ({ 'sf-quench-ya-tla-58': 25 }),
+      } as never,
+      scanCard: (input) => {
+        scanned.push(input.scryfallId);
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          quantity: 1,
+        } as never;
+      },
+    });
+
+    const sig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'N QUENCH YAI',
+        candidateLines: ['N QUENCH YAI'],
+        bottomText: '',
+        titleConfidence: 0.9,
+        lumaSignature: sig,
+        timestampMs: 1000,
+      }),
+    );
+    expect(f1.status).toBe('voting');
+    expect(f1.oracleId).toBe('orc-quench-ya');
+    expect(scanned).toHaveLength(0);
+
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'N QUENCH YAI',
+        candidateLines: ['N QUENCH YAI'],
+        bottomText: '',
+        titleConfidence: 0.9,
+        lumaSignature: sig,
+        timestampMs: 1120,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.oracleId).toBe('orc-quench-ya');
+    expect(f2.scryfallId).toBe('sf-quench-ya-tla-58');
+    expect(scanned).toEqual(['sf-quench-ya-tla-58']);
+  });
+
+  it('coerces artHashDebug.rect rounded to 3 decimals in coerceNativeOcrResult', () => {
+    const coerced = coerceNativeOcrResult({
+      titleText: 'Consider',
+      bottomText: '',
+      titleConfidence: 0.9,
+      bottomConfidence: 0,
+      meanLuma: 120,
+      sharpness: 30,
+      glareRatio: 0,
+      lumaSignature: [],
+      ocrSkipped: false,
+      nativeMs: 1.2,
+      artHashDebug: {
+        loadedCount: 51420,
+        usedBounds: true,
+        bestDist: 24,
+        margin: 19,
+        rect: { x: 0.140625, y: 0.21875, width: 0.71875, height: 0.5625 },
+      },
+    });
+    expect(coerced?.artHashDebug).toEqual({
+      loadedCount: 51420,
+      usedBounds: true,
+      bestDist: 24,
+      margin: 19,
+      rect: { x: 0.141, y: 0.219, width: 0.719, height: 0.563 },
+    });
   });
 });
 

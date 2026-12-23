@@ -142,6 +142,7 @@ export interface NativeArtHashDebug {
   usedBounds: boolean;
   bestDist: number;
   margin: number;
+  rect?: NormalizedCardRect;
 }
 
 export interface NativeOcrFrameResult {
@@ -366,12 +367,36 @@ export function coerceNativeOcrResult(
       Number.isFinite(bestDist) &&
       Number.isFinite(margin)
     ) {
-      result.artHashDebug = {
+      const debugInfo: NativeArtHashDebug = {
         loadedCount: Math.trunc(loadedCount),
         usedBounds: Boolean(d.usedBounds),
         bestDist: Math.trunc(bestDist),
         margin: Math.trunc(margin),
       };
+      const rawDebugRect = d.rect;
+      if (rawDebugRect && typeof rawDebugRect === 'object') {
+        const dr = rawDebugRect as Record<string, unknown>;
+        const rx = Number(dr.x);
+        const ry = Number(dr.y);
+        const rw = Number(dr.width);
+        const rh = Number(dr.height);
+        if (
+          Number.isFinite(rx) &&
+          Number.isFinite(ry) &&
+          Number.isFinite(rw) &&
+          Number.isFinite(rh) &&
+          rw > 0 &&
+          rh > 0
+        ) {
+          debugInfo.rect = {
+            x: Math.round(rx * 1000) / 1000,
+            y: Math.round(ry * 1000) / 1000,
+            width: Math.round(rw * 1000) / 1000,
+            height: Math.round(rh * 1000) / 1000,
+          };
+        }
+      }
+      result.artHashDebug = debugInfo;
     }
   }
 

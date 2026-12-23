@@ -56,7 +56,8 @@ data class ArtHashDebugInfo(
   val loadedCount: Int,
   val usedBounds: Boolean,
   val bestDist: Int,
-  val margin: Int
+  val margin: Int,
+  val rect: ArtHashCardRect? = null
 )
 
 private class ArtHashTable(
@@ -79,8 +80,8 @@ object ArtHashIndex {
   private const val MONO_MAX_DIST = 16
   private const val MONO_MIN_MARGIN = 7
 
-  private const val CARD_ASPECT_MIN = 0.55
-  private const val CARD_ASPECT_MAX = 0.88
+  private const val CARD_ASPECT_MIN = 0.58
+  private const val CARD_ASPECT_MAX = 0.86
   private const val BOUNDS_GRID_SIZE = 64
 
   val DEFAULT_CARD_GUIDE_RECT = ArtHashCardRect(0.08, 0.14, 0.84, 0.66)
@@ -540,7 +541,8 @@ object ArtHashIndex {
           loadedCount = uprightScan.loadedCount,
           usedBounds = usedBounds,
           bestDist = uprightScan.bestDist,
-          margin = uprightScan.margin
+          margin = uprightScan.margin,
+          rect = if (usedBounds) cardRect else null
         )
       )
       return uprightScan.match
@@ -587,7 +589,8 @@ object ArtHashIndex {
         loadedCount = bestScan.loadedCount,
         usedBounds = usedBounds,
         bestDist = bestScan.bestDist,
-        margin = bestScan.margin
+        margin = bestScan.margin,
+        rect = if (usedBounds) cardRect else null
       )
     )
     return invertedScan.match
@@ -826,9 +829,9 @@ object ArtHashIndex {
   }
 
   /**
-   * Fast `< 0.25 ms` 64x64 light-background card bounds detector using chute-ring `p80`
-   * background luma + center-seeded 4-connected BFS flood-fill so dark desk/stand pixels
-   * at the outer edges of the frame never pollute the isolated MTG card rectangle.
+   * Fast `< 0.25 ms` 64x64 light-background card bounds detector using dual-strip chute `p25`
+   * (left/right + top/bottom margin strips, handling both 0.5x and 1x zoom with or without flash)
+   * + center-seeded 4-connected BFS flood-fill bounded away from outer desk edges.
    */
   fun detectCardBoundsOnLightBg(
     yBuffer: ByteBuffer,
@@ -844,69 +847,63 @@ object ArtHashIndex {
     val g = BOUNDS_GRID_SIZE
     val yLimit = yBuffer.limit()
     val grid = IntArray(g * g)
-    val chuteHist = IntArray(256)
-    var chuteCount = 0
-    var centerSum = 0
-    var centerCount = 0
+    val lrHist = IntArray(256)
+    var lrCount = 0
+    val tbHist = IntArray(256)
+    var tbCount = 0
 
     for (gy in 0 until g) {
       val uy = (((gy + 0.5) * uprightHeight) / g).toInt().coerceIn(0, uprightHeight - 1)
       val rowOffset = gy * g
-      val isCenterRow = gy in 20..43
+      val inLrY = gy in 12 until 48
+      val inTbY = gy in 2 until 10 || gy in 54 until 62
       for (gx in 0 until g) {
         val ux = (((gx + 0.5) * uprightWidth) / g).toInt().coerceIn(0, uprightWidth - 1)
         val luma = sampleY(yBuffer, yLimit, srcWidth, srcHeight, yRowStride, yPixelStride, rotationDegrees, ux, uy)
         grid[rowOffset + gx] = luma
-        if (isCenterRow && gx in 20..43) {
-          centerSum += luma
-          centerCount += 1
-        } else {
-          chuteHist[luma] += 1
-          chuteCount += 1
+        if (inLrY && (gx in 4 until 12 || gx in 52 until 60)) {
+          lrHist[luma] += 1
+          lrCount += 1
+        }
+        if (inTbY && gx in 12 until 52) {
+          tbHist[luma] += 1
+          tbCount += 1
         }
       }
     }
 
-    if (chuteCount == 0 || centerCount == 0) return null
-    // p80 of the outer ring (everything outside the center 20..43 card core) cleanly captures
-    // the white chute floor even when dark desk/stand edges occupy the outer 5-15% of the frame.
-    val p80Target = (chuteCount * 80) / 100
-    var acc = 0
-    var bgLuma = 0
-    for (i in 0 until 256) {
-      acc += chuteHist[i]
-      if (acc >= p80Target) {
-        bgLuma = i
-        break
-      }
-    }
-    val centerLuma = centerSum.toDouble() / centerCount.toDouble()
-    if (bgLuma < 120 || bgLuma - centerLuma < 18.0) return null
+    if (lrCount == 0 && tbCount == 0) return null
 
-    val darkCutoff = bgLuma - 28
-    val edgeLumaCutoff = bgLuma - 8
+    fun histP25(hist: IntArray, count: Int): Int {
+      if (count <= 0) return 0
+      val target = (count * 25) / 100
+      var acc = 0
+      for (i in 0 until 256) {
+        acc += hist[i]
+        if (acc >= target) return i
+      }
+      return 255
+    }
+
+    val lrP25 = histP25(lrHist, lrCount)
+    val tbP25 = histP25(tbHist, tbCount)
+    val chuteP25 = max(lrP25, tbP25)
+    if (chuteP25 < 48) return null
+
+    val darkCutoff = min(92, (chuteP25 * 72) / 100)
     val isCard = BooleanArray(g * g)
-    for (gy in 1 until g - 1) {
+    for (gy in 2 until g - 2) {
       val rowOffset = gy * g
       for (gx in 1 until g - 1) {
         val idx = rowOffset + gx
-        val c = grid[idx]
-        if (c < darkCutoff) {
+        if (grid[idx] < darkCutoff) {
           isCard[idx] = true
-        } else if (c < edgeLumaCutoff) {
-          val maxGrad = max(
-            max(abs(c - grid[idx - 1]), abs(c - grid[idx + 1])),
-            max(abs(c - grid[idx - g]), abs(c - grid[idx + g]))
-          )
-          if (maxGrad >= 18) {
-            isCard[idx] = true
-          }
         }
       }
     }
 
-    // 4-connected BFS flood-fill seeded from dark/edge pixels near the center (gx: 24..40, gy: 20..42).
-    // The bright white chute floor completely separates the card from dark outer desk edges.
+    // 4-connected BFS flood-fill seeded from dark card pixels near the center (gx: 18..46, gy: 16..42),
+    // bounded to ny in 2 until g - 2, nx in 1 until g - 1 so dark desk edges never connect.
     val visited = BooleanArray(g * g)
     val queue = IntArray(g * g)
     var bestCount = 0
@@ -915,9 +912,9 @@ object ArtHashIndex {
     var bestMinY = g
     var bestMaxY = -1
 
-    for (sy in 20..42) {
+    for (sy in 16..42) {
       val rowOff = sy * g
-      for (sx in 24..40) {
+      for (sx in 18..46) {
         val seedIdx = rowOff + sx
         if (!isCard[seedIdx] || visited[seedIdx]) continue
 
@@ -956,14 +953,14 @@ object ArtHashIndex {
               queue[tail++] = nIdx
             }
           }
-          if (cy > 1) {
+          if (cy > 2) {
             val nIdx = cur - g
             if (isCard[nIdx] && !visited[nIdx]) {
               visited[nIdx] = true
               queue[tail++] = nIdx
             }
           }
-          if (cy < g - 2) {
+          if (cy < g - 3) {
             val nIdx = cur + g
             if (isCard[nIdx] && !visited[nIdx]) {
               visited[nIdx] = true
@@ -988,7 +985,10 @@ object ArtHashIndex {
     val y = bestMinY.toDouble() / g
     val width = (bestMaxX - bestMinX + 1).toDouble() / g
     val height = (bestMaxY - bestMinY + 1).toDouble() / g
-    if (width < 0.25 || width > 0.95 || height < 0.22 || height > 0.92) return null
+    if (width < 0.25 || width > 0.97 || height < 0.22 || height > 0.95) return null
+
+    val physAspect = (width * uprightWidth.toDouble()) / max(1.0, height * uprightHeight.toDouble())
+    if (physAspect < CARD_ASPECT_MIN || physAspect > CARD_ASPECT_MAX) return null
 
     val clampedX = x.coerceIn(0.0, 0.9)
     val clampedY = y.coerceIn(0.0, 0.9)
