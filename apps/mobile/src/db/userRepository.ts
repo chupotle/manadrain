@@ -1008,7 +1008,11 @@ export class UserRepository {
     return rows.map(mapScanItem);
   }
 
-  upsertScanItem(input: UpsertScanItemInput): PersistedScanItemRow {
+  /**
+   * Fast O(1) scan item upsert without a follow-up SELECT round-trip (used on
+   * hot-path live scanner commits).
+   */
+  upsertScanItemFast(input: UpsertScanItemInput): void {
     const lang = (input.language ?? 'en').trim().toLowerCase() || 'en';
     this.driver.execute(
       `INSERT INTO scan_items (
@@ -1039,6 +1043,11 @@ export class UserRepository {
         input.scannedAt,
       ],
     );
+  }
+
+  upsertScanItem(input: UpsertScanItemInput): PersistedScanItemRow {
+    const lang = (input.language ?? 'en').trim().toLowerCase() || 'en';
+    this.upsertScanItemFast(input);
 
     const row = this.driver.queryFirst<ScanItemRow>(
       `SELECT * FROM scan_items

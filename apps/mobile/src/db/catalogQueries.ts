@@ -14,6 +14,8 @@
  */
 
 import {
+  InMemoryTrigramIndex,
+  buildFtsOrQuery,
   buildFtsPrefixQuery,
   normalizeCardName,
   type CardLookupAdapter,
@@ -232,13 +234,28 @@ function defaultCurrencyForProvider(provider: PricingProvider): Currency {
   return provider === 'cardmarket' ? 'EUR' : 'USD';
 }
 
+const ORACLE_CARD_COLS =
+  'o.id, o.oracle_id, o.canonical_scryfall_id, o.name, o.front_name, o.name_norm, o.layout, o.edhrec_slug, o.edhrec_rank, o.global_num_decks, o.global_potential_decks, o.global_playrate_pct, o.salt, o.color_identity, o.type_line, o.mana_cost, o.is_legal_commander, o.pair_role';
+
 export class CatalogQueries {
   private readonly dbManager: DatabaseManager;
   private readonly userRepo: UserRepository;
+  private cachedCatalogKey: string | null = null;
+  private trigramIndex: InMemoryTrigramIndex | null = null;
+  private validSetCodes: Set<string> | null = null;
 
   constructor(dbManager: DatabaseManager, userRepo?: UserRepository) {
     this.dbManager = dbManager;
     this.userRepo = userRepo ?? new UserRepository(dbManager);
+  }
+
+  private ensureCacheFresh(): void {
+    const activeKey = this.dbManager.getCatalogState().filePath ?? '';
+    if (this.cachedCatalogKey !== activeKey) {
+      this.cachedCatalogKey = activeKey;
+      this.trigramIndex = null;
+      this.validSetCodes = null;
+    }
   }
 
   /**
@@ -425,6 +442,9 @@ export class CatalogQueries {
 
   /**
    * Returns top FTS5 oracle card candidates for OCR fuzzy ranking (used by M2 scanner).
+   * Orders by `bm25()` relevance first (preventing popular cards from crowding out obscure
+   * exact matches at `LIMIT 15`), then `edhrec_rank ASC NULLS LAST`.
+   * Falls back to OR-semantics when AND-semantics returns 0 rows.
    */
   findOracleCandidatesByFts(rawTitle: string, limit = 15): OracleCard[] {
     if (!this.dbManager.hasCatalog()) {
@@ -435,18 +455,118 @@ export class CatalogQueries {
       return [];
     }
     return this.dbManager.withCatalogRead((driver) => {
+      const runFts = (queryExpr: string): OracleCardRow[] =>
+        driver.queryAll<OracleCardRow>(
+          `SELECT ${ORACLE_CARD_COLS}
+           FROM ${CATALOG_ALIAS}.oracle_cards_fts(?) f
+           JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.id = f.rowid
+           ORDER BY
+             f.rank ASC,
+             CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+             o.edhrec_rank ASC
+           LIMIT ?`,
+          [queryExpr, limit],
+        );
+
+      let rows = runFts(ftsQuery);
+      if (rows.length === 0) {
+        const orQuery = buildFtsOrQuery(rawTitle);
+        if (orQuery && orQuery !== ftsQuery) {
+          rows = runFts(orQuery);
+        }
+      }
+      return rows.map(mapOracleCard);
+    });
+  }
+
+  /**
+   * Batch fetches `OracleCard` records by `oracleId` in a single SQLite query.
+   */
+  findOraclesByIds(oracleIds: readonly string[]): OracleCard[] {
+    if (!this.dbManager.hasCatalog() || oracleIds.length === 0) {
+      return [];
+    }
+    const unique = Array.from(new Set(oracleIds));
+    const placeholders = unique.map(() => '?').join(', ');
+    return this.dbManager.withCatalogRead((driver) => {
       const rows = driver.queryAll<OracleCardRow>(
-        `SELECT o.*
-         FROM ${CATALOG_ALIAS}.oracle_cards_fts(?) f
-         JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.id = f.rowid
-         ORDER BY
-           CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
-           o.edhrec_rank ASC
-         LIMIT ?`,
-        [ftsQuery, limit],
+        `SELECT ${ORACLE_CARD_COLS}
+         FROM ${CATALOG_ALIAS}.oracle_cards o
+         WHERE o.oracle_id IN (${placeholders})`,
+        unique,
       );
       return rows.map(mapOracleCard);
     });
+  }
+
+  /**
+   * Sub-millisecond typo-tolerant recall using a lazily-hydrated in-memory
+   * character trigram index (~1.5 MB RAM). Recovers titles even when the first
+   * letter of every word is corrupted (where FTS5 prefix queries return 0 rows).
+   */
+  findOracleCandidatesByTrigram(rawTitle: string, limit = 15): OracleCard[] {
+    if (!this.dbManager.hasCatalog() || !rawTitle.trim()) {
+      return [];
+    }
+    this.ensureCacheFresh();
+    if (!this.trigramIndex) {
+      const rows = this.dbManager.withCatalogRead((driver) =>
+        driver.queryAll<{
+          oracle_id: string;
+          name_norm: string;
+          front_name: string;
+          edhrec_rank: number | null;
+        }>(
+          `SELECT oracle_id, name_norm, front_name, edhrec_rank
+           FROM ${CATALOG_ALIAS}.oracle_cards`,
+        ),
+      );
+      const idx = new InMemoryTrigramIndex();
+      for (const row of rows) {
+        idx.add({
+          oracleId: row.oracle_id,
+          nameNorm: row.name_norm,
+          frontNameNorm: row.front_name,
+          edhrecRank: row.edhrec_rank,
+        });
+      }
+      this.trigramIndex = idx;
+    }
+
+    const hits = this.trigramIndex.query(rawTitle, limit);
+    if (hits.length === 0) {
+      return [];
+    }
+    const cards = this.findOraclesByIds(hits.map((h) => h.oracleId));
+    const byId = new Map(cards.map((c) => [c.oracleId, c]));
+    const ordered: OracleCard[] = [];
+    for (const hit of hits) {
+      const c = byId.get(hit.oracleId);
+      if (c) ordered.push(c);
+    }
+    return ordered;
+  }
+
+  /**
+   * Returns a cached `ReadonlySet<string>` of all lowercase `set_code` values in
+   * the attached catalog for O(1) collector-strip validation & 1-edit OCR recovery.
+   */
+  getValidSetCodes(): ReadonlySet<string> {
+    if (!this.dbManager.hasCatalog()) {
+      return new Set<string>();
+    }
+    this.ensureCacheFresh();
+    if (!this.validSetCodes) {
+      const rows = this.dbManager.withCatalogRead((driver) =>
+        driver.queryAll<{ set_code: string }>(
+          `SELECT DISTINCT set_code FROM ${CATALOG_ALIAS}.printings`,
+        ),
+      );
+      this.validSetCodes = new Set(
+        rows.map((r) => r.set_code.trim().toLowerCase()).filter(Boolean),
+      );
+    }
+    return this.validSetCodes;
   }
 
   findPrintingsForOracle(oracleId: string): Printing[] {

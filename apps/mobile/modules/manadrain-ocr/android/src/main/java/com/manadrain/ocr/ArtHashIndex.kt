@@ -36,7 +36,10 @@ data class ArtHashMatchResult(
   val orientation: Int,
   val hashDurationMs: Double,
   val matchKind: String = "art_crop",
-  val printingRowId: Int = 0
+  val printingRowId: Int = 0,
+  val sameOracleMargin: Int = -1,
+  val printingAmbiguous: Boolean = false,
+  val artGlareRatio: Double = 0.0
 )
 
 data class ComputedArtHash(
@@ -44,7 +47,8 @@ data class ComputedArtHash(
   val h1: Long,
   val h2: Long,
   val h3: Long,
-  val isMonochrome: Boolean
+  val isMonochrome: Boolean,
+  val glareRatio: Double = 0.0
 )
 
 data class ArtHashCardRect(
@@ -67,21 +71,73 @@ data class ArtHashDebugInfo(
   val boundsSource: String = "guide",
   val bestDist: Int,
   val margin: Int,
-  val rect: ArtHashCardRect? = null
+  val rect: ArtHashCardRect? = null,
+  val boundsMs: Double = 0.0,
+  val hashMs: Double = 0.0,
+  val searchMs: Double = 0.0,
+  val glareRatio: Double = 0.0
 )
+
+/**
+ * Compact 16x16-bit CSR Multi-Index Hashing table built once on catalog load.
+ * Enables exact sub-millisecond Hamming search via progressive radius probing
+ * (Radius 0 -> Radius 1 pigeonhole early-exit -> Radius 2 fallback).
+ */
+private class MihBucketIndex(
+  val count: Int,
+  val offsets: Array<IntArray>,
+  val entries: Array<IntArray>
+) {
+  companion object {
+    fun build(hashes: LongArray, count: Int): MihBucketIndex {
+      val offsets = Array(16) { IntArray(65537) }
+      val entries = Array(16) { IntArray(count) }
+      val counts = IntArray(65536)
+      val cursor = IntArray(65536)
+
+      for (c in 0 until 16) {
+        counts.fill(0)
+        val wordIdx = c ushr 2
+        val shift = (c and 3) shl 4
+        for (i in 0 until count) {
+          val key = ((hashes[(i shl 2) + wordIdx] ushr shift) and 0xFFFFL).toInt()
+          counts[key] += 1
+        }
+        val off = offsets[c]
+        var sum = 0
+        for (k in 0 until 65536) {
+          off[k] = sum
+          cursor[k] = sum
+          sum += counts[k]
+        }
+        off[65536] = sum
+
+        val ent = entries[c]
+        for (i in 0 until count) {
+          val key = ((hashes[(i shl 2) + wordIdx] ushr shift) and 0xFFFFL).toInt()
+          ent[cursor[key]] = i
+          cursor[key] += 1
+        }
+      }
+      return MihBucketIndex(count, offsets, entries)
+    }
+  }
+}
 
 private class ArtHashTable(
   val count: Int,
   val hashes: LongArray,
   val artIds: IntArray,
-  val oracleRowIds: IntArray
+  val oracleRowIds: IntArray,
+  val mih: MihBucketIndex
 )
 
 private class FullCardHashTable(
   val count: Int,
   val hashes: LongArray,
   val printingRowIds: IntArray,
-  val oracleRowIds: IntArray
+  val oracleRowIds: IntArray,
+  val mih: MihBucketIndex
 )
 
 object ArtHashIndex {
@@ -96,6 +152,9 @@ object ArtHashIndex {
   private const val MONO_STD_THRESHOLD = 3.0
   private const val MONO_MAX_DIST = 16
   private const val MONO_MIN_MARGIN = 7
+  private const val SAME_ORACLE_MIN_MARGIN = 10
+  private const val GLARE_LUMA_CUTOFF = 245
+  private const val GLARE_DOWNGRADE_RATIO = 0.08
 
   private const val CARD_ASPECT_MIN = 0.58
   private const val CARD_ASPECT_MAX = 0.86
@@ -103,6 +162,12 @@ object ArtHashIndex {
   private const val LANDSCAPE_ASPECT_MAX = 1.72
   private const val FULL_CARD_INSET_RATIO = 0.03
   private const val BOUNDS_GRID_SIZE = 64
+
+  // Pre-allocated thread-local visited stamp arrays for zero-alloc MIH queries
+  private val artStampTl = ThreadLocal<IntArray>()
+  private val artStampCurTl = ThreadLocal<Int>()
+  private val fullStampTl = ThreadLocal<IntArray>()
+  private val fullStampCurTl = ThreadLocal<Int>()
 
   val DEFAULT_CARD_GUIDE_RECT = ArtHashCardRect(0.08, 0.14, 0.84, 0.66)
 
@@ -227,7 +292,13 @@ object ArtHashIndex {
             }
           }
           if (artIdx > 0) {
-            artTable = ArtHashTable(artIdx, hashes, artIds, oracleRowIds)
+            artTable = ArtHashTable(
+              artIdx,
+              hashes,
+              artIds,
+              oracleRowIds,
+              MihBucketIndex.build(hashes, artIdx)
+            )
           }
         }
       }
@@ -266,7 +337,13 @@ object ArtHashIndex {
             }
           }
           if (fullIdx > 0) {
-            fullTable = FullCardHashTable(fullIdx, fullHashes, printingRowIds, fullOracleRowIds)
+            fullTable = FullCardHashTable(
+              fullIdx,
+              fullHashes,
+              printingRowIds,
+              fullOracleRowIds,
+              MihBucketIndex.build(fullHashes, fullIdx)
+            )
           }
         }
       }
@@ -418,79 +495,159 @@ object ArtHashIndex {
     return matchWithStats(h0, h1, h2, h3, isMonochrome, orientation, hashDurationMs).match
   }
 
-  private fun matchWithStats(
+  private fun nextStamp(
+    stampTl: ThreadLocal<IntArray>,
+    curTl: ThreadLocal<Int>,
+    size: Int
+  ): Pair<IntArray, Int> {
+    var stamps = stampTl.get()
+    if (stamps == null || stamps.size < size) {
+      stamps = IntArray(size)
+      stampTl.set(stamps)
+      curTl.set(0)
+    }
+    var cur = (curTl.get() ?: 0) + 1
+    if (cur >= 0x7FFFFFF0) {
+      stamps.fill(0)
+      cur = 1
+    }
+    curTl.set(cur)
+    return Pair(stamps, cur)
+  }
+
+  private fun scanMih(
+    hashes: LongArray,
+    ids: IntArray,
+    oracleRowIds: IntArray,
+    mih: MihBucketIndex,
+    stampTl: ThreadLocal<IntArray>,
+    curTl: ThreadLocal<Int>,
     h0: Long,
     h1: Long,
     h2: Long,
     h3: Long,
     isMonochrome: Boolean,
-    orientation: Int = 0,
-    hashDurationMs: Double = 0.0
+    glareRatio: Double,
+    orientation: Int,
+    hashDurationMs: Double,
+    matchKind: String
   ): MatchScanResult {
-    val table = tableRef.get() ?: return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
-    val count = table.count
+    val count = mih.count
     if (count <= 0) return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
 
-    val hashes = table.hashes
-    val artIds = table.artIds
-    val oracleRowIds = table.oracleRowIds
+    val maxBits = if (isMonochrome) 128 else 256
+    val chunkCount = if (isMonochrome) 8 else 16
+    val (stamps, stamp) = nextStamp(stampTl, curTl, count)
 
-    var bestDist = Int.MAX_VALUE
+    var bestDist = maxBits + 1
     var bestIdx = -1
     var bestOracle = -1
-    var secondDiffOracleDist = Int.MAX_VALUE
+    var secondDiffOracleDist = maxBits + 1
+    var secondSameOracleDist = maxBits + 1
 
-    if (isMonochrome) {
-      for (i in 0 until count) {
-        val base = i shl 2
-        val d =
+    val offsetsAll = mih.offsets
+    val entriesAll = mih.entries
+
+    fun evalBucket(chunk: Int, key: Int) {
+      val off = offsetsAll[chunk]
+      val ent = entriesAll[chunk]
+      val start = off[key]
+      val end = off[key + 1]
+      for (p in start until end) {
+        val idx = ent[p]
+        if (stamps[idx] == stamp) continue
+        stamps[idx] = stamp
+        val base = idx shl 2
+        val d = if (isMonochrome) {
           java.lang.Long.bitCount(h0 xor hashes[base]) +
             java.lang.Long.bitCount(h1 xor hashes[base + 1])
-        val oracle = oracleRowIds[i]
-        if (d < bestDist) {
-          if (bestIdx >= 0 && oracle != bestOracle) {
-            secondDiffOracleDist = bestDist
-          }
-          bestDist = d
-          bestIdx = i
-          bestOracle = oracle
-        } else if (oracle != bestOracle && d < secondDiffOracleDist) {
-          secondDiffOracleDist = d
-        }
-      }
-    } else {
-      for (i in 0 until count) {
-        val base = i shl 2
-        val d =
+        } else {
           java.lang.Long.bitCount(h0 xor hashes[base]) +
             java.lang.Long.bitCount(h1 xor hashes[base + 1]) +
             java.lang.Long.bitCount(h2 xor hashes[base + 2]) +
             java.lang.Long.bitCount(h3 xor hashes[base + 3])
-        val oracle = oracleRowIds[i]
+        }
+        val oracle = oracleRowIds[idx]
         if (d < bestDist) {
-          if (bestIdx >= 0 && oracle != bestOracle) {
-            secondDiffOracleDist = bestDist
+          if (bestIdx >= 0) {
+            if (oracle != bestOracle) {
+              if (bestDist < secondDiffOracleDist) secondDiffOracleDist = bestDist
+              secondSameOracleDist = maxBits + 1
+            } else {
+              secondSameOracleDist = bestDist
+            }
           }
           bestDist = d
-          bestIdx = i
+          bestIdx = idx
           bestOracle = oracle
-        } else if (oracle != bestOracle && d < secondDiffOracleDist) {
-          secondDiffOracleDist = d
+        } else if (oracle != bestOracle) {
+          if (d < secondDiffOracleDist) secondDiffOracleDist = d
+        } else if (idx != bestIdx && d < secondSameOracleDist) {
+          secondSameOracleDist = d
         }
       }
     }
 
-    if (bestIdx < 0) return MatchScanResult(null, count, Int.MAX_VALUE, 0)
+    val keys = IntArray(chunkCount)
+    for (c in 0 until chunkCount) {
+      val w = when (c ushr 2) {
+        0 -> h0
+        1 -> h1
+        2 -> h2
+        else -> h3
+      }
+      keys[c] = ((w ushr ((c and 3) shl 4)) and 0xFFFFL).toInt()
+    }
 
-    val maxBits = if (isMonochrome) 128 else 256
-    val effectiveSecond = if (secondDiffOracleDist == Int.MAX_VALUE) maxBits else secondDiffOracleDist
+    // Radius 0
+    for (c in 0 until chunkCount) {
+      evalBucket(c, keys[c])
+    }
+    // Radius 1 (covers all matches with d <= 31 in 256-bit or d <= 15 in 128-bit)
+    for (c in 0 until chunkCount) {
+      val k = keys[c]
+      for (b in 0 until 16) {
+        evalBucket(c, k xor (1 shl b))
+      }
+    }
+
+    // Exact pigeonhole early-exit: after Radius 1, every unvisited 256-bit hash has d >= 32.
+    val r1LowerBound = min(secondDiffOracleDist, 32)
+    val canStopAfterR1 =
+      !isMonochrome &&
+        bestIdx >= 0 &&
+        bestDist <= 15 &&
+        (r1LowerBound - bestDist) >= TIER_A_MIN_MARGIN
+
+    if (!canStopAfterR1) {
+      // Radius 2 (covers all matches with d <= 47 in 256-bit or d <= 23 in 128-bit)
+      for (c in 0 until chunkCount) {
+        val k = keys[c]
+        for (b1 in 0 until 16) {
+          val k1 = k xor (1 shl b1)
+          for (b2 in (b1 + 1) until 16) {
+            evalBucket(c, k1 xor (1 shl b2))
+          }
+        }
+      }
+    }
+
+    if (bestIdx < 0) return MatchScanResult(null, count, maxBits, 0)
+
+    val effectiveSecond = if (secondDiffOracleDist > maxBits) maxBits else secondDiffOracleDist
     val margin = effectiveSecond - bestDist
+    val sameOracleMargin =
+      if (secondSameOracleDist <= maxBits) (secondSameOracleDist - bestDist) else -1
+    val printingAmbiguous =
+      matchKind == "full_card" && sameOracleMargin in 0 until SAME_ORACLE_MIN_MARGIN
+    val glareDowngraded = glareRatio > GLARE_DOWNGRADE_RATIO
 
     val tier: String? = if (isMonochrome) {
       if (bestDist <= MONO_MAX_DIST && margin >= MONO_MIN_MARGIN) "B" else null
     } else {
       when {
-        bestDist <= TIER_A_MAX_DIST && margin >= TIER_A_MIN_MARGIN -> "A"
+        bestDist <= TIER_A_MAX_DIST && margin >= TIER_A_MIN_MARGIN ->
+          if (glareDowngraded) "B" else "A"
         bestDist <= TIER_B_MAX_DIST && margin >= TIER_B_MIN_MARGIN -> "B"
         else -> null
       }
@@ -498,21 +655,54 @@ object ArtHashIndex {
 
     val hit = if (tier != null) {
       ArtHashMatchResult(
-        artId = artIds[bestIdx],
+        artId = if (matchKind == "art_crop") ids[bestIdx] else 0,
         oracleRowId = bestOracle,
         distance = bestDist,
         margin = margin,
         tier = tier,
         orientation = orientation,
         hashDurationMs = hashDurationMs,
-        matchKind = "art_crop",
-        printingRowId = 0
+        matchKind = matchKind,
+        printingRowId = if (matchKind == "full_card") ids[bestIdx] else 0,
+        sameOracleMargin = sameOracleMargin,
+        printingAmbiguous = printingAmbiguous,
+        artGlareRatio = glareRatio
       )
     } else {
       null
     }
 
     return MatchScanResult(hit, count, bestDist, margin)
+  }
+
+  private fun matchWithStats(
+    h0: Long,
+    h1: Long,
+    h2: Long,
+    h3: Long,
+    isMonochrome: Boolean,
+    orientation: Int = 0,
+    hashDurationMs: Double = 0.0,
+    glareRatio: Double = 0.0
+  ): MatchScanResult {
+    val table = tableRef.get() ?: return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
+    return scanMih(
+      hashes = table.hashes,
+      ids = table.artIds,
+      oracleRowIds = table.oracleRowIds,
+      mih = table.mih,
+      stampTl = artStampTl,
+      curTl = artStampCurTl,
+      h0 = h0,
+      h1 = h1,
+      h2 = h2,
+      h3 = h3,
+      isMonochrome = isMonochrome,
+      glareRatio = glareRatio,
+      orientation = orientation,
+      hashDurationMs = hashDurationMs,
+      matchKind = "art_crop"
+    )
   }
 
   private fun matchFullCardWithStats(
@@ -522,107 +712,31 @@ object ArtHashIndex {
     h3: Long,
     isMonochrome: Boolean,
     orientation: Int = 0,
-    hashDurationMs: Double = 0.0
+    hashDurationMs: Double = 0.0,
+    glareRatio: Double = 0.0
   ): MatchScanResult {
     val table = fullTableRef.get() ?: return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
-    val count = table.count
-    if (count <= 0) return MatchScanResult(null, 0, Int.MAX_VALUE, 0)
-
-    val hashes = table.hashes
-    val printingRowIds = table.printingRowIds
-    val oracleRowIds = table.oracleRowIds
-
-    var bestDist = Int.MAX_VALUE
-    var bestIdx = -1
-    var bestOracle = -1
-    var secondDiffOracleDist = Int.MAX_VALUE
-
-    if (isMonochrome) {
-      for (i in 0 until count) {
-        val base = i shl 2
-        val d =
-          java.lang.Long.bitCount(h0 xor hashes[base]) +
-            java.lang.Long.bitCount(h1 xor hashes[base + 1])
-        val oracle = oracleRowIds[i]
-        if (d < bestDist) {
-          if (bestIdx >= 0 && oracle != bestOracle) {
-            secondDiffOracleDist = bestDist
-          }
-          bestDist = d
-          bestIdx = i
-          bestOracle = oracle
-        } else if (oracle != bestOracle && d < secondDiffOracleDist) {
-          secondDiffOracleDist = d
-        }
-      }
-    } else {
-      for (i in 0 until count) {
-        val base = i shl 2
-        val d =
-          java.lang.Long.bitCount(h0 xor hashes[base]) +
-            java.lang.Long.bitCount(h1 xor hashes[base + 1]) +
-            java.lang.Long.bitCount(h2 xor hashes[base + 2]) +
-            java.lang.Long.bitCount(h3 xor hashes[base + 3])
-        val oracle = oracleRowIds[i]
-        if (d < bestDist) {
-          if (bestIdx >= 0 && oracle != bestOracle) {
-            secondDiffOracleDist = bestDist
-          }
-          bestDist = d
-          bestIdx = i
-          bestOracle = oracle
-        } else if (oracle != bestOracle && d < secondDiffOracleDist) {
-          secondDiffOracleDist = d
-        }
-      }
-    }
-
-    if (bestIdx < 0) return MatchScanResult(null, count, Int.MAX_VALUE, 0)
-
-    val maxBits = if (isMonochrome) 128 else 256
-    val effectiveSecond = if (secondDiffOracleDist == Int.MAX_VALUE) maxBits else secondDiffOracleDist
-    val margin = effectiveSecond - bestDist
-
-    val tier: String? = if (isMonochrome) {
-      if (bestDist <= MONO_MAX_DIST && margin >= MONO_MIN_MARGIN) "B" else null
-    } else {
-      when {
-        bestDist <= TIER_A_MAX_DIST && margin >= TIER_A_MIN_MARGIN -> "A"
-        bestDist <= TIER_B_MAX_DIST && margin >= TIER_B_MIN_MARGIN -> "B"
-        else -> null
-      }
-    }
-
-    val hit = if (tier != null) {
-      ArtHashMatchResult(
-        artId = 0,
-        oracleRowId = bestOracle,
-        distance = bestDist,
-        margin = margin,
-        tier = tier,
-        orientation = orientation,
-        hashDurationMs = hashDurationMs,
-        matchKind = "full_card",
-        printingRowId = printingRowIds[bestIdx]
-      )
-    } else {
-      null
-    }
-
-    return MatchScanResult(hit, count, bestDist, margin)
+    return scanMih(
+      hashes = table.hashes,
+      ids = table.printingRowIds,
+      oracleRowIds = table.oracleRowIds,
+      mih = table.mih,
+      stampTl = fullStampTl,
+      curTl = fullStampCurTl,
+      h0 = h0,
+      h1 = h1,
+      h2 = h2,
+      h3 = h3,
+      isMonochrome = isMonochrome,
+      glareRatio = glareRatio,
+      orientation = orientation,
+      hashDurationMs = hashDurationMs,
+      matchKind = "full_card"
+    )
   }
 
   /**
-   * Zero-copy Stage 0.5 dual-index hash extraction & matching directly from `YUV_420_888` planes.
-   *
-   * 1. Detects card bounds using light-background BFS (`light_bg`) with background-agnostic
-   *    Sobel edge-quad fallback (`edge_quad`), supporting both portrait and landscape cards,
-   *    falling back to `DEFAULT_CARD_GUIDE_RECT` (`guide`).
-   * 2. Full-Card Hash Pass (when `full_card_hashes` is loaded): samples the full detected card
-   *    rect (3% inset) across 0°/180°/90°/270° (landscape-first when `isLandscape`), returning
-   *    an exact `printingRowId` match (`matchKind = "full_card"`) in `< 2 ms`.
-   * 3. Art-Crop Hash Pass (when full-card misses or is empty, and `!isLandscape`): runs 0°/180°
-   *    art-box matching against `art_hashes` (`matchKind = "art_crop"`).
+   * Zero-copy Stage 0.5 dual-index hash extraction & Progressive MIH matching directly from `YUV_420_888` planes.
    */
   fun computeAndMatchFromYuvPlanes(
     yBuffer: ByteBuffer,
@@ -653,6 +767,7 @@ object ArtHashIndex {
       uprightWidth = uprightWidth,
       uprightHeight = uprightHeight
     )
+    val boundsMs = (System.nanoTime() - startNs) / 1_000_000.0
 
     val usedBounds = bounds != null
     val boundsSource = bounds?.source ?: "guide"
@@ -664,8 +779,11 @@ object ArtHashIndex {
 
     var bestDebugDist = Int.MAX_VALUE
     var bestDebugMargin = 0
+    var totalHashMs = 0.0
+    var totalSearchMs = 0.0
+    var lastGlareRatio = 0.0
 
-    // 1. Full-Card Hash Pass (when full_card_hashes is populated)
+    // 1. Full-Card Hash Pass (skip impossible orientations when bounds are detected!)
     if (fullCount > 0) {
       val insetX = cardRect.width * FULL_CARD_INSET_RATIO
       val insetY = cardRect.height * FULL_CARD_INSET_RATIO
@@ -675,8 +793,13 @@ object ArtHashIndex {
         width = max(0.01, cardRect.width - 2.0 * insetX),
         height = max(0.01, cardRect.height - 2.0 * insetY)
       )
-      val orientations = if (isLandscape) intArrayOf(90, 270, 0, 180) else intArrayOf(0, 180, 90, 270)
+      val orientations = when {
+        usedBounds && isLandscape -> intArrayOf(90, 270)
+        usedBounds && !isLandscape -> intArrayOf(0, 180)
+        else -> intArrayOf(0, 180, 90, 270)
+      }
       for (ori in orientations) {
+        val tH0 = System.nanoTime()
         val fullHash = computeHash256FromYuvPlanes(
           yBuffer = yBuffer,
           yRowStride = yRowStride,
@@ -695,7 +818,11 @@ object ArtHashIndex {
           artRect = fullRect,
           cardRotation = ori
         )
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+        val tS0 = System.nanoTime()
+        totalHashMs += (tS0 - tH0) / 1_000_000.0
+        lastGlareRatio = fullHash.glareRatio
+
+        val elapsedMs = (tS0 - startNs) / 1_000_000.0
         val scan = matchFullCardWithStats(
           h0 = fullHash.h0,
           h1 = fullHash.h1,
@@ -703,8 +830,10 @@ object ArtHashIndex {
           h3 = fullHash.h3,
           isMonochrome = fullHash.isMonochrome,
           orientation = ori,
-          hashDurationMs = elapsedMs
+          hashDurationMs = elapsedMs,
+          glareRatio = fullHash.glareRatio
         )
+        totalSearchMs += (System.nanoTime() - tS0) / 1_000_000.0
         if (scan.bestDist < bestDebugDist) {
           bestDebugDist = scan.bestDist
           bestDebugMargin = scan.margin
@@ -718,7 +847,11 @@ object ArtHashIndex {
               boundsSource = boundsSource,
               bestDist = scan.bestDist,
               margin = scan.margin,
-              rect = if (usedBounds) cardRect else null
+              rect = if (usedBounds) cardRect else null,
+              boundsMs = boundsMs,
+              hashMs = totalHashMs,
+              searchMs = totalSearchMs,
+              glareRatio = lastGlareRatio
             )
           )
           return scan.match

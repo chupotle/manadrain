@@ -26,6 +26,8 @@ public struct ArtHashMatchResult {
   public let hashDurationMs: Double
   public let matchKind: String
   public let printingRowId: Int
+  public let sameOracleMargin: Int
+  public let printingAmbiguous: Bool
 
   public init(
     artId: Int,
@@ -36,7 +38,9 @@ public struct ArtHashMatchResult {
     orientation: Int,
     hashDurationMs: Double,
     matchKind: String = "art_crop",
-    printingRowId: Int = 0
+    printingRowId: Int = 0,
+    sameOracleMargin: Int = -1,
+    printingAmbiguous: Bool = false
   ) {
     self.artId = artId
     self.oracleRowId = oracleRowId
@@ -47,6 +51,8 @@ public struct ArtHashMatchResult {
     self.hashDurationMs = hashDurationMs
     self.matchKind = matchKind
     self.printingRowId = printingRowId
+    self.sameOracleMargin = sameOracleMargin
+    self.printingAmbiguous = printingAmbiguous
   }
 }
 
@@ -605,6 +611,7 @@ public final class ArtHashIndex {
     var bestIdx = -1
     var bestOracle: Int32 = -1
     var secondDiffOracleDist = Int.max
+    var secondSameOracleDist = Int.max
 
     activeTable.hashes.withUnsafeBufferPointer { hashPtr in
       activeTable.oracleRowIds.withUnsafeBufferPointer { oraclePtr in
@@ -615,14 +622,21 @@ public final class ArtHashIndex {
               (h1 ^ hashPtr[base + 1]).nonzeroBitCount
             let oracle = oraclePtr[i]
             if d < bestDist {
-              if bestIdx >= 0 && oracle != bestOracle {
-                secondDiffOracleDist = bestDist
+              if bestIdx >= 0 {
+                if oracle != bestOracle {
+                  if bestDist < secondDiffOracleDist { secondDiffOracleDist = bestDist }
+                  secondSameOracleDist = Int.max
+                } else {
+                  secondSameOracleDist = bestDist
+                }
               }
               bestDist = d
               bestIdx = i
               bestOracle = oracle
-            } else if oracle != bestOracle && d < secondDiffOracleDist {
-              secondDiffOracleDist = d
+            } else if oracle != bestOracle {
+              if d < secondDiffOracleDist { secondDiffOracleDist = d }
+            } else if i != bestIdx && d < secondSameOracleDist {
+              secondSameOracleDist = d
             }
           }
         } else {
@@ -634,14 +648,21 @@ public final class ArtHashIndex {
               (h3 ^ hashPtr[base + 3]).nonzeroBitCount
             let oracle = oraclePtr[i]
             if d < bestDist {
-              if bestIdx >= 0 && oracle != bestOracle {
-                secondDiffOracleDist = bestDist
+              if bestIdx >= 0 {
+                if oracle != bestOracle {
+                  if bestDist < secondDiffOracleDist { secondDiffOracleDist = bestDist }
+                  secondSameOracleDist = Int.max
+                } else {
+                  secondSameOracleDist = bestDist
+                }
               }
               bestDist = d
               bestIdx = i
               bestOracle = oracle
-            } else if oracle != bestOracle && d < secondDiffOracleDist {
-              secondDiffOracleDist = d
+            } else if oracle != bestOracle {
+              if d < secondDiffOracleDist { secondDiffOracleDist = d }
+            } else if i != bestIdx && d < secondSameOracleDist {
+              secondSameOracleDist = d
             }
           }
         }
@@ -655,6 +676,8 @@ public final class ArtHashIndex {
     let maxBits = isMonochrome ? 128 : 256
     let effectiveSecond = (secondDiffOracleDist == Int.max) ? maxBits : secondDiffOracleDist
     let margin = effectiveSecond - bestDist
+    let sameOracleMargin = (secondSameOracleDist <= maxBits) ? (secondSameOracleDist - bestDist) : -1
+    let printingAmbiguous = sameOracleMargin >= 0 && sameOracleMargin < 10
 
     let tier: String?
     if isMonochrome {
@@ -677,7 +700,9 @@ public final class ArtHashIndex {
         orientation: orientation,
         hashDurationMs: hashDurationMs,
         matchKind: "full_card",
-        printingRowId: Int(activeTable.printingRowIds[bestIdx])
+        printingRowId: Int(activeTable.printingRowIds[bestIdx]),
+        sameOracleMargin: sameOracleMargin,
+        printingAmbiguous: printingAmbiguous
       )
     }
 

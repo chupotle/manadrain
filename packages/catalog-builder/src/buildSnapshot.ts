@@ -505,6 +505,18 @@ export async function buildCatalogFromSources(
             }
           }
         }
+        // Index DFC back-face illustration under the same oracleId (without overwriting front printings.art_id)
+        if (
+          card.backFaceIllustrationId &&
+          card.backFaceIllustrationId !== card.illustrationId &&
+          !illustrationMap.has(card.backFaceIllustrationId)
+        ) {
+          illustrationMap.set(card.backFaceIllustrationId, {
+            artCropUrl: card.backFaceArtCropUrl ?? null,
+            oracleId: card.oracleId,
+            scryfallIds: [],
+          });
+        }
 
         // Insert Scryfall fallback prices (MTGJSON + live overlays will override where present)
         const fallbacks: Array<{ provider: 'tcgplayer' | 'cardmarket'; finish: Finish; currency: 'USD' | 'EUR'; cents: number | null }> = [

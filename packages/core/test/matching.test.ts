@@ -590,9 +590,10 @@ describe('MultiFrameVoter', () => {
     expect(voter.frameCount).toBe(0);
   });
 
-  it('commits on window timeout (250ms) and rejects when all frames fail to match', () => {
+  it('rejects single low-confidence vote on window timeout (250ms) and commits high-confidence (>= 0.92) vote on timeout', () => {
     const voter = new MultiFrameVoter({ quickMode: true, maxFrames: 3, windowMs: 250 });
 
+    // Single 0.85 vote + unreadable glare after 250ms -> rejected (no false commit)
     const d1 = voter.addFrame(
       { titleText: 'Sol Ring', titleConfidence: 0.85, timestampMs: 100 },
       SAMPLE_ORACLE_CARDS,
@@ -603,9 +604,24 @@ describe('MultiFrameVoter', () => {
       { titleText: 'unreadable glare', titleConfidence: 0.3, timestampMs: 360 },
       SAMPLE_ORACLE_CARDS,
     );
-    expect(d2.status).toBe('committed');
-    expect(d2.reason).toBe('window_timeout');
-    expect(d2.winner?.oracleId).toBe('oracle-sol-ring');
+    expect(d2.status).toBe('rejected');
+    expect(d2.reason).toBe('no_match');
+    expect(d2.winner).toBeNull();
+
+    // Strict mode (quickMode=false): single >= 0.92 confidence vote commits on timeout
+    const strictVoter = new MultiFrameVoter({ quickMode: false, maxFrames: 3, windowMs: 250 });
+    const s1 = strictVoter.addFrame(
+      { titleText: 'Sol Ring', titleConfidence: 0.95, timestampMs: 100 },
+      SAMPLE_ORACLE_CARDS,
+    );
+    expect(s1.status).toBe('pending');
+    const s2 = strictVoter.addFrame(
+      { titleText: 'unreadable glare', titleConfidence: 0.3, timestampMs: 360 },
+      SAMPLE_ORACLE_CARDS,
+    );
+    expect(s2.status).toBe('committed');
+    expect(s2.reason).toBe('window_timeout');
+    expect(s2.winner?.oracleId).toBe('oracle-sol-ring');
 
     // All frames fail
     voter.reset();

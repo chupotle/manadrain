@@ -225,6 +225,8 @@ export class CardDedupLatch {
 
   private latched: LatchedCardSnapshot | null = null;
   private removalStartedAtMs: number | null = null;
+  private swapMotionSeenAtMs: number | null = null;
+  private swapSettledSinceMs: number | null = null;
   private lastClearReason: DedupLatchClearReason | null = null;
   private lastCommittedOracleId: string | null = null;
   private lastCommittedAtMs: number | null = null;
@@ -273,6 +275,8 @@ export class CardDedupLatch {
     };
     this.latched = snapshot;
     this.removalStartedAtMs = null;
+    this.swapMotionSeenAtMs = null;
+    this.swapSettledSinceMs = null;
     this.lastCommittedOracleId = oracleId;
     this.lastCommittedAtMs = timestampMs;
     return snapshot;
@@ -330,6 +334,62 @@ export class CardDedupLatch {
   }
 
   /**
+   * Fast physical card-swap detector (~100 ms turnaround) for bulk-stack and chute scanning.
+   *
+   * Detects `LATCHED -> strong motion spike (>= 0.14) -> settled (< 0.045 for >= 90 ms)`
+   * and clears BOTH the latch and the 3.5 s same-card cooldown so consecutive identical
+   * copies (e.g. 4x basic lands / Sol Rings) scan cleanly without manual taps, while
+   * keeping stationary tremor/shadow noise safely latched.
+   */
+  observeSwapTransition(
+    motionDelta: number,
+    currSignature: readonly number[] | null | undefined,
+    timestampMs: number,
+  ): boolean {
+    if (!this.latched) {
+      this.swapMotionSeenAtMs = null;
+      this.swapSettledSinceMs = null;
+      return false;
+    }
+
+    if (motionDelta >= 0.14) {
+      this.swapMotionSeenAtMs = timestampMs;
+      this.swapSettledSinceMs = null;
+      return false;
+    }
+
+    if (this.swapMotionSeenAtMs !== null) {
+      // Expire stale swap motion after 1.5s
+      if (timestampMs - this.swapMotionSeenAtMs > 1500) {
+        this.swapMotionSeenAtMs = null;
+        this.swapSettledSinceMs = null;
+        return false;
+      }
+      if (motionDelta < 0.045) {
+        if (this.swapSettledSinceMs === null) {
+          this.swapSettledSinceMs = timestampMs;
+          return false;
+        }
+        if (timestampMs - this.swapSettledSinceMs >= 90) {
+          // Physical swap completed -> unlock immediately including same-card cooldown
+          this.latched = null;
+          this.removalStartedAtMs = null;
+          this.swapMotionSeenAtMs = null;
+          this.swapSettledSinceMs = null;
+          this.lastCommittedOracleId = null;
+          this.lastCommittedAtMs = null;
+          this.lastClearReason = 'card_removed';
+          return true;
+        }
+      } else {
+        this.swapSettledSinceMs = null;
+      }
+    }
+
+    return this.updatePresence(currSignature, timestampMs);
+  }
+
+  /**
    * Evaluates ROI luma delta against the latched card's signature.
    * Returns `true` when sustained card removal/swap (`>= removalDebounceMs`) clears the latch.
    */
@@ -371,6 +431,8 @@ export class CardDedupLatch {
   clear(reason: DedupLatchClearReason): void {
     this.latched = null;
     this.removalStartedAtMs = null;
+    this.swapMotionSeenAtMs = null;
+    this.swapSettledSinceMs = null;
     this.lastClearReason = reason;
 
     if (

@@ -130,6 +130,8 @@ export function detachDatabase(execFn: (sql: string) => void, alias: string): vo
  */
 export class ExpoSqliteDriver implements SqlDriver {
   private readonly db: SQLiteDatabase;
+  private readonly stmtCache = new Map<string, ReturnType<SQLiteDatabase['prepareSync']>>();
+  private readonly maxCachedStatements = 64;
   private closed = false;
 
   constructor(db: SQLiteDatabase) {
@@ -142,6 +144,46 @@ export class ExpoSqliteDriver implements SqlDriver {
     }
   }
 
+  private clearStatementCache(): void {
+    for (const stmt of this.stmtCache.values()) {
+      try {
+        stmt.finalizeSync();
+      } catch {
+        // Ignore already-finalized statement errors
+      }
+    }
+    this.stmtCache.clear();
+  }
+
+  private getPrepared(sql: string): ReturnType<SQLiteDatabase['prepareSync']> | null {
+    if (typeof this.db.prepareSync !== 'function') {
+      return null;
+    }
+    const existing = this.stmtCache.get(sql);
+    if (existing) {
+      return existing;
+    }
+    if (this.stmtCache.size >= this.maxCachedStatements) {
+      const oldestKey = this.stmtCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = this.stmtCache.get(oldestKey);
+        this.stmtCache.delete(oldestKey);
+        try {
+          oldest?.finalizeSync();
+        } catch {
+          // Ignore finalize error
+        }
+      }
+    }
+    try {
+      const prepared = this.db.prepareSync(sql);
+      this.stmtCache.set(sql, prepared);
+      return prepared;
+    } catch {
+      return null;
+    }
+  }
+
   exec(sql: string): void {
     this.assertOpen();
     this.db.execSync(sql);
@@ -150,6 +192,14 @@ export class ExpoSqliteDriver implements SqlDriver {
   execute(sql: string, params: readonly SqlParam[] = []): SqlRunResult {
     this.assertOpen();
     const bindParams = params as SQLiteBindValue[];
+    const prepared = this.getPrepared(sql);
+    if (prepared) {
+      const res = prepared.executeSync(bindParams);
+      return {
+        changes: res.changes,
+        lastInsertRowId: res.lastInsertRowId,
+      };
+    }
     const res = this.db.runSync(sql, bindParams);
     return {
       changes: res.changes,
@@ -160,6 +210,10 @@ export class ExpoSqliteDriver implements SqlDriver {
   queryAll<T = Record<string, unknown>>(sql: string, params: readonly SqlParam[] = []): T[] {
     this.assertOpen();
     const bindParams = params as SQLiteBindValue[];
+    const prepared = this.getPrepared(sql);
+    if (prepared) {
+      return prepared.executeSync<T>(bindParams).getAllSync();
+    }
     return this.db.getAllSync<T>(sql, bindParams);
   }
 
@@ -169,6 +223,10 @@ export class ExpoSqliteDriver implements SqlDriver {
   ): T | null {
     this.assertOpen();
     const bindParams = params as SQLiteBindValue[];
+    const prepared = this.getPrepared(sql);
+    if (prepared) {
+      return prepared.executeSync<T>(bindParams).getFirstSync();
+    }
     return this.db.getFirstSync<T>(sql, bindParams);
   }
 
@@ -183,11 +241,13 @@ export class ExpoSqliteDriver implements SqlDriver {
 
   attachReadOnly(filePath: string, alias: string): void {
     this.assertOpen();
+    this.clearStatementCache();
     attachDatabaseReadOnly((sql) => this.db.execSync(sql), filePath, alias);
   }
 
   detach(alias: string): void {
     this.assertOpen();
+    this.clearStatementCache();
     detachDatabase((sql) => this.db.execSync(sql), alias);
   }
 
@@ -195,6 +255,7 @@ export class ExpoSqliteDriver implements SqlDriver {
     if (this.closed) {
       return;
     }
+    this.clearStatementCache();
     this.db.closeSync();
     this.closed = true;
   }

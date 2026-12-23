@@ -205,13 +205,13 @@ export default function ScanScreen() {
     [activeRearLens?.zoom, activeDevice],
   );
 
-  // Explicit 720p/30fps format keeps Camera2/AVFoundation buffers fast without ever throwing
-  // on 0-format secondary sensors or passing an out-of-range fixed FPS.
+  // Prefer 1080p @ 30fps (neutral 0 EV) for ~20-24px collector strip legibility,
+  // with automatic safe fallback to 720p/best format on constrained sensors.
   const format = useMemo(
     () =>
       selectSafeCameraFormat(activeDevice, (dev) =>
         getCameraFormat(dev, [
-          { videoResolution: { width: 1280, height: 720 } },
+          { videoResolution: { width: 1920, height: 1080 } },
           { fps: 30 },
         ]),
       ),
@@ -255,14 +255,32 @@ export default function ScanScreen() {
     () => Worklets.createSharedValue<boolean>(false),
     [],
   );
+  const isFrameProcessorPausedShared = useMemo(
+    () => Worklets.createSharedValue<boolean>(false),
+    [],
+  );
+  const setLockCodesCsvShared = useMemo(
+    () => Worklets.createSharedValue<string>(''),
+    [],
+  );
 
   const clearDedupLatchFlag = useScanSessionStore((s) => s.machine.clearDedupLatch);
   const resetDedupLatch = useScanSessionStore((s) => s.resetDedupLatch);
   const startSession = useScanSessionStore((s) => s.startSession);
+  const setLockCodes = useScanSessionStore((s) => s.setLockCodes);
   const hasSession = useScanSessionStore((s) => s.session !== null && s.session.endedAt === null);
   const lookupMode = useSettingsStore((s) => s.lookupMode);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
   const useLiveLookup = shouldUseLiveLookup(lookupMode, catalogAttached);
+
+  // Pause frame processor while buckets/picker sheets are open so Camera stays warm (zero cold restart!)
+  useEffect(() => {
+    isFrameProcessorPausedShared.value = bucketsOpen || strictPickerOpen;
+  }, [bucketsOpen, strictPickerOpen, isFrameProcessorPausedShared]);
+
+  useEffect(() => {
+    setLockCodesCsvShared.value = setLockCodes.join(',');
+  }, [setLockCodes, setLockCodesCsvShared]);
 
   // Track tab focus so camera stops cleanly when navigating to Search/Watchlist/etc.
   useFocusEffect(
@@ -545,23 +563,27 @@ export default function ScanScreen() {
   const frameProcessor = useFrameProcessor(
     (frame) => {
       'worklet';
-      if (!nativeOcrPlugin || isSwitchingCameraShared.value) {
+      if (
+        !nativeOcrPlugin ||
+        isSwitchingCameraShared.value ||
+        isFrameProcessorPausedShared.value
+      ) {
         return;
       }
-      // Lightweight <1.5 ms non-blocking native frame processor at 24 fps (~41 ms cadence)
-      // checks luma/motion/sharpness and picks up completed background ML Kit / Vision OCR passes
-      // immediately; native `ocrInFlight` atomic guard ensures ML Kit / Vision never queues up.
+      // Sub-ms non-blocking native frame processor at 24 fps (~41 ms cadence):
+      // runs Progressive MIH visual match on every gated frame (decoupled from OCR),
+      // picks up completed background OCR passes immediately, and skips JS dispatch while idle.
       runAtTargetFps(24, () => {
         'worklet';
-        if (isSwitchingCameraShared.value) {
+        if (isSwitchingCameraShared.value || isFrameProcessorPausedShared.value) {
           return;
         }
         const latched = isLatchedShared.value;
         const latchedSigCsv = latched ? latchedSigCsvShared.value : '';
         const pendingRefine = pendingRefineShared.value;
         const forceWakeOcr = isVotingShared.value || pendingRefine;
+        const setLockCodesCsv = setLockCodesCsvShared.value;
         const result = callNativeScanCardRois(nativeOcrPlugin, frame, {
-          cardRect: DEFAULT_CARD_GUIDE_RECT,
           skipOcrIfGated: true,
           enhanceContrast: true,
           recognitionLevel: 'fast',
@@ -570,6 +592,7 @@ export default function ScanScreen() {
           wakeOcrDelta: DEFAULT_WAKE_OCR_DELTA,
           pendingRefine,
           forceWakeOcr,
+          setLockCodesCsv,
         });
         if (result) {
           dispatchFrameToJs(result);
@@ -584,6 +607,8 @@ export default function ScanScreen() {
       pendingRefineShared,
       isVotingShared,
       isSwitchingCameraShared,
+      isFrameProcessorPausedShared,
+      setLockCodesCsvShared,
     ],
   );
 
@@ -913,8 +938,8 @@ export default function ScanScreen() {
   }, [startSession, syncLatchState]);
 
   const cameraReady = Boolean(hasPermission && activeDevice);
-  const cameraIsActive =
-    cameraReady && screenFocused && appActive && !bucketsOpen && !isSwitchingDevice;
+  // Keep Camera warm while ScanBucketSheet is open (frameProcessor is paused via SharedValue)
+  const cameraIsActive = cameraReady && screenFocused && appActive && !isSwitchingDevice;
   const topInset = insets.top + 10;
 
   return (

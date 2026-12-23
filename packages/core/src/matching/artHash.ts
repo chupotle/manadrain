@@ -41,6 +41,12 @@ export const ART_HASH_MONO_MAX_DIST = 16;
 /** Monochrome 128-bit luma-only minimum margin to best different-oracle candidate. */
 export const ART_HASH_MONO_MIN_MARGIN = 7;
 
+/** Minimum margin to runner-up printing of the SAME oracle card before treating a full-card hit as printing-unambiguous. */
+export const ART_HASH_SAME_ORACLE_MIN_MARGIN = 10;
+
+/** Specular glare fraction (> 8% of art box) that downgrades a Tier A hit to Tier B. */
+export const ART_HASH_GLARE_DOWNGRADE_RATIO = 0.08;
+
 export type ArtHashMatchTier = 'tier_a' | 'tier_b' | 'reject';
 export type ArtHashMatchMode = 'full_256' | 'mono_128';
 
@@ -56,6 +62,10 @@ export interface ArtHashClassificationInput {
   bestDist: number;
   secondDiffOracleDist: number;
   isMonochrome?: boolean;
+  /** Optional runner-up distance among OTHER printings of the SAME oracle card. */
+  secondSameOracleDist?: number | null;
+  /** Optional specular glare ratio (0..1) inside the art box. */
+  glareRatio?: number;
 }
 
 export interface ArtHashMatchDecision {
@@ -64,6 +74,10 @@ export interface ArtHashMatchDecision {
   mode: ArtHashMatchMode;
   bestDist: number;
   margin: number;
+  /** True when another printing of the same oracle card is within `ART_HASH_SAME_ORACLE_MIN_MARGIN` bits. */
+  printingAmbiguous?: boolean;
+  /** True when specular glare > 8% downgraded a Tier A hit to Tier B. */
+  glareDowngraded?: boolean;
 }
 
 const DCT_SIZE = 32;
@@ -456,8 +470,24 @@ export function hammingDistance128Luma(a: Uint8Array, b: Uint8Array): number {
  * entries with a DIFFERENT `oracle_row_id` so shared-oracle art variants never cancel out.
  */
 export function classifyArtHashMatch(input: ArtHashClassificationInput): ArtHashMatchDecision {
-  const { bestDist, secondDiffOracleDist, isMonochrome = false } = input;
+  const {
+    bestDist,
+    secondDiffOracleDist,
+    isMonochrome = false,
+    secondSameOracleDist = null,
+    glareRatio,
+  } = input;
   const margin = secondDiffOracleDist - bestDist;
+  const hasGlareInput = glareRatio !== undefined;
+  const glareDowngraded = hasGlareInput && glareRatio > ART_HASH_GLARE_DOWNGRADE_RATIO;
+  const hasSameOracleInput = secondSameOracleDist !== null;
+  const printingAmbiguous =
+    hasSameOracleInput &&
+    secondSameOracleDist - bestDist < ART_HASH_SAME_ORACLE_MIN_MARGIN;
+
+  const extras: Partial<Pick<ArtHashMatchDecision, 'printingAmbiguous' | 'glareDowngraded'>> = {};
+  if (hasSameOracleInput) extras.printingAmbiguous = printingAmbiguous;
+  if (hasGlareInput) extras.glareDowngraded = glareDowngraded;
 
   if (isMonochrome) {
     if (bestDist <= ART_HASH_MONO_MAX_DIST && margin >= ART_HASH_MONO_MIN_MARGIN) {
@@ -467,6 +497,7 @@ export function classifyArtHashMatch(input: ArtHashClassificationInput): ArtHash
         mode: 'mono_128',
         bestDist,
         margin,
+        ...extras,
       };
     }
     return {
@@ -475,16 +506,18 @@ export function classifyArtHashMatch(input: ArtHashClassificationInput): ArtHash
       mode: 'mono_128',
       bestDist,
       margin,
+      ...extras,
     };
   }
 
   if (bestDist <= ART_HASH_TIER_A_MAX_DIST && margin >= ART_HASH_TIER_A_MIN_MARGIN) {
     return {
       accepted: true,
-      tier: 'tier_a',
+      tier: glareDowngraded ? 'tier_b' : 'tier_a',
       mode: 'full_256',
       bestDist,
       margin,
+      ...extras,
     };
   }
 
@@ -495,6 +528,7 @@ export function classifyArtHashMatch(input: ArtHashClassificationInput): ArtHash
       mode: 'full_256',
       bestDist,
       margin,
+      ...extras,
     };
   }
 
@@ -504,6 +538,7 @@ export function classifyArtHashMatch(input: ArtHashClassificationInput): ArtHash
     mode: 'full_256',
     bestDist,
     margin,
+    ...extras,
   };
 }
 
@@ -530,4 +565,319 @@ export function artHashFromHex(hex: string): Uint8Array {
     out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Progressive 16x16-bit Multi-Index Hashing (MIH) Reference Table
+// ---------------------------------------------------------------------------
+
+export interface MihArtHashEntry {
+  id: number;
+  oracleRowId: number;
+  hash: Uint8Array;
+}
+
+export interface MihQueryResult {
+  matched: boolean;
+  id: number;
+  oracleRowId: number;
+  bestDist: number;
+  secondDiffOracleDist: number;
+  secondSameOracleDist: number | null;
+  margin: number;
+  printingAmbiguous: boolean;
+  tier: ArtHashMatchTier;
+  candidatesChecked: number;
+}
+
+/**
+ * Pure-TS reference implementation of ManaDrain's 16x16-bit Progressive Multi-Index
+ * Hash (MIH) table, mirroring the C++17 / Kotlin / Swift native search kernels.
+ *
+ * - Splits each 256-bit hash into 16 chunks of 16 bits (65,536 CSR buckets per chunk).
+ * - By the pigeonhole principle, any match within `d <= 47` bits differs by at most
+ *   `floor(47/16) = 2` bits in at least one chunk.
+ * - Uses progressive radius probing (`r = 0`, then `r = 1`, expanding to `r = 2`
+ *   only when no Tier A hit is found) and restricts monochrome 128-bit queries to
+ *   the 8 luma chunks (`0..7`).
+ */
+export class MultiIndexArtHashTable {
+  readonly count: number;
+  private readonly flatHashes: Uint8Array;
+  private readonly ids: Int32Array;
+  private readonly oracleRowIds: Int32Array;
+  private readonly bucketOffsets: Int32Array[];
+  private readonly bucketEntries: Int32Array[];
+  private readonly visitedStamp: Int32Array;
+  private currentStamp = 0;
+
+  constructor(entries: readonly MihArtHashEntry[]) {
+    this.count = entries.length;
+    this.flatHashes = new Uint8Array(this.count * ART_HASH_BYTE_LENGTH);
+    this.ids = new Int32Array(this.count);
+    this.oracleRowIds = new Int32Array(this.count);
+    this.visitedStamp = new Int32Array(this.count);
+
+    const chunkCounts: Int32Array[] = Array.from({ length: 16 }, () => new Int32Array(65536));
+    for (let i = 0; i < this.count; i += 1) {
+      const e = entries[i]!;
+      this.ids[i] = e.id;
+      this.oracleRowIds[i] = e.oracleRowId;
+      this.flatHashes.set(e.hash, i * ART_HASH_BYTE_LENGTH);
+      for (let c = 0; c < 16; c += 1) {
+        const key = e.hash[c * 2]! | (e.hash[c * 2 + 1]! << 8);
+        chunkCounts[c]![key] = (chunkCounts[c]![key] ?? 0) + 1;
+      }
+    }
+
+    this.bucketOffsets = new Array<Int32Array>(16);
+    this.bucketEntries = new Array<Int32Array>(16);
+
+    for (let c = 0; c < 16; c += 1) {
+      const counts = chunkCounts[c]!;
+      const offsets = new Int32Array(65537);
+      let sum = 0;
+      for (let k = 0; k < 65536; k += 1) {
+        offsets[k] = sum;
+        sum += counts[k]!;
+      }
+      offsets[65536] = sum;
+
+      const cursor = offsets.slice(0, 65536);
+      const flat = new Int32Array(this.count);
+      for (let i = 0; i < this.count; i += 1) {
+        const base = i * ART_HASH_BYTE_LENGTH + c * 2;
+        const key = this.flatHashes[base]! | (this.flatHashes[base + 1]! << 8);
+        flat[cursor[key]!] = i;
+        cursor[key] = cursor[key]! + 1;
+      }
+
+      this.bucketOffsets[c] = offsets;
+      this.bucketEntries[c] = flat;
+    }
+  }
+
+  private nextStamp(): number {
+    this.currentStamp += 1;
+    if (this.currentStamp >= 0x7ffffff0) {
+      this.visitedStamp.fill(0);
+      this.currentStamp = 1;
+    }
+    return this.currentStamp;
+  }
+
+  private hammingAt(query: Uint8Array, idx: number, isMonochrome: boolean): number {
+    const base = idx * ART_HASH_BYTE_LENGTH;
+    const len = isMonochrome ? 16 : 32;
+    let dist = 0;
+    for (let i = 0; i < len; i += 1) {
+      dist += POPCNT_BYTE[query[i]! ^ this.flatHashes[base + i]!]!;
+    }
+    return dist;
+  }
+
+  /** Brute-force exact scan (serves as the reference oracle for parity tests). */
+  queryBruteForce(query: Uint8Array, isMonochrome = false, glareRatio = 0): MihQueryResult {
+    const maxBits = isMonochrome ? 128 : 256;
+    let bestDist = maxBits + 1;
+    let bestIdx = -1;
+    let bestOracle = -1;
+    let secondDiffOracleDist = maxBits + 1;
+    let secondSameOracleDist = maxBits + 1;
+
+    for (let i = 0; i < this.count; i += 1) {
+      const d = this.hammingAt(query, i, isMonochrome);
+      const oracle = this.oracleRowIds[i]!;
+      if (d < bestDist) {
+        if (bestIdx >= 0) {
+          if (oracle !== bestOracle) {
+            secondDiffOracleDist = Math.min(secondDiffOracleDist, bestDist);
+            // Reset same-oracle runner-up when best oracle changes (re-scanned below if needed)
+            secondSameOracleDist = maxBits + 1;
+          } else {
+            secondSameOracleDist = bestDist;
+          }
+        }
+        bestDist = d;
+        bestIdx = i;
+        bestOracle = oracle;
+      } else if (oracle !== bestOracle) {
+        if (d < secondDiffOracleDist) secondDiffOracleDist = d;
+      } else if (i !== bestIdx && d < secondSameOracleDist) {
+        secondSameOracleDist = d;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      // Exact pass over same-oracle entries if bestOracle changed mid-scan
+      secondSameOracleDist = maxBits + 1;
+      for (let i = 0; i < this.count; i += 1) {
+        if (i !== bestIdx && this.oracleRowIds[i] === bestOracle) {
+          const d = this.hammingAt(query, i, isMonochrome);
+          if (d < secondSameOracleDist) secondSameOracleDist = d;
+        }
+      }
+    }
+
+    return this.buildResult(
+      bestIdx,
+      bestOracle,
+      bestDist,
+      secondDiffOracleDist,
+      secondSameOracleDist,
+      isMonochrome,
+      glareRatio,
+      this.count,
+    );
+  }
+
+  /**
+   * Progressive Multi-Index Hashing search (`r = 0`, `r = 1`, then `r = 2` if needed).
+   * Guaranteed exact for `bestDist <= 47` (256-bit) and `bestDist <= 23` (128-bit mono).
+   */
+  queryMih(query: Uint8Array, isMonochrome = false, glareRatio = 0): MihQueryResult {
+    const maxBits = isMonochrome ? 128 : 256;
+    const chunkCount = isMonochrome ? 8 : 16;
+    const stamp = this.nextStamp();
+
+    let bestDist = maxBits + 1;
+    let bestIdx = -1;
+    let bestOracle = -1;
+    let secondDiffOracleDist = maxBits + 1;
+    let secondSameOracleDist = maxBits + 1;
+    let checked = 0;
+
+    const evalBucket = (chunk: number, key: number) => {
+      const offsets = this.bucketOffsets[chunk]!;
+      const entries = this.bucketEntries[chunk]!;
+      const start = offsets[key]!;
+      const end = offsets[key + 1]!;
+      for (let p = start; p < end; p += 1) {
+        const idx = entries[p]!;
+        if (this.visitedStamp[idx] === stamp) continue;
+        this.visitedStamp[idx] = stamp;
+        checked += 1;
+
+        const d = this.hammingAt(query, idx, isMonochrome);
+        const oracle = this.oracleRowIds[idx]!;
+        if (d < bestDist) {
+          if (bestIdx >= 0) {
+            if (oracle !== bestOracle) {
+              secondDiffOracleDist = Math.min(secondDiffOracleDist, bestDist);
+              secondSameOracleDist = maxBits + 1;
+            } else {
+              secondSameOracleDist = bestDist;
+            }
+          }
+          bestDist = d;
+          bestIdx = idx;
+          bestOracle = oracle;
+        } else if (oracle !== bestOracle) {
+          if (d < secondDiffOracleDist) secondDiffOracleDist = d;
+        } else if (idx !== bestIdx && d < secondSameOracleDist) {
+          secondSameOracleDist = d;
+        }
+      }
+    };
+
+    const keys = new Int32Array(chunkCount);
+    for (let c = 0; c < chunkCount; c += 1) {
+      keys[c] = query[c * 2]! | (query[c * 2 + 1]! << 8);
+    }
+
+    // Radius 0
+    for (let c = 0; c < chunkCount; c += 1) {
+      evalBucket(c, keys[c]!);
+    }
+
+    // Radius 1 (covers all matches with d <= 31 in 256-bit or d <= 15 in 128-bit)
+    for (let c = 0; c < chunkCount; c += 1) {
+      const k = keys[c]!;
+      for (let b = 0; b < 16; b += 1) {
+        evalBucket(c, k ^ (1 << b));
+      }
+    }
+
+    // Pigeonhole lower bound: after Radius 1, EVERY unvisited 256-bit hash has d >= 32.
+    const r1LowerBound = Math.min(secondDiffOracleDist, 32);
+    const canStopAfterR1 =
+      !isMonochrome &&
+      bestIdx >= 0 &&
+      bestDist <= 15 &&
+      r1LowerBound - bestDist >= ART_HASH_TIER_A_MIN_MARGIN;
+
+    if (!canStopAfterR1) {
+      // Radius 2 (covers all matches with d <= 47 in 256-bit or d <= 23 in 128-bit)
+      for (let c = 0; c < chunkCount; c += 1) {
+        const k = keys[c]!;
+        for (let b1 = 0; b1 < 16; b1 += 1) {
+          const k1 = k ^ (1 << b1);
+          for (let b2 = b1 + 1; b2 < 16; b2 += 1) {
+            evalBucket(c, k1 ^ (1 << b2));
+          }
+        }
+      }
+    }
+
+    return this.buildResult(
+      bestIdx,
+      bestOracle,
+      bestDist,
+      secondDiffOracleDist,
+      secondSameOracleDist,
+      isMonochrome,
+      glareRatio,
+      checked,
+    );
+  }
+
+  private buildResult(
+    bestIdx: number,
+    bestOracle: number,
+    bestDist: number,
+    secondDiffOracleDist: number,
+    secondSameOracleDist: number,
+    isMonochrome: boolean,
+    glareRatio: number,
+    candidatesChecked: number,
+  ): MihQueryResult {
+    const maxBits = isMonochrome ? 128 : 256;
+    if (bestIdx < 0) {
+      return {
+        matched: false,
+        id: 0,
+        oracleRowId: 0,
+        bestDist: maxBits,
+        secondDiffOracleDist: maxBits,
+        secondSameOracleDist: null,
+        margin: 0,
+        printingAmbiguous: false,
+        tier: 'reject',
+        candidatesChecked,
+      };
+    }
+
+    const effSecondDiff = secondDiffOracleDist > maxBits ? maxBits : secondDiffOracleDist;
+    const effSecondSame = secondSameOracleDist > maxBits ? null : secondSameOracleDist;
+    const decision = classifyArtHashMatch({
+      bestDist,
+      secondDiffOracleDist: effSecondDiff,
+      isMonochrome,
+      secondSameOracleDist: effSecondSame,
+      glareRatio,
+    });
+
+    return {
+      matched: decision.accepted,
+      id: this.ids[bestIdx]!,
+      oracleRowId: bestOracle,
+      bestDist,
+      secondDiffOracleDist: effSecondDiff,
+      secondSameOracleDist: effSecondSame,
+      margin: decision.margin,
+      printingAmbiguous: Boolean(decision.printingAmbiguous),
+      tier: decision.tier,
+      candidatesChecked,
+    };
+  }
 }

@@ -21,6 +21,8 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
@@ -143,6 +145,8 @@ class ManadrainOcrFrameProcessorPlugin(
   }
 
   private val ocrInFlight = AtomicBoolean(false)
+  private val ocrGeneration = AtomicInteger(0)
+  private val lastIdleHeartbeatNs = AtomicLong(0L)
   private val completedOcr = AtomicReference<CompletedOcrPayload?>(null)
 
   @Volatile
@@ -203,7 +207,13 @@ class ManadrainOcrFrameProcessorPlugin(
     val artHashDebug: ArtHashDebugInfo? = null
   )
 
-  override fun callback(frame: Frame, params: Map<String, Any>?): Any {
+  private fun publishCompletedOcr(expectedGen: Int, payload: CompletedOcrPayload) {
+    if (ocrGeneration.get() == expectedGen) {
+      completedOcr.set(payload)
+    }
+  }
+
+  override fun callback(frame: Frame, params: Map<String, Any>?): Any? {
     val startNs = System.nanoTime()
     return try {
       processFrameSafely(frame, params, startNs)
@@ -218,7 +228,7 @@ class ManadrainOcrFrameProcessorPlugin(
     frame: Frame,
     params: Map<String, Any>?,
     startNs: Long
-  ): Map<String, Any> {
+  ): Map<String, Any>? {
     // 1. Immediately deliver any completed background ML Kit OCR pass (<0.1 ms)
     val ready = completedOcr.getAndSet(null)
     if (ready != null) {
@@ -366,14 +376,15 @@ class ManadrainOcrFrameProcessorPlugin(
     val collectorOnlyPass =
       pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
-    // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    // 2.5 Stage 0.5: Sub-ms Progressive MIH 256-bit YCbCr perceptual matcher
+    // Runs on EVERY gated frame regardless of `ocrInFlight` so the fast visual path is never
+    // throttled by slower ML Kit OCR passes!
     var frameArtHashDebug: ArtHashDebugInfo? = null
     if (
       ArtHashIndex.isLoaded() &&
       runOcr &&
       !latchedIdle &&
       gatesPass &&
-      !ocrInFlight.get() &&
       !collectorOnlyPass &&
       planes.size >= 3
     ) {
@@ -400,7 +411,11 @@ class ManadrainOcrFrameProcessorPlugin(
         null
       }
 
+      frameArtHashDebug = ArtHashIndex.getLastDebugInfo()
       if (artMatch != null) {
+        // Bump generation and discard any stale in-flight OCR pass
+        ocrGeneration.incrementAndGet()
+        completedOcr.set(null)
         if (wakeFromMotionSettled && motionWakeRetriesRemaining > 0) {
           motionWakeRetriesRemaining -= 1
         }
@@ -414,10 +429,9 @@ class ManadrainOcrFrameProcessorPlugin(
           ocrSkipped = false,
           asyncResult = false,
           startNs = startNs,
-          artMatch = artMatch
+          artMatch = artMatch,
+          artHashDebug = frameArtHashDebug
         )
-      } else {
-        frameArtHashDebug = ArtHashIndex.getLastDebugInfo()
       }
     }
 
@@ -427,6 +441,7 @@ class ManadrainOcrFrameProcessorPlugin(
     if (runOcr && !latchedIdle && gatesPass && !ocrInFlight.get()) {
       if (ocrInFlight.compareAndSet(false, true)) {
         val ocrStartNs = System.nanoTime()
+        val capturedOcrGen = ocrGeneration.get()
         if (wakeFromMotionSettled && motionWakeRetriesRemaining > 0) {
           motionWakeRetriesRemaining -= 1
         }
@@ -531,7 +546,7 @@ class ManadrainOcrFrameProcessorPlugin(
                           taskACollectorConfidence = 0.0
                         )
                         val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
-                        completedOcr.set(
+                        publishCompletedOcr(capturedOcrGen,
                           CompletedOcrPayload(
                             titleText = "",
                             bottomText = fallbackCollector.text,
@@ -553,7 +568,7 @@ class ManadrainOcrFrameProcessorPlugin(
                     handedOffToNormalFallback = true
                   } else {
                     val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
-                    completedOcr.set(
+                    publishCompletedOcr(capturedOcrGen,
                       CompletedOcrPayload(
                         titleText = "",
                         bottomText = combinedCollector.text,
@@ -656,7 +671,7 @@ class ManadrainOcrFrameProcessorPlugin(
 
                   if (hasPlausibleTitleLine(titleRes.candidateLines)) {
                     val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
-                    completedOcr.set(
+                    publishCompletedOcr(capturedOcrGen,
                       CompletedOcrPayload(
                         titleText = titleRes.titleText,
                         bottomText = collectorFromTitle.text,
@@ -740,7 +755,7 @@ class ManadrainOcrFrameProcessorPlugin(
                           }
 
                           val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
-                          completedOcr.set(
+                          publishCompletedOcr(capturedOcrGen,
                             CompletedOcrPayload(
                               titleText = finalTitle,
                               bottomText = finalCollector.text,
@@ -767,7 +782,7 @@ class ManadrainOcrFrameProcessorPlugin(
                     } else {
                       if (invUpperBmp != null && !invUpperBmp.isRecycled) invUpperBmp.recycle()
                       val ocrDurationMs = (System.nanoTime() - ocrStartNs) / 1_000_000.0
-                      completedOcr.set(
+                      publishCompletedOcr(capturedOcrGen,
                         CompletedOcrPayload(
                           titleText = titleRes.titleText,
                           bottomText = collectorFromTitle.text,
@@ -812,7 +827,16 @@ class ManadrainOcrFrameProcessorPlugin(
       }
     }
 
-    // 4. Return immediately in <2 ms with lightweight Stage 0 stats while ML Kit runs asynchronously
+    // 4. Event-driven idle throttle: while latchedIdle with no new OCR/artMatch, only emit
+    //    a lightweight heartbeat every 250 ms so the JS thread isn't woken 24x/sec while idle!
+    if (latchedIdle) {
+      val lastNs = lastIdleHeartbeatNs.get()
+      if (startNs - lastNs < 250_000_000L) {
+        return null
+      }
+      lastIdleHeartbeatNs.set(startNs)
+    }
+
     return buildResultMap(
       titleText = "",
       bottomText = "",
@@ -822,7 +846,8 @@ class ManadrainOcrFrameProcessorPlugin(
       stats = stats,
       ocrSkipped = true,
       asyncResult = false,
-      startNs = startNs
+      startNs = startNs,
+      artHashDebug = frameArtHashDebug
     )
   }
 
@@ -1801,7 +1826,7 @@ class ManadrainOcrFrameProcessorPlugin(
       map["asyncResult"] = true
     }
     if (artMatch != null) {
-      val artMap = HashMap<String, Any>(9)
+      val artMap = HashMap<String, Any>(12)
       artMap["artId"] = artMatch.artId
       artMap["oracleRowId"] = artMatch.oracleRowId
       artMap["distance"] = artMatch.distance
@@ -1811,16 +1836,29 @@ class ManadrainOcrFrameProcessorPlugin(
       artMap["hashDurationMs"] = artMatch.hashDurationMs
       artMap["matchKind"] = artMatch.matchKind
       artMap["printingRowId"] = artMatch.printingRowId
+      if (artMatch.sameOracleMargin >= 0) {
+        artMap["sameOracleMargin"] = artMatch.sameOracleMargin
+      }
+      if (artMatch.printingAmbiguous) {
+        artMap["printingAmbiguous"] = true
+      }
+      if (artMatch.artGlareRatio > 0.0) {
+        artMap["artGlareRatio"] = artMatch.artGlareRatio
+      }
       map["artMatch"] = artMap
     }
     if (artHashDebug != null) {
-      val debugMap = HashMap<String, Any>(7)
+      val debugMap = HashMap<String, Any>(12)
       debugMap["loadedCount"] = artHashDebug.loadedCount
       debugMap["fullCount"] = artHashDebug.fullCount
       debugMap["usedBounds"] = artHashDebug.usedBounds
       debugMap["boundsSource"] = artHashDebug.boundsSource
       debugMap["bestDist"] = artHashDebug.bestDist
       debugMap["margin"] = artHashDebug.margin
+      if (artHashDebug.boundsMs > 0.0) debugMap["boundsMs"] = artHashDebug.boundsMs
+      if (artHashDebug.hashMs > 0.0) debugMap["hashMs"] = artHashDebug.hashMs
+      if (artHashDebug.searchMs > 0.0) debugMap["searchMs"] = artHashDebug.searchMs
+      if (artHashDebug.glareRatio > 0.0) debugMap["glareRatio"] = artHashDebug.glareRatio
       val r = artHashDebug.rect
       if (r != null) {
         val rectMap = HashMap<String, Any>(4)
@@ -1829,6 +1867,7 @@ class ManadrainOcrFrameProcessorPlugin(
         rectMap["width"] = Math.round(r.width * 1000.0) / 1000.0
         rectMap["height"] = Math.round(r.height * 1000.0) / 1000.0
         debugMap["rect"] = rectMap
+        map["detectedCardRect"] = rectMap
       }
       map["artHashDebug"] = debugMap
     }

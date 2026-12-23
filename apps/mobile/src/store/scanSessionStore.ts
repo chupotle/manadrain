@@ -400,20 +400,45 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
       { preset, priceMetric: settings.priceMetric },
     );
 
-    const sessionTotal = computeTotalForMachine(nextMachine);
-    // Optimistically update HUD state BEFORE SQLite sync so transient DB busy/lock errors
-    // can never block live card toast & price updates.
-    set({ machine: nextMachine, sessionTotal });
-    try {
-      userRepo.syncScanSessionItems(session.id, toPersistedItems(session.id, nextMachine));
-    } catch {
-      // Best-effort persistence: HUD already reflects nextMachine
-    }
-    dispatchAudioHaptics(nextMachine, true);
-
-    return nextMachine.focusedKey
+    const focusedItem = nextMachine.focusedKey
       ? (nextMachine.itemsByKey[nextMachine.focusedKey] ?? null)
       : null;
+    const sessionTotal = computeTotalForMachine(nextMachine);
+
+    // Optimistically update HUD state + fire haptic IMMEDIATELY before SQLite I/O
+    // so disk persistence never blocks live card feedback!
+    set({ machine: nextMachine, sessionTotal });
+    dispatchAudioHaptics(nextMachine, true);
+
+    if (focusedItem) {
+      const persistedItem: UpsertScanItemInput = {
+        sessionId: session.id,
+        scryfallId: focusedItem.scryfallId,
+        oracleId: focusedItem.oracleId,
+        finish: focusedItem.finish,
+        language: focusedItem.language,
+        quantity: focusedItem.quantity,
+        priceCents: focusedItem.priceCents,
+        triageBucket: focusedItem.triageBucket,
+        winningRuleId: focusedItem.winningRuleId,
+        signalsJson: JSON.stringify(focusedItem.signals),
+        scannedAt: focusedItem.scannedAt,
+      };
+      const persist = () => {
+        try {
+          userRepo.upsertScanItemFast(persistedItem);
+        } catch {
+          // Best-effort persistence: HUD already reflects nextMachine
+        }
+      };
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(persist);
+      } else {
+        persist();
+      }
+    }
+
+    return focusedItem;
   },
 
   incrementQuantity: (itemKey, delta = 1) => {
@@ -421,6 +446,7 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     if (!session) return;
     const settings = useSettingsStore.getState();
 
+    const targetKey = itemKey ?? machine.focusedKey;
     const nextMachine = scanStateReducer(
       machine,
       { type: 'INCREMENT_QUANTITY', itemKey, delta },
@@ -428,14 +454,31 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     );
     if (nextMachine === machine) return;
 
+    const nextItem = targetKey ? (nextMachine.itemsByKey[targetKey] ?? null) : null;
     set({ machine: nextMachine, sessionTotal: computeTotalForMachine(nextMachine) });
-    try {
-      getAppServices().userRepo.syncScanSessionItems(
-        session.id,
-        toPersistedItems(session.id, nextMachine),
-      );
-    } catch {
-      // Best-effort persistence
+
+    if (nextItem) {
+      const userRepo = getAppServices().userRepo;
+      const persistedItem: UpsertScanItemInput = {
+        sessionId: session.id,
+        scryfallId: nextItem.scryfallId,
+        oracleId: nextItem.oracleId,
+        finish: nextItem.finish,
+        language: nextItem.language,
+        quantity: nextItem.quantity,
+        priceCents: nextItem.priceCents,
+        triageBucket: nextItem.triageBucket,
+        winningRuleId: nextItem.winningRuleId,
+        signalsJson: JSON.stringify(nextItem.signals),
+        scannedAt: nextItem.scannedAt,
+      };
+      queueMicrotask(() => {
+        try {
+          userRepo.upsertScanItemFast(persistedItem);
+        } catch {
+          // Best-effort persistence
+        }
+      });
     }
   },
 
@@ -444,6 +487,8 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     if (!session) return;
     const settings = useSettingsStore.getState();
 
+    const targetKey = itemKey ?? machine.focusedKey;
+    const prevItem = targetKey ? (machine.itemsByKey[targetKey] ?? null) : null;
     const nextMachine = scanStateReducer(
       machine,
       { type: 'DECREMENT_QUANTITY', itemKey, delta },
@@ -451,15 +496,38 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
     );
     if (nextMachine === machine) return;
 
+    const nextItem = targetKey ? (nextMachine.itemsByKey[targetKey] ?? null) : null;
     set({ machine: nextMachine, sessionTotal: computeTotalForMachine(nextMachine) });
-    try {
-      getAppServices().userRepo.syncScanSessionItems(
-        session.id,
-        toPersistedItems(session.id, nextMachine),
-      );
-    } catch {
-      // Best-effort persistence
-    }
+
+    const userRepo = getAppServices().userRepo;
+    queueMicrotask(() => {
+      try {
+        if (nextItem) {
+          userRepo.upsertScanItemFast({
+            sessionId: session.id,
+            scryfallId: nextItem.scryfallId,
+            oracleId: nextItem.oracleId,
+            finish: nextItem.finish,
+            language: nextItem.language,
+            quantity: nextItem.quantity,
+            priceCents: nextItem.priceCents,
+            triageBucket: nextItem.triageBucket,
+            winningRuleId: nextItem.winningRuleId,
+            signalsJson: JSON.stringify(nextItem.signals),
+            scannedAt: nextItem.scannedAt,
+          });
+        } else if (prevItem) {
+          userRepo.deleteScanItemByKey(
+            session.id,
+            prevItem.scryfallId,
+            prevItem.finish,
+            prevItem.language,
+          );
+        }
+      } catch {
+        // Best-effort persistence
+      }
+    });
   },
 
   cycleFinish: (itemKey, explicitNextFinish) => {

@@ -13,6 +13,7 @@ import {
   normalizeOcrTitle,
   parseCollectorStrip,
   rankTitleCandidates,
+  recoverSetCodeForOracle,
   selectPrinting,
   type CollectorStripResult,
   type MultiFrameVoteDecision,
@@ -27,6 +28,7 @@ import {
 import type { CatalogQueries } from '../db/catalogQueries';
 import {
   CardDedupLatch,
+  computeSignatureDelta,
   evaluateFrameGate,
   type DedupLatchClearReason,
   type FrameGateConfig,
@@ -107,7 +109,11 @@ export interface OcrPipelineDeps {
     Partial<
       Pick<
         CatalogQueries,
-        'getPrintingPricesForOracle' | 'getPrintingsByArtId' | 'getPrintingByRowId'
+        | 'getPrintingPricesForOracle'
+        | 'getPrintingsByArtId'
+        | 'getPrintingByRowId'
+        | 'findOracleCandidatesByTrigram'
+        | 'getValidSetCodes'
       >
     >;
   /** Dispatches a committed scan match into `useScanSessionStore.scanCard(...)`. */
@@ -143,6 +149,7 @@ export interface OcrPipelineState {
   gateConfig: FrameGateConfig;
   pendingPrintingHold?: PendingPrintingHoldState | null;
   pendingCollectorRefine?: PendingCollectorRefineState | null;
+  lastLatchedNormTitle?: string | null;
   lastLiveLookupAtMs?: number;
   liveInFlight?: boolean;
   lastLiveDedupKey?: string | null;
@@ -253,6 +260,14 @@ export function lookupOracleCandidatesForOcr(
           }
         }
       }
+
+      // In-memory trigram recall fallback when leading letters are corrupted
+      if (byOracleId.size < 3 && catalogQueries.findOracleCandidatesByTrigram) {
+        const trigramHits = catalogQueries.findOracleCandidatesByTrigram(normTitle, 15);
+        for (const card of trigramHits) {
+          addCard(card);
+        }
+      }
     }
   }
 
@@ -287,6 +302,10 @@ export function processOcrFrame(
   const startMs = Date.now();
   const timestampMs = frameResult.timestampMs ?? startMs;
 
+  if (frameResult.ocrDurationMs !== undefined && frameResult.ocrDurationMs > 0) {
+    state.voter.observeOcrDurationMs(frameResult.ocrDurationMs);
+  }
+
   // 1. Honor Finish-toggle dedup latch clear signal from scanSessionStore
   let latchCleared = false;
   if (deps.getClearDedupLatchFlag?.()) {
@@ -297,15 +316,18 @@ export function processOcrFrame(
     if (latchCleared) {
       state.voter.reset();
       state.pendingCollectorRefine = null;
+      state.lastLatchedNormTitle = null;
     }
   }
 
   const detectedCardRect = frameResult.detectedCardRect ?? null;
   const isAsyncResult = frameResult.asyncResult === true;
 
-  // 2. Track card removal/swap (~450 ms ROI delta debounce) when latched on live frames
+  // 2. Track card removal / fast physical swap transition (~100 ms swap or ~500 ms removal)
   if (!isAsyncResult && state.dedupLatch.isLatched() && frameResult.lumaSignature.length > 0) {
-    const autoCleared = state.dedupLatch.updatePresence(
+    const liveMotionDelta = computeSignatureDelta(state.prevSignature, frameResult.lumaSignature);
+    const autoCleared = state.dedupLatch.observeSwapTransition(
+      liveMotionDelta,
       frameResult.lumaSignature,
       timestampMs,
     );
@@ -313,6 +335,7 @@ export function processOcrFrame(
       latchCleared = true;
       state.voter.reset();
       state.pendingCollectorRefine = null;
+      state.lastLatchedNormTitle = null;
     }
   }
 
@@ -449,14 +472,21 @@ export function processOcrFrame(
       let isDefinitiveMatch = false;
 
       if (holdParsed?.setCode || holdParsed?.collectorNorm) {
-        const targetSet = holdParsed.setCode ? holdParsed.setCode.toLowerCase() : null;
-        const targetCol = holdParsed.collectorNorm
-          ? normalizeCollectorNumber(holdParsed.collectorNorm)
-          : null;
         const pool =
           hold.candidatePrintings.length > 0
             ? hold.candidatePrintings
             : deps.catalogQueries.findPrintingsForOracle(hold.oracleCard.oracleId);
+        const rawSet = holdParsed.setCode ? holdParsed.setCode.toLowerCase() : null;
+        const targetSet = rawSet
+          ? (recoverSetCodeForOracle(
+              rawSet,
+              pool.map((p) => p.setCode),
+              deps.catalogQueries.getValidSetCodes?.(),
+            ) ?? rawSet)
+          : null;
+        const targetCol = holdParsed.collectorNorm
+          ? normalizeCollectorNumber(holdParsed.collectorNorm)
+          : null;
 
         if (targetSet && targetCol) {
           let exactPrinting = deps.catalogQueries.findPrintingBySetAndCollector(
@@ -651,12 +681,51 @@ export function processOcrFrame(
         };
       }
 
+      if (fullMatch.printingAmbiguous && deps.refinePrinting) {
+        const allPrintings = deps.catalogQueries.findPrintingsForOracle(card.oracleId);
+        if (allPrintings.length > 1) {
+          state.voter.reset();
+          state.pendingPrintingHold = {
+            oracleCard: card,
+            normalizedTitle: fullNormTitle,
+            candidatePrintings: allPrintings,
+            fallbackPrinting: printing,
+            matchSource: 'art_hash',
+            needsDisambiguation: false,
+            startedAtMs: timestampMs,
+            expiresAtMs: timestampMs + DEFAULT_PRINTING_HOLD_WINDOW_MS,
+            attemptsRemaining: DEFAULT_PRINTING_HOLD_MAX_ATTEMPTS,
+            lumaSignature: [...frameResult.lumaSignature],
+            hashDurationMs,
+          };
+          return {
+            status: 'voting',
+            gate,
+            latchCleared,
+            normalizedTitle: fullNormTitle,
+            parsedCollector: null,
+            voteDecision: fullVoteDecision,
+            oracleId: card.oracleId,
+            scryfallId: null,
+            printing: null,
+            matchSource: null,
+            needsDisambiguation: false,
+            candidatePrintings: [],
+            scannedItem: null,
+            elapsedMs: Date.now() - startMs,
+            hashDurationMs,
+            detectedCardRect,
+          };
+        }
+      }
+
       state.dedupLatch.latch(
         card.oracleId,
         printing.collectorNorm,
         frameResult.lumaSignature,
         timestampMs,
       );
+      state.lastLatchedNormTitle = fullNormTitle;
       state.voter.reset();
       state.pendingPrintingHold = null;
       state.pendingCollectorRefine = null;
@@ -866,6 +935,7 @@ export function processOcrFrame(
         frameResult.lumaSignature,
         timestampMs,
       );
+      state.lastLatchedNormTitle = artNormTitle;
       state.voter.reset();
 
       const scannedItem = deps.scanCard({
@@ -952,6 +1022,39 @@ export function processOcrFrame(
   let effectiveRawTitle = orderedLines[0] ?? rawTitle;
   let normalizedTitle = normalizeOcrTitle(effectiveRawTitle);
 
+  // 5a. Dedup-before-lookup: when latched on the exact same title and not refining,
+  //     short-circuit immediately without touching SQLite FTS5!
+  if (
+    !state.pendingCollectorRefine &&
+    state.dedupLatch.isLatched() &&
+    state.lastLatchedNormTitle &&
+    normalizedTitle &&
+    normalizedTitle === state.lastLatchedNormTitle &&
+    !parsedCollector?.setCode &&
+    !parsedCollector?.collectorNorm
+  ) {
+    state.dedupLatch.reanchorSignature(frameResult.lumaSignature, timestampMs);
+    state.voter.reset();
+    return {
+      status: 'deduped',
+      gate,
+      latchCleared,
+      normalizedTitle,
+      parsedCollector: null,
+      voteDecision: null,
+      oracleId: state.dedupLatch.getLatched()?.oracleId ?? null,
+      scryfallId: null,
+      printing: null,
+      matchSource: null,
+      needsDisambiguation: false,
+      candidatePrintings: [],
+      scannedItem: null,
+      elapsedMs: Date.now() - startMs,
+      ocrDurationMs: frameResult.ocrDurationMs,
+      detectedCardRect,
+    };
+  }
+
   // 5b. Progressive Printing Refinement:
   // If the previous frame committed on a title-only `canonical_fallback` or shared-art
   // `art_hash` on a multi-printing card, and this steady pass reads any valid collector signal
@@ -965,11 +1068,6 @@ export function processOcrFrame(
     (parsedCollector?.setCode || parsedCollector?.collectorNorm)
   ) {
     const pending = state.pendingCollectorRefine;
-    const targetSet = parsedCollector.setCode ? parsedCollector.setCode.toLowerCase() : null;
-    const targetCol = parsedCollector.collectorNorm
-      ? normalizeCollectorNumber(parsedCollector.collectorNorm)
-      : null;
-
     let oraclePrintingsCache: Printing[] | null = null;
     const getOraclePrintings = (): Printing[] => {
       if (oraclePrintingsCache === null) {
@@ -977,6 +1075,18 @@ export function processOcrFrame(
       }
       return oraclePrintingsCache;
     };
+
+    const rawTargetSet = parsedCollector.setCode ? parsedCollector.setCode.toLowerCase() : null;
+    const targetSet = rawTargetSet
+      ? (recoverSetCodeForOracle(
+          rawTargetSet,
+          getOraclePrintings().map((p) => p.setCode),
+          deps.catalogQueries.getValidSetCodes?.(),
+        ) ?? rawTargetSet)
+      : null;
+    const targetCol = parsedCollector.collectorNorm
+      ? normalizeCollectorNumber(parsedCollector.collectorNorm)
+      : null;
 
     let matchedPrinting: Printing | null = null;
     let isDefinitiveMatch = false;
@@ -1419,6 +1529,7 @@ export function processOcrFrame(
     frameResult.lumaSignature,
     timestampMs,
   );
+  state.lastLatchedNormTitle = normalizedTitle;
   state.voter.reset();
 
   // 9. Dispatch into scanSessionStore -> evaluateCardFlags + WatchlistRamCache + audioHaptics
@@ -1914,6 +2025,7 @@ export class CardOcrPipeline {
     this.state.voter.reset();
     this.state.pendingPrintingHold = null;
     this.state.pendingCollectorRefine = null;
+    this.state.lastLatchedNormTitle = null;
     this.state.lastLiveDedupKey = null;
     this.state.lastLiveNormalizedTitle = null;
   }
@@ -1925,6 +2037,7 @@ export class CardOcrPipeline {
     this.state.voter.reset();
     this.state.pendingPrintingHold = null;
     this.state.pendingCollectorRefine = null;
+    this.state.lastLatchedNormTitle = null;
     this.state.lastLiveLookupAtMs = -Infinity;
     this.state.liveInFlight = false;
     this.state.lastLiveDedupKey = null;

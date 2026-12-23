@@ -404,21 +404,45 @@ export class MultiFrameVoter {
   private readonly fastCommitThreshold: number;
   private readonly fastCommitMargin: number;
   private readonly maxFrames: number;
-  private readonly windowMs: number;
+  private windowMs: number;
+  private readonly baseWindowMs: number;
   private readonly minScore: number;
   private readonly consensusVotes: number;
 
   private frames: InternalFrameRecord[] = [];
   private firstTimestampMs: number | null = null;
+  private emaOcrDurationMs: number | null = null;
 
   constructor(options: MultiFrameVoterOptions = {}) {
     this.quickMode = options.quickMode ?? true;
     this.fastCommitThreshold = options.fastCommitThreshold ?? 0.92;
     this.fastCommitMargin = options.fastCommitMargin ?? 0.12;
     this.maxFrames = Math.max(1, options.maxFrames ?? 3);
-    this.windowMs = Math.max(1, options.windowMs ?? 250);
+    this.baseWindowMs = Math.max(1, options.windowMs ?? 250);
+    this.windowMs = this.baseWindowMs;
     this.minScore = options.minScore ?? 0.78;
     this.consensusVotes = Math.max(1, Math.min(options.consensusVotes ?? 2, this.maxFrames));
+  }
+
+  /**
+   * Adapts the voting window from observed native OCR pass latency so slower
+   * devices (120–250 ms OCR) still receive >= 2 frames before timeout.
+   */
+  observeOcrDurationMs(durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    this.emaOcrDurationMs =
+      this.emaOcrDurationMs === null
+        ? durationMs
+        : this.emaOcrDurationMs * 0.7 + durationMs * 0.3;
+    this.windowMs = Math.max(
+      this.baseWindowMs,
+      Math.min(900, Math.round(this.emaOcrDurationMs * 2.4)),
+    );
+  }
+
+  /** Current effective voting window in milliseconds. */
+  get effectiveWindowMs(): number {
+    return this.windowMs;
   }
 
   /** Resets voter state for the next card scan. */
@@ -527,12 +551,18 @@ export class MultiFrameVoter {
       };
     }
 
-    // Window expired or maxFrames reached -> finalize decision
+    // Window expired or maxFrames reached -> finalize decision.
+    // Safety guard: never commit on a single low-confidence (< 0.92) vote after timeout!
     const hitMaxFrames = framesSeen >= this.maxFrames;
     const hitTimeout = elapsedMs >= this.windowMs;
 
     if (hitMaxFrames || hitTimeout) {
-      if (!tally) {
+      const hasSufficientEvidence =
+        tally !== null &&
+        (tally.voteCount >= this.consensusVotes ||
+          tally.avgConfidence >= this.fastCommitThreshold);
+
+      if (!tally || !hasSufficientEvidence) {
         return {
           status: 'rejected',
           reason: 'no_match',
