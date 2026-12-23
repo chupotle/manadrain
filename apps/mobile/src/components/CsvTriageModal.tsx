@@ -1286,13 +1286,11 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: radius.pill,
     backgroundColor: colors.pillCyanBg,
-    borderWidth: 1,
-    borderColor: colors.pillCyan,
   },
   detectedBadgeText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#67E8F9',
+    color: colors.pillCyan,
   },
   chipRow: {
     flexDirection: 'row',
@@ -1305,16 +1303,16 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.sm,
     borderRadius: radius.md,
     backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
   },
   modeChipSelected: {
     backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
+    borderColor: 'transparent',
   },
   modeChipText: {
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textSecondary,
   },
   modeChipTextSelected: {
@@ -1333,7 +1331,7 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.sm,
     borderRadius: radius.pill,
     backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
   },
   runActions: {
@@ -1346,11 +1344,11 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     backgroundColor: colors.accent,
     paddingVertical: spacing.md,
-    borderRadius: radius.lg,
+    borderRadius: radius.pill,
   },
   primaryCtaText: {
     fontSize: 15,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textInverse,
   },
   secondaryCta: {
@@ -1358,15 +1356,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.surface,
+    backgroundColor: colors.accentMuted,
     paddingVertical: spacing.md - 2,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.accent,
+    borderRadius: radius.pill,
   },
   secondaryCtaText: {
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.accent,
   },
   pressed: {
@@ -1379,9 +1375,7 @@ const styles = StyleSheet.create({
   },
   errorBanner: {
     backgroundColor: colors.pillGoldBg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.warning,
+    borderRadius: 16,
     padding: spacing.md,
     gap: spacing.sm,
   },
@@ -1399,8 +1393,8 @@ const styles = StyleSheet.create({
   },
   errorBannerTitle: {
     fontSize: 13,
-    fontWeight: '700',
-    color: '#FDE68A',
+    fontWeight: '600',
+    color: colors.pillGold,
   },
   errorBannerActions: {
     flexDirection: 'row',
@@ -1593,8 +1587,8 @@ const styles = StyleSheet.create({
   },
   commanderGroupTitle: {
     fontSize: 14,
-    fontWeight: '700',
-    color: '#67E8F9',
+    fontWeight: '600',
+    color: colors.pillCyan,
     flexShrink: 1,
   },
   commanderGroupMeta: {

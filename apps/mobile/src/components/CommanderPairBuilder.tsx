@@ -522,7 +522,7 @@ export function CommanderPairBuilder({
 
           {alreadyWatchlisted ? (
             <View style={styles.watchlistedBadge}>
-              <Ionicons name="checkmark-done" size={12} color="#86EFAC" />
+              <Ionicons name="checkmark-done" size={12} color={colors.pillGreen} />
               <Text style={styles.watchlistedBadgeText}>In Watchlist</Text>
             </View>
           ) : (
@@ -884,7 +884,7 @@ export function CommanderPairBuilder({
                 </Text>
                 {stagedPairPreview.inWatchlist ? (
                   <View style={styles.watchlistedBadge}>
-                    <Ionicons name="checkmark-done" size={12} color="#86EFAC" />
+                    <Ionicons name="checkmark-done" size={12} color={colors.pillGreen} />
                     <Text style={styles.watchlistedBadgeText}>In Watchlist</Text>
                   </View>
                 ) : stagedPairPreview.alreadyQueued ? (
@@ -1242,17 +1242,15 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
   },
   roleTag: {
-    paddingHorizontal: 6,
-    paddingVertical: 1,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
     borderRadius: radius.pill,
     backgroundColor: colors.pillCyanBg,
-    borderWidth: 1,
-    borderColor: colors.pillCyan,
   },
   roleTagText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#67E8F9',
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.pillCyan,
   },
   checkbox: {
     width: 22,
@@ -1276,13 +1274,11 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: radius.pill,
     backgroundColor: colors.pillGreenBg,
-    borderWidth: 1,
-    borderColor: colors.pillGreen,
   },
   watchlistedBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#86EFAC',
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.pillGreen,
   },
   queuedBadge: {
     flexDirection: 'row',
@@ -1292,12 +1288,10 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: radius.pill,
     backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
   },
   queuedBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '600',
     color: colors.accent,
   },
   emptyWrap: {
@@ -1311,29 +1305,25 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.accent,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentMuted,
   },
   manualBtnText: {
     fontSize: 13,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.accent,
   },
   footer: {
     padding: spacing.lg,
     backgroundColor: colors.surface,
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.border,
     gap: spacing.sm,
   },
   previewCard: {
     padding: spacing.sm,
     borderRadius: radius.md,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
+    backgroundColor: colors.surfaceElevated,
     gap: 4,
   },
   previewTop: {
@@ -1344,7 +1334,7 @@ const styles = StyleSheet.create({
   previewName: {
     flex: 1,
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textPrimary,
   },
   pairShortcutBtn: {
@@ -1352,16 +1342,14 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: radius.pill,
     backgroundColor: colors.pillCyanBg,
-    borderWidth: 1,
-    borderColor: colors.pillCyan,
   },
   pairShortcutText: {
     fontSize: 11,
-    fontWeight: '700',
-    color: '#67E8F9',
+    fontWeight: '600',
+    color: colors.pillCyan,
   },
   previewSlug: {
-    fontWeight: '600',
+    fontWeight: '500',
     fontVariant: ['tabular-nums'],
     fontSize: 11,
     color: colors.textMuted,
@@ -1373,7 +1361,7 @@ const styles = StyleSheet.create({
   },
   variantLabel: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '500',
     color: colors.textSecondary,
     marginRight: spacing.xs,
   },
@@ -1382,35 +1370,34 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: radius.sm,
     backgroundColor: colors.bg,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
   },
   variantChipActive: {
     backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
+    borderColor: 'transparent',
   },
   variantChipText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '500',
     color: colors.textSecondary,
   },
   variantChipTextActive: {
     color: colors.accent,
+    fontWeight: '600',
   },
   errorBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
     padding: spacing.sm,
-    borderRadius: radius.sm,
+    borderRadius: radius.md,
     backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
   },
   errorText: {
     flex: 1,
     fontSize: 12,
-    color: '#FCA5A5',
+    color: colors.danger,
   },
   footerActionsRow: {
     flexDirection: 'row',

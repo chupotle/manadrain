@@ -18,6 +18,8 @@ import {
   type ViewStyle,
 } from 'react-native';
 
+import { useTheme } from '../theme';
+
 const SPLASH_EMBLEM_SOURCE: ImageSourcePropType = require('../../assets/splash-icon.png');
 const FRAMED_ICON_SOURCE: ImageSourcePropType = require('../../assets/icon.png');
 
@@ -41,6 +43,7 @@ export function ManaDrainIcon({
   style,
   accessibilityLabel,
 }: ManaDrainIconProps) {
+  const { scheme } = useTheme();
   const pulse = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
@@ -102,6 +105,8 @@ export function ManaDrainIcon({
           styles.framed,
           {
             borderRadius: frameRadius,
+            backgroundColor: scheme.surfaceContainerHigh,
+            borderColor: scheme.outlineVariant,
           },
         ],
         animated && {
@@ -136,9 +141,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   framed: {
-    backgroundColor: '#0B1324',
-    borderWidth: 1,
-    borderColor: 'rgba(56, 189, 248, 0.28)',
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   unframedCrop: {

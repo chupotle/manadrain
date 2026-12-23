@@ -20,7 +20,7 @@ import type {
 } from '@manadrain/core';
 import React from 'react';
 import { StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
-import { badgeToneColors, bucketTheme, colors, radius, spacing } from '../theme';
+import { useTheme } from '../theme';
 
 // ---------------------------------------------------------------------------
 // Shared Formatting Helpers
@@ -149,13 +149,14 @@ export function SignalPill({
   bold = true,
   style,
 }: SignalPillProps) {
-  const palette = badgeToneColors[tone];
+  const { scheme } = useTheme();
+  const palette = scheme.badgeTones[tone];
   return (
     <View
       style={[
         styles.pill,
         compact && styles.pillCompact,
-        { backgroundColor: palette.bg, borderColor: palette.border },
+        { backgroundColor: palette.bg },
         style,
       ]}
     >
@@ -370,14 +371,15 @@ export interface BucketBadgeProps {
 }
 
 export function BucketBadge({ bucket, label, compact = false, style }: BucketBadgeProps) {
-  const themeEntry = bucketTheme[bucket];
+  const { scheme } = useTheme();
+  const themeEntry = scheme.buckets[bucket];
   const displayLabel = label ?? BUCKET_PILL_LABELS[bucket];
   return (
     <View
       style={[
         styles.bucketBadge,
         compact && styles.bucketBadgeCompact,
-        { backgroundColor: themeEntry.bg, borderColor: themeEntry.color },
+        { backgroundColor: themeEntry.bg },
         style,
       ]}
     >
@@ -477,15 +479,6 @@ export function FlagBadgeRow({ badges, compact = false, style }: FlagBadgeRowPro
 // 7. MTG Color Identity Pips (WUBRG + C)
 // ---------------------------------------------------------------------------
 
-const MANA_PIP_META: Record<string, { bg: string; text: string }> = {
-  W: { bg: colors.manaW, text: '#1C1917' },
-  U: { bg: colors.manaU, text: '#082F49' },
-  B: { bg: colors.manaB, text: '#1E1B4B' },
-  R: { bg: colors.manaR, text: '#450A0A' },
-  G: { bg: colors.manaG, text: '#052E16' },
-  C: { bg: colors.manaC, text: '#0F172A' },
-};
-
 const WUBRG_SEQUENCE = ['W', 'U', 'B', 'R', 'G'] as const;
 
 export interface ColorIdentityPipsProps {
@@ -499,11 +492,21 @@ export function ColorIdentityPips({
   size = 'sm',
   style,
 }: ColorIdentityPipsProps) {
+  const { scheme } = useTheme();
   const upper = colorIdentity.toUpperCase();
   const letters: string[] = WUBRG_SEQUENCE.filter((c) => upper.includes(c));
   if (letters.length === 0) {
     letters.push('C');
   }
+
+  const manaPipMeta: Record<string, { bg: string; text: string }> = {
+    W: { bg: scheme.mana.W, text: '#1C1917' },
+    U: { bg: scheme.mana.U, text: '#062E6F' },
+    B: { bg: scheme.mana.B, text: '#1E1B4B' },
+    R: { bg: scheme.mana.R, text: '#410E0B' },
+    G: { bg: scheme.mana.G, text: '#0A2E17' },
+    C: { bg: scheme.mana.C, text: '#191B1F' },
+  };
 
   const dim = size === 'sm' ? 16 : 20;
   const fontSize = size === 'sm' ? 10 : 11;
@@ -511,7 +514,7 @@ export function ColorIdentityPips({
   return (
     <View style={[styles.pipRow, style]}>
       {letters.map((letter) => {
-        const meta = MANA_PIP_META[letter] ?? MANA_PIP_META.C!;
+        const meta = manaPipMeta[letter] ?? manaPipMeta.C!;
         return (
           <View
             key={letter}
@@ -544,19 +547,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
-    gap: spacing.xs,
+    gap: 4,
   },
   wrapGroup: {
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
-    gap: spacing.xs,
+    gap: 4,
   },
   pill: {
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: radius.pill,
-    borderWidth: 1,
+    borderRadius: 999,
     alignSelf: 'flex-start',
   },
   pillCompact: {
@@ -565,20 +567,21 @@ const styles = StyleSheet.create({
   },
   pillText: {
     fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
     fontVariant: ['tabular-nums'],
-    letterSpacing: 0.15,
   },
   pillTextCompact: {
     fontSize: 11,
+    lineHeight: 15,
   },
   pillTextBold: {
-    fontWeight: '700',
+    fontWeight: '600',
   },
   bucketBadge: {
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: radius.sm,
-    borderWidth: 1,
+    borderRadius: 8,
     alignSelf: 'flex-start',
   },
   bucketBadgeCompact: {
@@ -587,11 +590,13 @@ const styles = StyleSheet.create({
   },
   bucketText: {
     fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.7,
+    lineHeight: 15,
+    fontWeight: '600',
+    letterSpacing: 0.3,
   },
   bucketTextCompact: {
     fontSize: 10,
+    lineHeight: 14,
   },
   pipRow: {
     flexDirection: 'row',
@@ -603,7 +608,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   manaPipText: {
-    fontWeight: '800',
+    fontWeight: '600',
     lineHeight: 13,
   },
 });

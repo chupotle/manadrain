@@ -239,6 +239,7 @@ export function QuickActionPill({
         <View style={styles.modalBackdrop}>
           <Pressable style={styles.backdropDismiss} onPress={closePicker} />
           <View style={styles.sheet}>
+            <View style={styles.dragHandle} />
             <View style={styles.sheetHeader}>
               <View style={{ flex: 1 }}>
                 <Text style={typography.heading} numberOfLines={1}>
@@ -331,18 +332,18 @@ const styles = StyleSheet.create({
   pill: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.overlayStrong,
+    backgroundColor: 'rgba(18, 19, 22, 0.86)',
     borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
     height: 50,
     width: '100%',
     overflow: 'hidden',
   },
   sep: {
-    width: 1,
-    height: 26,
-    backgroundColor: colors.border,
+    width: StyleSheet.hairlineWidth,
+    height: 24,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
   },
   btnPressed: {
     backgroundColor: colors.surfacePressed,
@@ -365,12 +366,12 @@ const styles = StyleSheet.create({
   },
   finishText: {
     fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 0.6,
+    fontWeight: '600',
+    letterSpacing: 0.2,
     color: colors.textPrimary,
   },
   finishTextFoil: {
-    color: '#FDE68A',
+    color: colors.pillGold,
   },
   qtyBtn: {
     flexShrink: 0,
@@ -385,7 +386,7 @@ const styles = StyleSheet.create({
   },
   plusText: {
     fontSize: 15,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.accent,
     fontVariant: ['tabular-nums'],
   },
@@ -402,7 +403,7 @@ const styles = StyleSheet.create({
   setCodeText: {
     flexShrink: 1,
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textPrimary,
     fontVariant: ['tabular-nums'],
   },
@@ -412,18 +413,16 @@ const styles = StyleSheet.create({
     borderRadius: radius.sm,
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
   },
   qtyChipText: {
     fontSize: 11,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.accent,
     fontVariant: ['tabular-nums'],
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.65)',
+    backgroundColor: 'rgba(12, 13, 16, 0.72)',
     justifyContent: 'flex-end',
   },
   backdropDismiss: {
@@ -431,18 +430,25 @@ const styles = StyleSheet.create({
   },
   sheet: {
     backgroundColor: colors.surface,
-    borderTopLeftRadius: radius.lg,
-    borderTopRightRadius: radius.lg,
-    borderTopWidth: 1,
-    borderColor: colors.border,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     maxHeight: '75%',
+  },
+  dragHandle: {
+    alignSelf: 'center',
+    width: 32,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.borderStrong,
+    marginTop: 12,
+    marginBottom: 4,
   },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.borderSubtle,
     gap: spacing.sm,
   },
@@ -455,28 +461,26 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.borderSubtle,
   },
   langChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
     borderRadius: radius.pill,
     backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
   },
   langChipActive: {
     backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
   },
   langChipText: {
-    fontSize: 11,
-    fontWeight: '700',
+    fontSize: 12,
+    fontWeight: '500',
     color: colors.textSecondary,
   },
   langChipTextActive: {
     color: colors.accent,
+    fontWeight: '600',
   },
   printingList: {
     padding: spacing.md,
@@ -488,14 +492,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
     borderRadius: radius.md,
     padding: spacing.md,
     gap: spacing.md,
   },
   printingRowSelected: {
-    borderColor: colors.accent,
     backgroundColor: colors.accentMuted,
   },
   printingMain: {
@@ -509,7 +510,7 @@ const styles = StyleSheet.create({
   },
   printingSetCode: {
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textPrimary,
     fontVariant: ['tabular-nums'],
   },
@@ -522,10 +523,9 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
   },
   printingFinishes: {
-    fontSize: 10,
-    fontWeight: '700',
+    fontSize: 11,
+    fontWeight: '500',
     color: colors.textMuted,
-    letterSpacing: 0.5,
   },
   printingRight: {
     alignItems: 'flex-end',
@@ -533,7 +533,7 @@ const styles = StyleSheet.create({
   },
   printingPrice: {
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textPrimary,
     fontVariant: ['tabular-nums'],
   },

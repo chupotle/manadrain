@@ -1,10 +1,11 @@
 /**
  * SearchScreen — Instant `<16 ms` Offline Typeahead Card Lookup (Section 6.2).
  *
- * Debounce-free synchronous FTS5 prefix search via `CatalogQueries.searchCardsTypeahead`,
- * showing live marketplace price, Global EDHREC rank/playrate %, instant RAM Watchlist
- * Commander hit pills (`WatchlistRamCache`), and batched local ownership counts on every row.
- * Tapping any card opens `CardDetailSheet`.
+ * Google Material Design 3 layout:
+ * - 52dp full-pill SearchBar (`surfaceContainerHigh`, zero harsh border)
+ * - Quiet single-line catalog/mode caption below
+ * - Flat hairline-divided card rows with right-aligned tabular-nums price and
+ *   at most 2 borderless tonal chips per row
  */
 
 import { Ionicons } from '@expo/vector-icons';
@@ -33,13 +34,12 @@ import {
 } from '../../src/components/CatalogSyncBanner';
 import { ManaDrainIcon } from '../../src/components/ManaDrainIcon';
 import {
-  ColorIdentityPips,
   CommanderHitPills,
   EdhrecPill,
   OwnershipPill,
   PROVIDER_DISPLAY_NAMES,
   PROVIDER_SHORT_LABELS,
-  PricePill,
+  formatPriceCents,
 } from '../../src/components/SignalBadges';
 import type { CardSearchResult } from '../../src/db/catalogQueries';
 import type { OwnershipSummary } from '../../src/db/userRepository';
@@ -50,7 +50,7 @@ import {
   useSettingsStore,
 } from '../../src/store/settingsStore';
 import { useWatchlistStore } from '../../src/store/watchlistStore';
-import { colors, radius, spacing, typography } from '../../src/theme';
+import { useTheme } from '../../src/theme';
 
 const QUICK_SEARCH_SAMPLES = [
   'Sol Ring',
@@ -120,6 +120,8 @@ function liveCardToSearchResult(
 }
 
 export default function SearchScreen() {
+  const { scheme, tokens } = useTheme();
+
   const lookupMode = useSettingsStore((s) => s.lookupMode);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
@@ -201,7 +203,6 @@ export default function SearchScreen() {
       return { rows: [], elapsedMs: null };
     }
 
-    // Depend on ramStats & entriesByContainer so badges update immediately
     void ramStats;
     void entriesByContainer;
 
@@ -267,14 +268,53 @@ export default function SearchScreen() {
     entriesByContainer,
   ]);
 
+  const captionParts: string[] = [];
+  if (useLive) {
+    captionParts.push(lookupMode === 'live' ? 'Live Scryfall' : 'Live fallback');
+  } else if (catalogAttached) {
+    captionParts.push(`Catalog v${catalogVersion}`);
+  }
+  captionParts.push(PROVIDER_SHORT_LABELS[pricingProvider]);
+  if (ramStats.activeCommanderCount > 0) {
+    captionParts.push(
+      `${ramStats.activeCommanderCount} ${
+        ramStats.activeCommanderCount === 1 ? 'commander' : 'commanders'
+      } watched`,
+    );
+  }
+  const leftCaption = captionParts.join(' · ');
+
   const renderCardRow = ({ item }: { item: EnrichedSearchRow }) => {
     const { result, commanderHits, ownership, liveCard } = item;
     const { card } = result;
     const displayPriceCents = result.canonicalCents ?? result.minCents;
+    const hasPrice =
+      displayPriceCents !== null &&
+      displayPriceCents !== undefined &&
+      Number.isFinite(displayPriceCents);
+
+    const priceColor = !hasPrice
+      ? scheme.onSurfaceVariant
+      : displayPriceCents! >= 500
+        ? scheme.signals.gold.fg
+        : displayPriceCents! >= 100
+          ? scheme.signals.green.fg
+          : scheme.onSurface;
+
+    // Max 2 borderless tonal chips per row: prioritize commander hit, then EDHREC / ownership
+    const hasCmdrHit = commanderHits.length > 0;
+    const hasOwnership = ownership.ownedQty > 0 || ownership.wishlistQty > 0;
 
     return (
       <Pressable
-        style={({ pressed }) => [styles.cardRow, pressed && styles.cardRowPressed]}
+        android_ripple={{ color: scheme.ripple }}
+        style={({ pressed }) => [
+          styles.cardRow,
+          {
+            borderBottomColor: scheme.outlineVariant,
+            backgroundColor: pressed ? scheme.surfaceContainerLow : 'transparent',
+          },
+        ]}
         onPress={() => {
           setSelectedLiveCard(liveCard ?? null);
           setSelectedOracleId(card.oracleId);
@@ -283,29 +323,70 @@ export default function SearchScreen() {
         {result.canonicalImageSmall ? (
           <Image
             source={{ uri: result.canonicalImageSmall }}
-            style={styles.thumb}
+            style={[
+              styles.thumb,
+              { backgroundColor: scheme.surfaceContainerHigh },
+            ]}
             resizeMode="cover"
           />
         ) : (
-          <View style={styles.thumbPlaceholder}>
-            <Ionicons name="albums-outline" size={18} color={colors.textMuted} />
+          <View
+            style={[
+              styles.thumbPlaceholder,
+              { backgroundColor: scheme.surfaceContainerHigh },
+            ]}
+          >
+            <Ionicons
+              name="albums-outline"
+              size={18}
+              color={scheme.onSurfaceVariant}
+            />
           </View>
         )}
 
         <View style={styles.rowBody}>
           <View style={styles.rowTopLine}>
-            <Text style={styles.cardName} numberOfLines={1}>
+            <Text
+              style={[
+                tokens.typeScale.titleMedium,
+                styles.cardName,
+                { color: scheme.onSurface },
+              ]}
+              numberOfLines={1}
+            >
               {card.name}
             </Text>
-            <ColorIdentityPips colorIdentity={card.colorIdentity} size="sm" />
+            <Text
+              style={[
+                tokens.typeScale.titleSmall,
+                tokens.tabularNums,
+                { color: priceColor },
+              ]}
+              numberOfLines={1}
+            >
+              {formatPriceCents(displayPriceCents, result.priceCurrency)}
+            </Text>
           </View>
 
           <View style={styles.rowSubLine}>
-            <Text style={styles.typeLine} numberOfLines={1}>
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                styles.typeLine,
+                { color: scheme.onSurfaceVariant },
+              ]}
+              numberOfLines={1}
+            >
               {card.typeLine}
             </Text>
             {result.canonicalSetCode ? (
-              <Text style={styles.setRef}>
+              <Text
+                style={[
+                  tokens.typeScale.labelSmall,
+                  tokens.tabularNums,
+                  { color: scheme.onSurfaceVariant },
+                ]}
+              >
                 {result.canonicalSetCode.toUpperCase()}
                 {result.canonicalCollectorNumber
                   ? ` #${result.canonicalCollectorNumber}`
@@ -314,48 +395,74 @@ export default function SearchScreen() {
             ) : null}
           </View>
 
-          <View style={styles.badgeWrap}>
-            <PricePill
-              cents={displayPriceCents}
-              currency={result.priceCurrency}
-              provider={pricingProvider}
-              compact
-            />
-            <EdhrecPill
-              rank={card.edhrecRank}
-              playratePct={card.globalPlayratePct}
-              compact
-            />
-            <CommanderHitPills hits={commanderHits} maxVisible={1} compact />
-            <OwnershipPill
-              ownedQty={ownership.ownedQty}
-              wishlistQty={ownership.wishlistQty}
-              compact
-            />
-          </View>
+          {(hasCmdrHit || card.edhrecRank != null || hasOwnership) ? (
+            <View style={styles.chipRow}>
+              {hasCmdrHit ? (
+                <CommanderHitPills hits={commanderHits} maxVisible={1} compact />
+              ) : (
+                <EdhrecPill
+                  rank={card.edhrecRank}
+                  playratePct={card.globalPlayratePct}
+                  compact
+                />
+              )}
+              {hasOwnership ? (
+                <OwnershipPill
+                  ownedQty={ownership.ownedQty}
+                  wishlistQty={ownership.wishlistQty}
+                  compact
+                />
+              ) : hasCmdrHit && card.edhrecRank != null ? (
+                <EdhrecPill
+                  rank={card.edhrecRank}
+                  playratePct={card.globalPlayratePct}
+                  compact
+                />
+              ) : null}
+            </View>
+          ) : null}
         </View>
       </Pressable>
     );
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { backgroundColor: scheme.surface }]}>
       {/* Catalog Readiness Banner (only in Offline mode while snapshot is not yet loaded) */}
       {lookupMode === 'offline' && !catalogAttached ? (
-        <View style={styles.readinessBanner}>
+        <View
+          style={[
+            styles.readinessBanner,
+            { backgroundColor: scheme.signals.gold.bg },
+          ]}
+        >
           <View style={styles.readinessLeft}>
             {isCatalogSyncing ? (
-              <ManaDrainIcon size={32} animated />
+              <ManaDrainIcon size={28} animated />
             ) : (
-              <Ionicons name="cloud-offline-outline" size={20} color={colors.warning} />
+              <Ionicons
+                name="cloud-offline-outline"
+                size={20}
+                color={scheme.signals.gold.fg}
+              />
             )}
             <View style={styles.readinessTextWrap}>
-              <Text style={styles.readinessTitle}>
+              <Text
+                style={[
+                  tokens.typeScale.labelLarge,
+                  { color: scheme.signals.gold.fg },
+                ]}
+              >
                 {isCatalogSyncing
-                  ? 'Downloading Offline Catalog · Live Fallback Active'
-                  : 'Using Live Scryfall Fallback'}
+                  ? 'Downloading offline catalog'
+                  : 'Using live Scryfall fallback'}
               </Text>
-              <Text style={styles.readinessDesc}>
+              <Text
+                style={[
+                  tokens.typeScale.bodySmall,
+                  { color: scheme.onSurfaceVariant },
+                ]}
+              >
                 {isCatalogSyncing
                   ? formatCatalogSyncStatusText(
                       catalogSyncStage,
@@ -363,136 +470,185 @@ export default function SearchScreen() {
                       catalogTotalBytes,
                       catalogDownloadProgress,
                     )
-                  : 'Search works immediately via Scryfall. Download catalog for <1 ms offline search & 4 stores.'}
+                  : 'Download catalog for <1 ms offline search & 4 stores.'}
               </Text>
             </View>
           </View>
           <Pressable
+            android_ripple={{ color: scheme.ripple }}
             style={({ pressed }) => [
               styles.readinessBtn,
-              isCatalogSyncing && styles.btnDisabled,
-              pressed && !isCatalogSyncing && styles.btnPressed,
+              {
+                backgroundColor: scheme.primary,
+                opacity: isCatalogSyncing ? 0.55 : pressed ? 0.85 : 1,
+              },
             ]}
             disabled={isCatalogSyncing}
             onPress={() => {
-              void syncCatalog(resolveCatalogManifestUrl(), { force: true, manual: true });
+              void syncCatalog(resolveCatalogManifestUrl(), {
+                force: true,
+                manual: true,
+              });
             }}
           >
-            <Text style={styles.readinessBtnText}>
+            <Text
+              style={[
+                tokens.typeScale.labelMedium,
+                { color: scheme.onPrimary, fontWeight: '600' },
+              ]}
+            >
               {isCatalogSyncing ? 'Syncing…' : 'Download'}
             </Text>
           </Pressable>
         </View>
       ) : null}
 
-      {/* Search Input */}
-      <View style={styles.searchBarContainer}>
-        <View style={styles.searchInputBox}>
-          <Ionicons name="search" size={18} color={colors.accent} />
+      {/* Google Material 3 52dp Full-Pill SearchBar */}
+      <View style={styles.searchHeader}>
+        <View
+          style={[
+            styles.searchPill,
+            { backgroundColor: scheme.surfaceContainerHigh },
+          ]}
+        >
+          <Ionicons
+            name="search"
+            size={20}
+            color={scheme.onSurfaceVariant}
+          />
           <TextInput
-            style={styles.searchInput}
+            style={[
+              tokens.typeScale.bodyLarge,
+              styles.searchInput,
+              { color: scheme.onSurface },
+            ]}
             value={query}
             onChangeText={setQuery}
             placeholder={
               useLive
-                ? 'Live Scryfall search (e.g. Rhystic Study, Sol Ring)...'
-                : 'Instant offline search (e.g. Rhystic Study, Lim-Dûl)...'
+                ? 'Search Scryfall cards…'
+                : 'Search cards offline…'
             }
-            placeholderTextColor={colors.textMuted}
+            placeholderTextColor={scheme.onSurfaceVariant}
             autoCorrect={false}
             autoCapitalize="none"
             returnKeyType="search"
             clearButtonMode="while-editing"
           />
           {liveLoading ? (
-            <ActivityIndicator size="small" color={colors.pillCyan} />
+            <ActivityIndicator size="small" color={scheme.primary} />
           ) : query.length > 0 ? (
             <Pressable
               onPress={() => setQuery('')}
-              hitSlop={8}
+              hitSlop={10}
               accessibilityLabel="Clear search query"
+              style={styles.clearBtn}
             >
-              <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+              <Ionicons
+                name="close-circle"
+                size={20}
+                color={scheme.onSurfaceVariant}
+              />
             </Pressable>
           ) : null}
         </View>
 
-        {/* Status strip: Live/Offline mode + Marketplace + RAM Watchlist + Query Latency */}
-        <View style={styles.metaStrip}>
-          <View style={styles.metaLeft}>
-            {useLive ? (
-              <Text style={styles.liveBadge}>
-                {lookupMode === 'live' ? 'Live' : 'Live Fallback'}
-              </Text>
-            ) : null}
-            <Text style={styles.metaChip}>
-              {PROVIDER_SHORT_LABELS[pricingProvider]}
-            </Text>
-            <Text style={styles.metaText}>
-              {ramStats.activeCommanderCount > 0
-                ? `${ramStats.activeCommanderCount} cmdr${
-                    ramStats.activeCommanderCount === 1 ? '' : 's'
-                  } in RAM`
-                : 'No active watchlist'}
-            </Text>
-          </View>
+        {/* Quiet single-line catalog & latency caption */}
+        <View style={styles.captionRow}>
+          <Text
+            style={[
+              tokens.typeScale.bodySmall,
+              { color: scheme.onSurfaceVariant },
+            ]}
+            numberOfLines={1}
+          >
+            {leftCaption}
+          </Text>
 
           {liveLoading ? (
-            <Text style={styles.liveLatencyText}>Searching Scryfall…</Text>
+            <Text
+              style={[
+                tokens.typeScale.labelSmall,
+                { color: scheme.primary },
+              ]}
+            >
+              Searching…
+            </Text>
           ) : elapsedMs !== null ? (
-            <Text style={useLive ? styles.liveLatencyText : styles.latencyText}>
+            <Text
+              style={[
+                tokens.typeScale.labelSmall,
+                tokens.tabularNums,
+                {
+                  color: useLive
+                    ? scheme.signals.commander.fg
+                    : scheme.signals.green.fg,
+                },
+              ]}
+            >
               {rows.length} {rows.length === 1 ? 'card' : 'cards'} ·{' '}
               {useLive ? `${Math.round(elapsedMs)} ms` : `${elapsedMs.toFixed(1)} ms`}
             </Text>
-          ) : catalogAttached && !useLive ? (
-            <Text style={styles.metaText}>Catalog v{catalogVersion}</Text>
           ) : null}
         </View>
       </View>
 
-      {/* Results List or Idle Prompt */}
+      {/* Results List or Calm Idle State */}
       {query.trim().length === 0 ? (
         <View style={styles.idleContainer}>
-          <View style={styles.brandHero}>
-            <ManaDrainIcon size={44} framed accessibilityLabel="ManaDrain" />
-            <View style={styles.brandTextWrap}>
-              <Text style={styles.brandTitle}>ManaDrain</Text>
-              <View style={styles.brandModeRow}>
-                <Ionicons
-                  name={useLive ? 'globe-outline' : 'flash-outline'}
-                  size={13}
-                  color={useLive ? colors.pillCyan : colors.accent}
-                />
-                <Text
-                  style={[
-                    styles.brandModeText,
-                    { color: useLive ? colors.pillCyan : colors.accent },
-                  ]}
-                >
-                  {useLive ? 'Live Scryfall Lookup' : 'Zero-Network Instant Lookup'}
-                </Text>
-              </View>
-            </View>
-          </View>
-          <Text style={styles.idleSubtitle}>
+          <ManaDrainIcon size={56} framed accessibilityLabel="ManaDrain" />
+          <Text
+            style={[
+              tokens.typeScale.titleLarge,
+              { color: scheme.onSurface, marginTop: tokens.space.xs },
+            ]}
+          >
+            ManaDrain
+          </Text>
+          <Text
+            style={[
+              tokens.typeScale.bodyMedium,
+              styles.idleSubtitle,
+              { color: scheme.onSurfaceVariant },
+            ]}
+          >
             {useLive
-              ? 'Type any card name for live Scryfall search enriched with local Watchlist commander synergy and your collection counts.'
-              : `Type any card name for synchronous local FTS5 search with ${PROVIDER_DISPLAY_NAMES[pricingProvider]} prices, global EDHREC stats, and live Watchlist synergy badges.`}
+              ? 'Live Scryfall lookup enriched with local Watchlist commander synergy and collection counts.'
+              : `Instant offline lookup with ${PROVIDER_DISPLAY_NAMES[pricingProvider]} prices, EDHREC ranks, and Watchlist synergy.`}
           </Text>
 
           <View style={styles.samplesWrap}>
-            <Text style={styles.samplesHeading}>Quick Lookup</Text>
+            <Text
+              style={[
+                tokens.typeScale.labelMedium,
+                { color: scheme.onSurfaceVariant },
+              ]}
+            >
+              Try searching
+            </Text>
             <View style={styles.sampleChips}>
               {QUICK_SEARCH_SAMPLES.map((sample) => (
                 <Pressable
                   key={sample}
+                  android_ripple={{ color: scheme.ripple }}
                   style={({ pressed }) => [
                     styles.sampleChip,
-                    pressed && styles.btnPressed,
+                    {
+                      backgroundColor: pressed
+                        ? scheme.surfaceContainerHighest
+                        : scheme.surfaceContainerHigh,
+                    },
                   ]}
                   onPress={() => setQuery(sample)}
                 >
-                  <Text style={styles.sampleChipText}>{sample}</Text>
+                  <Text
+                    style={[
+                      tokens.typeScale.labelMedium,
+                      { color: scheme.onSurface },
+                    ]}
+                  >
+                    {sample}
+                  </Text>
                 </Pressable>
               ))}
             </View>
@@ -510,24 +666,61 @@ export default function SearchScreen() {
             <View style={styles.emptyResults}>
               {liveLoading ? (
                 <>
-                  <ActivityIndicator size="small" color={colors.pillCyan} />
-                  <Text style={typography.caption}>
-                    Searching Scryfall for "{query.trim()}"...
+                  <ActivityIndicator size="small" color={scheme.primary} />
+                  <Text
+                    style={[
+                      tokens.typeScale.bodySmall,
+                      { color: scheme.onSurfaceVariant },
+                    ]}
+                  >
+                    Searching Scryfall for "{query.trim()}"…
                   </Text>
                 </>
               ) : liveError ? (
                 <>
-                  <Ionicons name="warning-outline" size={28} color={colors.danger} />
-                  <Text style={typography.body}>Live Scryfall lookup failed</Text>
-                  <Text style={typography.caption}>{liveError}</Text>
+                  <Ionicons
+                    name="warning-outline"
+                    size={28}
+                    color={scheme.error}
+                  />
+                  <Text
+                    style={[
+                      tokens.typeScale.titleSmall,
+                      { color: scheme.onSurface },
+                    ]}
+                  >
+                    Live Scryfall lookup failed
+                  </Text>
+                  <Text
+                    style={[
+                      tokens.typeScale.bodySmall,
+                      { color: scheme.onSurfaceVariant, textAlign: 'center' },
+                    ]}
+                  >
+                    {liveError}
+                  </Text>
                 </>
               ) : (
                 <>
-                  <Ionicons name="search-outline" size={28} color={colors.textMuted} />
-                  <Text style={typography.body}>
+                  <Ionicons
+                    name="search-outline"
+                    size={28}
+                    color={scheme.onSurfaceVariant}
+                  />
+                  <Text
+                    style={[
+                      tokens.typeScale.titleSmall,
+                      { color: scheme.onSurface },
+                    ]}
+                  >
                     No cards matching "{query.trim()}"
                   </Text>
-                  <Text style={typography.caption}>
+                  <Text
+                    style={[
+                      tokens.typeScale.bodySmall,
+                      { color: scheme.onSurfaceVariant },
+                    ]}
+                  >
                     Try searching by front-face name or partial words.
                   </Text>
                 </>
@@ -554,275 +747,153 @@ export default function SearchScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.bg,
   },
   readinessBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: spacing.sm,
-    marginHorizontal: spacing.lg,
-    marginTop: spacing.md,
-    padding: spacing.md,
-    borderRadius: radius.md,
-    backgroundColor: colors.pillGoldBg,
-    borderWidth: 1,
-    borderColor: colors.warning,
+    gap: 12,
+    marginHorizontal: 16,
+    marginTop: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 16,
   },
   readinessLeft: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
+    gap: 10,
   },
   readinessTextWrap: {
     flex: 1,
     gap: 2,
   },
-  readinessTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#FDE68A',
-  },
-  readinessDesc: {
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
   readinessBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 7,
-    borderRadius: radius.sm,
-    backgroundColor: colors.warning,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    minHeight: 36,
+    justifyContent: 'center',
   },
-  readinessBtnText: {
-    fontSize: 12,
-    fontWeight: '800',
-    color: colors.textInverse,
+  searchHeader: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 10,
+    gap: 8,
   },
-  searchBarContainer: {
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.md,
-    paddingBottom: spacing.sm,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    gap: spacing.xs,
-  },
-  searchInputBox: {
+  searchPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
-    height: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.md,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
+    gap: 12,
+    height: 52,
+    paddingHorizontal: 18,
+    borderRadius: 999,
   },
   searchInput: {
     flex: 1,
-    color: colors.textPrimary,
-    fontSize: 15,
     paddingVertical: 0,
   },
-  metaStrip: {
+  clearBtn: {
+    minWidth: 32,
+    minHeight: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  captionRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: 2,
-  },
-  metaLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  metaChip: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: colors.accent,
-    backgroundColor: colors.accentMuted,
     paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    overflow: 'hidden',
-  },
-  liveBadge: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: colors.pillCyan,
-    backgroundColor: colors.pillCyanBg,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    overflow: 'hidden',
-  },
-  metaText: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  latencyText: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.pillGreen,
-  },
-  liveLatencyText: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.pillCyan,
+    gap: 8,
   },
   listContent: {
-    padding: spacing.md,
-    gap: spacing.sm,
-    paddingBottom: spacing.xxl,
+    paddingBottom: 32,
   },
   cardRow: {
     flexDirection: 'row',
-    gap: spacing.md,
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  cardRowPressed: {
-    backgroundColor: colors.surfacePressed,
-    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   thumb: {
-    width: 46,
-    height: 64,
-    borderRadius: 5,
-    backgroundColor: colors.surfaceElevated,
+    width: 44,
+    height: 61,
+    borderRadius: 6,
   },
   thumbPlaceholder: {
-    width: 46,
-    height: 64,
-    borderRadius: 5,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
+    width: 44,
+    height: 61,
+    borderRadius: 6,
     alignItems: 'center',
     justifyContent: 'center',
   },
   rowBody: {
     flex: 1,
-    gap: 4,
+    gap: 3,
   },
   rowTopLine: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'baseline',
     justifyContent: 'space-between',
-    gap: spacing.sm,
+    gap: 12,
   },
   cardName: {
     flex: 1,
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
   },
   rowSubLine: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: spacing.sm,
+    gap: 8,
   },
   typeLine: {
     flex: 1,
-    fontSize: 12,
-    color: colors.textSecondary,
   },
-  setRef: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  badgeWrap: {
+  chipRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 5,
-    paddingTop: 2,
+    gap: 6,
+    paddingTop: 4,
   },
   idleContainer: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: spacing.xl,
-    gap: spacing.sm,
-  },
-  brandHero: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    marginBottom: spacing.xs,
-  },
-  brandTextWrap: {
-    gap: 2,
-  },
-  brandTitle: {
-    fontSize: 20,
-    fontWeight: '800',
-    letterSpacing: 0.2,
-    color: colors.textPrimary,
-  },
-  brandModeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  brandModeText: {
-    fontSize: 12,
-    fontWeight: '600',
+    paddingHorizontal: 28,
+    gap: 8,
   },
   idleSubtitle: {
-    ...typography.caption,
     textAlign: 'center',
-    lineHeight: 19,
+    maxWidth: 320,
   },
   samplesWrap: {
-    marginTop: spacing.md,
+    marginTop: 16,
     alignItems: 'center',
-    gap: spacing.sm,
+    gap: 10,
     width: '100%',
-  },
-  samplesHeading: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.textMuted,
-    textTransform: 'uppercase',
-    letterSpacing: 0.6,
   },
   sampleChips: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'center',
-    gap: spacing.xs,
+    gap: 8,
   },
   sampleChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  sampleChipText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textPrimary,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    minHeight: 36,
+    justifyContent: 'center',
   },
   emptyResults: {
-    paddingVertical: spacing.xxl,
     alignItems: 'center',
-    gap: spacing.xs,
-  },
-  btnDisabled: {
-    opacity: 0.55,
-  },
-  btnPressed: {
-    opacity: 0.78,
+    justifyContent: 'center',
+    paddingVertical: 48,
+    paddingHorizontal: 24,
+    gap: 8,
   },
 });

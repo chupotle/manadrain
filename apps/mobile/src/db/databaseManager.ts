@@ -28,6 +28,7 @@ export const DEFAULT_USER_SETTINGS: Readonly<Record<string, string>> = {
   haptics_enabled: 'false',
   exclude_bulk_from_total: 'false',
   bulk_cutoff_cents: '100',
+  theme_mode: 'dark',
 };
 
 export type FileRemover = (filePath: string) => Promise<void> | void;

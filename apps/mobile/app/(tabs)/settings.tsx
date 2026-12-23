@@ -1,6 +1,12 @@
 /**
- * SettingsScreen — Marketplace Switcher, Active Flagging Preset Manager,
- * Scanner & Running-Total Controls, and Offline Catalog Snapshot Status.
+ * SettingsScreen — Appearance (Dark / Light / System / Material You),
+ * Lookup Mode, Marketplace Switcher, Active Flagging Preset Manager,
+ * Scanner & Running-Total Controls, Offline Catalog Snapshot Status,
+ * and Diagnostics & Crash Logs.
+ *
+ * Designed with classical Google Material Design 3 grouped preference lists:
+ * `surfaceContainerLow` rounded-16dp groups with `outlineVariant` inset
+ * dividers and `labelLarge` section headers in `primary`.
  */
 
 import { Ionicons } from '@expo/vector-icons';
@@ -35,7 +41,6 @@ import {
 } from '../../src/components/PresetRuleEditor';
 import {
   PROVIDER_DEFAULT_CURRENCY,
-  PROVIDER_SHORT_LABELS,
   formatPriceCents,
 } from '../../src/components/SignalBadges';
 import { CATALOG_ALIAS } from '../../src/db/databaseManager';
@@ -51,13 +56,23 @@ import {
   shouldUseLiveLookup,
   useSettingsStore,
 } from '../../src/store/settingsStore';
-import { colors, radius, spacing } from '../../src/theme';
+import { type ThemeMode, useTheme } from '../../src/theme';
+
+const APPEARANCE_OPTIONS: readonly {
+  mode: ThemeMode;
+  label: string;
+}[] = [
+  { mode: 'dark', label: 'Dark' },
+  { mode: 'light', label: 'Light' },
+  { mode: 'system', label: 'System' },
+  { mode: 'material_you', label: 'Material You' },
+];
 
 const LOOKUP_MODE_OPTIONS: readonly {
   mode: LookupMode;
   label: string;
 }[] = [
-  { mode: 'offline', label: 'Offline Catalog (Recommended)' },
+  { mode: 'offline', label: 'Offline Catalog' },
   { mode: 'live', label: 'Live Online' },
 ];
 
@@ -73,25 +88,25 @@ const MARKETPLACE_OPTIONS: readonly MarketplaceOption[] = [
     provider: 'tcgplayer',
     title: 'TCGplayer',
     currency: 'USD',
-    subtitle: 'Default · Retail Market',
+    subtitle: 'Default · Retail market pricing',
   },
   {
     provider: 'cardkingdom',
     title: 'Card Kingdom',
     currency: 'USD',
-    subtitle: 'Retail + Live Buylist Qty',
+    subtitle: 'Retail + live buylist qty',
   },
   {
     provider: 'cardmarket',
     title: 'Cardmarket',
     currency: 'EUR',
-    subtitle: 'European Trend Pricing',
+    subtitle: 'European trend pricing',
   },
   {
     provider: 'manapool',
     title: 'Mana Pool',
     currency: 'USD',
-    subtitle: 'Near-Live (Fee-Stripped)',
+    subtitle: 'Near-live fee-stripped',
   },
 ];
 
@@ -176,6 +191,9 @@ function formatIsoShort(iso: string | null | undefined): string {
 }
 
 export default function SettingsScreen() {
+  const { scheme, tokens, isDynamic, materialYouSupported } = useTheme();
+
+  const themeMode = useSettingsStore((s) => s.themeMode);
   const lookupMode = useSettingsStore((s) => s.lookupMode);
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const priceMetric = useSettingsStore((s) => s.priceMetric);
@@ -196,6 +214,7 @@ export default function SettingsScreen() {
   const skippedCatalogVersion = useSettingsStore((s) => s.skippedCatalogVersion);
   const lastCatalogSyncedAt = useSettingsStore((s) => s.lastCatalogSyncedAt);
 
+  const setThemeMode = useSettingsStore((s) => s.setThemeMode);
   const setLookupMode = useSettingsStore((s) => s.setLookupMode);
   const setPricingProvider = useSettingsStore((s) => s.setPricingProvider);
   const setPriceMetric = useSettingsStore((s) => s.setPriceMetric);
@@ -299,9 +318,15 @@ export default function SettingsScreen() {
       });
       const copied = await copyReportToClipboard(report.reportText);
       if (copied) {
-        showDiagnosticsFeedback('success', 'Copied! Full crash & diagnostics log is on your clipboard.');
+        showDiagnosticsFeedback(
+          'success',
+          'Copied! Full crash & diagnostics log is on your clipboard.',
+        );
       } else {
-        showDiagnosticsFeedback('warn', 'Clipboard unavailable on this device — use Share Report instead.');
+        showDiagnosticsFeedback(
+          'warn',
+          'Clipboard unavailable on this device — use Share Report instead.',
+        );
       }
     } catch {
       showDiagnosticsFeedback('warn', 'Failed to copy diagnostics report.');
@@ -348,7 +373,6 @@ export default function SettingsScreen() {
   };
 
   const catalogStats = useMemo<CatalogSnapshotStats | null>(() => {
-    // Re-read whenever catalog version or attach status changes
     void catalogVersion;
     void catalogAttached;
     void lastCatalogSyncedAt;
@@ -390,25 +414,49 @@ export default function SettingsScreen() {
     () => presets.find((p) => p.id === activePresetId) ?? presets[0] ?? null,
     [presets, activePresetId],
   );
-  const appVersion = Constants.expoConfig?.version ?? '0.2.3';
+  const appVersion = Constants.expoConfig?.version ?? '0.4.0';
+
+  const statusTone = isCatalogSyncing
+    ? { bg: scheme.primaryContainer, fg: scheme.onPrimaryContainer, label: 'Syncing' }
+    : catalogAttached
+      ? { bg: scheme.signals.green.bg, fg: scheme.signals.green.fg, label: `v${catalogVersion}` }
+      : { bg: scheme.signals.gold.bg, fg: scheme.signals.gold.fg, label: 'Live' };
 
   return (
     <ScrollView
-      style={styles.container}
+      style={[styles.container, { backgroundColor: scheme.surface }]}
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
-      {/* Brand / About Header Card */}
-      <View style={styles.aboutCard}>
+      {/* About Header */}
+      <View
+        style={[
+          styles.aboutCard,
+          { backgroundColor: scheme.surfaceContainer },
+        ]}
+      >
         <ManaDrainIcon size={44} framed accessibilityLabel="ManaDrain" />
         <View style={styles.aboutBody}>
           <View style={styles.aboutTitleRow}>
-            <Text style={styles.aboutTitle}>ManaDrain</Text>
-            <Text style={styles.aboutVersion}>v{appVersion}</Text>
+            <Text style={[tokens.typeScale.titleMedium, { color: scheme.onSurface }]}>
+              ManaDrain
+            </Text>
+            <Text
+              style={[
+                tokens.typeScale.labelMedium,
+                tokens.tabularNums,
+                { color: scheme.primary },
+              ]}
+            >
+              v{appVersion}
+            </Text>
           </View>
-          <Text style={styles.aboutSubtitle} numberOfLines={1}>
+          <Text
+            style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}
+            numberOfLines={1}
+          >
             {isCatalogSyncing
-              ? 'Syncing offline card catalog...'
+              ? 'Syncing offline card catalog…'
               : catalogAttached
                 ? `Offline catalog v${catalogVersion} · ${
                     catalogStats
@@ -418,695 +466,1096 @@ export default function SettingsScreen() {
                 : 'Offline catalog not downloaded · Live fallback'}
           </Text>
         </View>
+        <View style={[styles.tonalChip, { backgroundColor: statusTone.bg }]}>
+          <Text
+            style={[
+              tokens.typeScale.labelSmall,
+              tokens.tabularNums,
+              { color: statusTone.fg, fontWeight: '600' },
+            ]}
+          >
+            {statusTone.label}
+          </Text>
+        </View>
+      </View>
+
+      {/* Appearance (4-mode M3 Segmented Control: Dark | Light | System | Material You) */}
+      <View style={styles.sectionBlock}>
+        <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+          Appearance
+        </Text>
         <View
           style={[
-            styles.catalogBadge,
-            isCatalogSyncing
-              ? styles.catalogBadgeSyncing
-              : catalogAttached
-                ? styles.catalogBadgeReady
-                : styles.catalogBadgeMissing,
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
           ]}
         >
-          <Text
-            style={[
-              styles.catalogBadgeText,
-              {
-                color: isCatalogSyncing
-                  ? colors.accent
-                  : catalogAttached
-                    ? '#86EFAC'
-                    : '#FDE68A',
-              },
-            ]}
-          >
-            {isCatalogSyncing
-              ? 'SYNCING'
-              : catalogAttached
-                ? `v${catalogVersion}`
-                : 'LIVE'}
-          </Text>
+          <View style={styles.groupPadding}>
+            <View
+              style={[
+                styles.segmentedTrack,
+                { backgroundColor: scheme.surfaceContainerHigh },
+              ]}
+            >
+              {APPEARANCE_OPTIONS.map((opt) => {
+                const selected = opt.mode === themeMode;
+                return (
+                  <Pressable
+                    key={opt.mode}
+                    android_ripple={{ color: scheme.ripple }}
+                    style={[
+                      styles.segmentItem,
+                      selected && { backgroundColor: scheme.primaryContainer },
+                    ]}
+                    onPress={() => setThemeMode(opt.mode)}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        tokens.typeScale.labelSmall,
+                        {
+                          color: selected
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                          fontWeight: selected ? '600' : '500',
+                        },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                { color: scheme.onSurfaceVariant, marginTop: 8 },
+              ]}
+            >
+              {themeMode === 'material_you'
+                ? isDynamic
+                  ? 'Dynamic wallpaper palette active (Android 12+ Material You).'
+                  : materialYouSupported
+                    ? 'Follows your Android 12+ wallpaper palette.'
+                    : 'Android 12+ dynamic wallpaper colors — falling back to System Material theme on this device.'
+                : themeMode === 'system'
+                  ? 'Automatically matches your device dark or light theme.'
+                  : themeMode === 'light'
+                    ? 'Crisp paper Material Light surfaces.'
+                    : 'Neutral carbon Material Dark surfaces (default).'}
+            </Text>
+          </View>
         </View>
       </View>
 
-      {/* 0. Lookup Mode: Offline Catalog (Recommended) | Live Online */}
-      <View style={styles.sectionCard}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleRow}>
-            <Ionicons
-              name={usingLiveNow ? 'globe-outline' : 'flash-outline'}
-              size={18}
-              color={usingLiveNow ? colors.pillCyan : colors.accent}
-            />
-            <Text style={styles.sectionTitle}>Lookup Mode</Text>
-          </View>
-          <Text
-            style={[
-              styles.activeTag,
-              usingLiveNow && {
-                color: colors.pillCyan,
-                backgroundColor: colors.pillCyanBg,
-              },
-            ]}
-          >
-            {lookupMode === 'live'
-              ? 'LIVE ONLINE'
-              : catalogAttached
-                ? 'OFFLINE'
-                : 'LIVE FALLBACK'}
-          </Text>
-        </View>
-
-        <View style={styles.segmentedRow}>
-          {LOOKUP_MODE_OPTIONS.map((opt) => {
-            const selected = opt.mode === lookupMode;
-            return (
-              <Pressable
-                key={opt.mode}
-                style={[
-                  styles.segmentBtn,
-                  selected && styles.segmentBtnSelected,
-                ]}
-                onPress={() => handleSelectLookupMode(opt.mode)}
-              >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    selected && styles.segmentTextSelected,
-                  ]}
-                  numberOfLines={1}
-                >
-                  {opt.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        <Text style={styles.helperCaption}>
-          {lookupMode === 'offline'
-            ? catalogAttached
-              ? 'Offline (<1 ms): 4 stores + CK buylist, global EDHREC %, works offline.'
-              : 'Offline (<1 ms, 4 stores + CK buylist, global EDHREC %, works offline). Live Scryfall fallback is active until download finishes.'
-            : 'Live Online: Zero download via Scryfall API (2 req/s, TCGplayer USD & Cardmarket EUR). Offline auto-downloads stay paused.'}
+      {/* Lookup Mode */}
+      <View style={styles.sectionBlock}>
+        <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+          Lookup Mode
         </Text>
+        <View
+          style={[
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
+          ]}
+        >
+          <View style={styles.groupPadding}>
+            <View
+              style={[
+                styles.segmentedTrack,
+                { backgroundColor: scheme.surfaceContainerHigh },
+              ]}
+            >
+              {LOOKUP_MODE_OPTIONS.map((opt) => {
+                const selected = opt.mode === lookupMode;
+                return (
+                  <Pressable
+                    key={opt.mode}
+                    android_ripple={{ color: scheme.ripple }}
+                    style={[
+                      styles.segmentItem,
+                      selected && { backgroundColor: scheme.primaryContainer },
+                    ]}
+                    onPress={() => handleSelectLookupMode(opt.mode)}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        tokens.typeScale.labelMedium,
+                        {
+                          color: selected
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                          fontWeight: selected ? '600' : '500',
+                        },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                { color: scheme.onSurfaceVariant, marginTop: 8 },
+              ]}
+            >
+              {usingLiveNow && lookupMode === 'offline'
+                ? 'Offline catalog recommended (<1 ms, 4 stores + CK buylist). Live Scryfall fallback is active until download finishes.'
+                : lookupMode === 'offline'
+                  ? 'Offline (<1 ms): 4 stores + CK buylist, global EDHREC %, works without internet.'
+                  : 'Live Online: Zero download via Scryfall API (TCGplayer USD & Cardmarket EUR). Offline auto-downloads stay paused.'}
+            </Text>
+          </View>
+        </View>
       </View>
 
-      {/* 1. Pricing Marketplace Switcher + Metric Selector */}
-      <View style={styles.sectionCard}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleRow}>
-            <Ionicons name="pricetag-outline" size={18} color={colors.pillGreen} />
-            <Text style={styles.sectionTitle}>Pricing Marketplace</Text>
-          </View>
-          <Text style={styles.activeTag}>
-            {PROVIDER_SHORT_LABELS[pricingProvider]} · {activeCurrency}
-          </Text>
-        </View>
-
-        <View style={styles.marketplaceGrid}>
-          {MARKETPLACE_OPTIONS.map((opt) => {
+      {/* Pricing Marketplace & Metric */}
+      <View style={styles.sectionBlock}>
+        <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+          Pricing Marketplace
+        </Text>
+        <View
+          style={[
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
+          ]}
+        >
+          {MARKETPLACE_OPTIONS.map((opt, idx) => {
             const selected = opt.provider === pricingProvider;
             return (
-              <Pressable
-                key={opt.provider}
-                style={({ pressed }) => [
-                  styles.marketplaceTile,
-                  selected && styles.marketplaceTileSelected,
-                  pressed && styles.btnPressed,
-                ]}
-                onPress={() => setPricingProvider(opt.provider)}
-              >
-                <View style={styles.tileTopRow}>
-                  <Text
+              <React.Fragment key={opt.provider}>
+                <Pressable
+                  android_ripple={{ color: scheme.ripple }}
+                  style={styles.listRow}
+                  onPress={() => setPricingProvider(opt.provider)}
+                >
+                  <Ionicons
+                    name={selected ? 'radio-button-on' : 'radio-button-off'}
+                    size={20}
+                    color={selected ? scheme.primary : scheme.onSurfaceVariant}
+                  />
+                  <View style={styles.listRowText}>
+                    <Text
+                      style={[
+                        tokens.typeScale.bodyLarge,
+                        { color: scheme.onSurface, fontWeight: selected ? '600' : '400' },
+                      ]}
+                    >
+                      {opt.title}
+                    </Text>
+                    <Text
+                      style={[
+                        tokens.typeScale.bodySmall,
+                        { color: scheme.onSurfaceVariant },
+                      ]}
+                    >
+                      {opt.subtitle}
+                    </Text>
+                  </View>
+                  <View
                     style={[
-                      styles.tileTitle,
-                      selected && styles.tileTitleSelected,
+                      styles.tonalChip,
+                      {
+                        backgroundColor: selected
+                          ? scheme.primaryContainer
+                          : scheme.surfaceContainerHigh,
+                      },
                     ]}
-                    numberOfLines={1}
                   >
-                    {opt.title}
-                  </Text>
-                  <Text
+                    <Text
+                      style={[
+                        tokens.typeScale.labelSmall,
+                        {
+                          color: selected
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                          fontWeight: '600',
+                        },
+                      ]}
+                    >
+                      {opt.currency}
+                    </Text>
+                  </View>
+                </Pressable>
+                {idx < MARKETPLACE_OPTIONS.length - 1 ? (
+                  <View
                     style={[
-                      styles.currencyPill,
-                      selected && styles.currencyPillSelected,
+                      styles.insetDivider,
+                      { backgroundColor: scheme.outlineVariant },
                     ]}
-                  >
-                    {opt.currency}
-                  </Text>
-                </View>
-                <Text style={styles.tileSubtitle} numberOfLines={1}>
-                  {opt.subtitle}
-                </Text>
-              </Pressable>
+                  />
+                ) : null}
+              </React.Fragment>
             );
           })}
-        </View>
 
-        <View style={styles.metricSection}>
-          <Text style={styles.subLabel}>Price Metric</Text>
-          <View style={styles.segmentedRow}>
-            {PRICE_METRICS.map((item) => {
-              const selected = item.metric === priceMetric;
-              return (
-                <Pressable
-                  key={item.metric}
-                  style={[
-                    styles.segmentBtn,
-                    selected && styles.segmentBtnSelected,
-                  ]}
-                  onPress={() => setPriceMetric(item.metric)}
-                >
-                  <Text
+          <View
+            style={[
+              styles.fullDivider,
+              { backgroundColor: scheme.outlineVariant },
+            ]}
+          />
+
+          <View style={styles.groupPadding}>
+            <Text
+              style={[
+                tokens.typeScale.labelMedium,
+                { color: scheme.onSurfaceVariant, marginBottom: 8 },
+              ]}
+            >
+              Price metric
+            </Text>
+            <View
+              style={[
+                styles.segmentedTrack,
+                { backgroundColor: scheme.surfaceContainerHigh },
+              ]}
+            >
+              {PRICE_METRICS.map((item) => {
+                const selected = item.metric === priceMetric;
+                return (
+                  <Pressable
+                    key={item.metric}
+                    android_ripple={{ color: scheme.ripple }}
                     style={[
-                      styles.segmentText,
-                      selected && styles.segmentTextSelected,
+                      styles.segmentItem,
+                      selected && { backgroundColor: scheme.primaryContainer },
                     ]}
+                    onPress={() => setPriceMetric(item.metric)}
                   >
-                    {item.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+                    <Text
+                      style={[
+                        tokens.typeScale.labelMedium,
+                        {
+                          color: selected
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                          fontWeight: selected ? '600' : '500',
+                        },
+                      ]}
+                    >
+                      {item.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                { color: scheme.onSurfaceVariant, marginTop: 6 },
+              ]}
+            >
+              {PRICE_METRICS.find((m) => m.metric === priceMetric)?.hint}
+            </Text>
           </View>
-          <Text style={styles.helperCaption}>
-            {PRICE_METRICS.find((m) => m.metric === priceMetric)?.hint}
-          </Text>
         </View>
       </View>
 
-      {/* 2. Active Flagging Preset Switcher */}
-      <View style={styles.sectionCard}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleRow}>
-            <Ionicons name="options-outline" size={18} color={colors.pillGold} />
-            <Text style={styles.sectionTitle}>Flagging Presets</Text>
-          </View>
+      {/* Flagging Presets */}
+      <View style={styles.sectionBlock}>
+        <View style={styles.sectionHeaderRow}>
+          <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+            Flagging Presets
+          </Text>
           {activePresetObj ? (
             <Pressable
-              style={styles.newPresetBtn}
+              android_ripple={{ color: scheme.ripple, borderless: true }}
+              style={styles.headerTextBtn}
               onPress={() => {
                 setCreatingNewPreset(true);
                 setEditingPreset(activePresetObj);
               }}
             >
-              <Ionicons name="add" size={14} color={colors.accent} />
-              <Text style={styles.newPresetText}>New</Text>
+              <Ionicons name="add" size={16} color={scheme.primary} />
+              <Text style={[tokens.typeScale.labelLarge, { color: scheme.primary }]}>
+                New
+              </Text>
             </Pressable>
           ) : null}
         </View>
 
-        <View style={styles.presetList}>
-          {presets.map((preset) => {
+        <View
+          style={[
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
+          ]}
+        >
+          {presets.map((preset, idx) => {
             const isActive = preset.id === activePresetId;
             return (
-              <Pressable
-                key={preset.id}
-                style={({ pressed }) => [
-                  styles.presetRow,
-                  isActive && styles.presetRowActive,
-                  pressed && styles.btnPressed,
-                ]}
-                onPress={() => setActivePreset(preset.id)}
-              >
-                <View style={styles.presetInfo}>
-                  <View style={styles.presetNameRow}>
+              <React.Fragment key={preset.id}>
+                <Pressable
+                  android_ripple={{ color: scheme.ripple }}
+                  style={styles.listRow}
+                  onPress={() => setActivePreset(preset.id)}
+                >
+                  <Ionicons
+                    name={isActive ? 'radio-button-on' : 'radio-button-off'}
+                    size={20}
+                    color={isActive ? scheme.primary : scheme.onSurfaceVariant}
+                  />
+                  <View style={styles.listRowText}>
+                    <View style={styles.presetNameRow}>
+                      <Text
+                        style={[
+                          tokens.typeScale.bodyLarge,
+                          {
+                            color: scheme.onSurface,
+                            fontWeight: isActive ? '600' : '400',
+                          },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {preset.name}
+                      </Text>
+                      {!preset.isBuiltin ? (
+                        <View
+                          style={[
+                            styles.tonalChip,
+                            { backgroundColor: scheme.signals.staple.bg },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              tokens.typeScale.labelSmall,
+                              { color: scheme.signals.staple.fg },
+                            ]}
+                          >
+                            Custom
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text
+                      style={[
+                        tokens.typeScale.bodySmall,
+                        { color: scheme.onSurfaceVariant },
+                      ]}
+                      numberOfLines={2}
+                    >
+                      {summarizePresetRules(preset, activeCurrency)}
+                    </Text>
+                  </View>
+
+                  <Pressable
+                    android_ripple={{ color: scheme.ripple, borderless: true }}
+                    style={[
+                      styles.tonalIconTextBtn,
+                      { backgroundColor: scheme.surfaceContainerHigh },
+                    ]}
+                    onPress={() => {
+                      setCreatingNewPreset(false);
+                      setEditingPreset(preset);
+                    }}
+                  >
                     <Ionicons
-                      name={isActive ? 'radio-button-on' : 'radio-button-off'}
-                      size={18}
-                      color={isActive ? colors.accent : colors.textMuted}
+                      name="create-outline"
+                      size={15}
+                      color={scheme.primary}
                     />
                     <Text
                       style={[
-                        styles.presetName,
-                        isActive && styles.presetNameActive,
+                        tokens.typeScale.labelSmall,
+                        { color: scheme.primary, fontWeight: '600' },
                       ]}
-                      numberOfLines={1}
                     >
-                      {preset.name}
+                      Edit
                     </Text>
-                    {!preset.isBuiltin ? (
-                      <View style={styles.customBadge}>
-                        <Text style={styles.customBadgeText}>CUSTOM</Text>
-                      </View>
-                    ) : null}
-                  </View>
-                  <Text style={styles.presetSummary} numberOfLines={2}>
-                    {summarizePresetRules(preset, activeCurrency)}
-                  </Text>
-                </View>
-
-                <Pressable
-                  style={({ pressed }) => [
-                    styles.editRulesBtn,
-                    pressed && styles.btnPressed,
-                  ]}
-                  onPress={() => {
-                    setCreatingNewPreset(false);
-                    setEditingPreset(preset);
-                  }}
-                >
-                  <Ionicons name="create-outline" size={15} color={colors.accent} />
-                  <Text style={styles.editRulesText}>Edit Rules</Text>
+                  </Pressable>
                 </Pressable>
-              </Pressable>
+                {idx < presets.length - 1 ? (
+                  <View
+                    style={[
+                      styles.insetDivider,
+                      { backgroundColor: scheme.outlineVariant },
+                    ]}
+                  />
+                ) : null}
+              </React.Fragment>
             );
           })}
         </View>
       </View>
 
-      {/* 3. Scanner & Running Total Controls */}
-      <View style={styles.sectionCard}>
-        <View style={styles.sectionTitleRow}>
-          <Ionicons name="scan-outline" size={18} color={colors.accent} />
-          <Text style={styles.sectionTitle}>Scanner &amp; Session Total</Text>
-        </View>
+      {/* Scanner & Session Total */}
+      <View style={styles.sectionBlock}>
+        <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+          Scanner &amp; Session Total
+        </Text>
+        <View
+          style={[
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
+          ]}
+        >
+          <View style={styles.listRow}>
+            <View style={styles.listRowText}>
+              <Text style={[tokens.typeScale.bodyLarge, { color: scheme.onSurface }]}>
+                {quickMode ? 'Quick Mode (Fast Bulk)' : 'Strict Mode (Confirm Printing)'}
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                {quickMode
+                  ? 'Auto-picks canonical printing when bottom set/collector strip is occluded.'
+                  : 'Opens inline printing picker whenever set/collector # is ambiguous.'}
+              </Text>
+            </View>
+            <Switch
+              value={quickMode}
+              onValueChange={setQuickMode}
+              trackColor={{
+                false: scheme.surfaceContainerHighest,
+                true: scheme.primaryContainer,
+              }}
+              thumbColor={quickMode ? scheme.primary : scheme.onSurfaceVariant}
+            />
+          </View>
 
-        {/* Quick vs Strict Mode */}
-        <View style={styles.toggleRow}>
-          <View style={styles.toggleTextWrap}>
-            <Text style={styles.toggleLabel}>
-              {quickMode ? 'Quick Mode (Fast Bulk)' : 'Strict Mode (Confirm Printing)'}
-            </Text>
-            <Text style={styles.toggleDesc}>
-              {quickMode
-                ? 'Auto-picks canonical printing when bottom set/collector strip is occluded.'
-                : 'Opens inline printing picker whenever set/collector # is ambiguous.'}
+          <View style={[styles.insetDivider, { backgroundColor: scheme.outlineVariant }]} />
+
+          <View style={styles.listRow}>
+            <View style={styles.listRowText}>
+              <Text style={[tokens.typeScale.bodyLarge, { color: scheme.onSurface }]}>
+                Eyes-Free Audio Chimes
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                Distinct pitched chimes for value tiers, staples, commanders &amp; combos.
+              </Text>
+            </View>
+            <Switch
+              value={soundEnabled}
+              onValueChange={setSoundEnabled}
+              trackColor={{
+                false: scheme.surfaceContainerHighest,
+                true: scheme.primaryContainer,
+              }}
+              thumbColor={soundEnabled ? scheme.primary : scheme.onSurfaceVariant}
+            />
+          </View>
+
+          <View style={[styles.insetDivider, { backgroundColor: scheme.outlineVariant }]} />
+
+          <View style={styles.listRow}>
+            <View style={styles.listRowText}>
+              <Text style={[tokens.typeScale.bodyLarge, { color: scheme.onSurface }]}>
+                Haptic Feedback
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                Heavy single/double/triple vibration pulses for eyes-free pile routing.
+              </Text>
+            </View>
+            <Switch
+              value={hapticsEnabled}
+              onValueChange={setHapticsEnabled}
+              trackColor={{
+                false: scheme.surfaceContainerHighest,
+                true: scheme.primaryContainer,
+              }}
+              thumbColor={hapticsEnabled ? scheme.primary : scheme.onSurfaceVariant}
+            />
+          </View>
+
+          <View style={[styles.insetDivider, { backgroundColor: scheme.outlineVariant }]} />
+
+          <View style={styles.listRow}>
+            <View style={styles.listRowText}>
+              <Text style={[tokens.typeScale.bodyLarge, { color: scheme.onSurface }]}>
+                Exclude bulk (&lt; {formatPriceCents(bulkCutoffCents, activeCurrency)})
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                Keeps nickel/dime bulk from inflating your running scan-session value.
+              </Text>
+            </View>
+            <Switch
+              value={excludeBulkFromTotal}
+              onValueChange={setExcludeBulkFromTotal}
+              trackColor={{
+                false: scheme.surfaceContainerHighest,
+                true: scheme.signals.gold.bg,
+              }}
+              thumbColor={
+                excludeBulkFromTotal
+                  ? scheme.signals.gold.fg
+                  : scheme.onSurfaceVariant
+              }
+            />
+          </View>
+
+          <View
+            style={[
+              styles.groupPadding,
+              { paddingTop: 4, opacity: excludeBulkFromTotal ? 1 : 0.55 },
+            ]}
+          >
+            <View style={styles.cutoffHeaderRow}>
+              <Text
+                style={[
+                  tokens.typeScale.labelMedium,
+                  { color: scheme.onSurfaceVariant },
+                ]}
+              >
+                Bulk cutoff threshold
+              </Text>
+              <View
+                style={[
+                  styles.cutoffInputWrap,
+                  { backgroundColor: scheme.surfaceContainerHigh },
+                ]}
+              >
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onSurfaceVariant },
+                  ]}
+                >
+                  {currencySymbol}
+                </Text>
+                <TextInput
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    tokens.tabularNums,
+                    styles.cutoffInput,
+                    { color: scheme.onSurface },
+                  ]}
+                  value={cutoffInput}
+                  onChangeText={handleCutoffInputChange}
+                  keyboardType="decimal-pad"
+                  selectTextOnFocus
+                />
+              </View>
+            </View>
+
+            <View style={styles.cutoffChipsRow}>
+              {BULK_CUTOFF_PRESETS_CENTS.map((cents) => {
+                const active = bulkCutoffCents === cents;
+                return (
+                  <Pressable
+                    key={cents}
+                    android_ripple={{ color: scheme.ripple }}
+                    style={[
+                      styles.cutoffChip,
+                      {
+                        backgroundColor: active
+                          ? scheme.primaryContainer
+                          : scheme.surfaceContainerHigh,
+                      },
+                    ]}
+                    onPress={() => setBulkCutoffCents(cents)}
+                  >
+                    <Text
+                      style={[
+                        tokens.typeScale.labelMedium,
+                        tokens.tabularNums,
+                        {
+                          color: active
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurfaceVariant,
+                          fontWeight: active ? '600' : '500',
+                        },
+                      ]}
+                    >
+                      {formatPriceCents(cents, activeCurrency)}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+      </View>
+
+      {/* Offline Catalog Snapshot */}
+      <View style={styles.sectionBlock}>
+        <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+          Offline Catalog Snapshot
+        </Text>
+        <View
+          style={[
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
+          ]}
+        >
+          <View style={styles.statsStrip}>
+            <View style={styles.statCell}>
+              <Text
+                style={[
+                  tokens.typeScale.titleMedium,
+                  tokens.tabularNums,
+                  { color: scheme.onSurface },
+                ]}
+              >
+                {catalogStats ? catalogStats.oracleCount.toLocaleString() : '—'}
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                Cards
+              </Text>
+            </View>
+            <View style={styles.statCell}>
+              <Text
+                style={[
+                  tokens.typeScale.titleMedium,
+                  tokens.tabularNums,
+                  { color: scheme.onSurface },
+                ]}
+              >
+                {catalogStats ? catalogStats.printingCount.toLocaleString() : '—'}
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                Printings
+              </Text>
+            </View>
+            <View style={styles.statCell}>
+              <Text
+                style={[
+                  tokens.typeScale.titleMedium,
+                  tokens.tabularNums,
+                  { color: scheme.onSurface },
+                ]}
+              >
+                {catalogStats ? catalogStats.commanderCount.toLocaleString() : '—'}
+              </Text>
+              <Text style={[tokens.typeScale.bodySmall, { color: scheme.onSurfaceVariant }]}>
+                Commanders
+              </Text>
+            </View>
+          </View>
+
+          <View style={[styles.fullDivider, { backgroundColor: scheme.outlineVariant }]} />
+
+          <View style={styles.kvGroup}>
+            <View style={styles.kvRow}>
+              <Text style={[tokens.typeScale.bodyMedium, { color: scheme.onSurfaceVariant }]}>
+                Catalog Version
+              </Text>
+              <Text
+                style={[
+                  tokens.typeScale.bodyMedium,
+                  tokens.tabularNums,
+                  { color: scheme.onSurface, fontWeight: '500' },
+                ]}
+              >
+                {catalogAttached
+                  ? `v${catalogStats?.catalogVersion ?? catalogVersion}`
+                  : 'Not loaded'}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text style={[tokens.typeScale.bodyMedium, { color: scheme.onSurfaceVariant }]}>
+                Built At
+              </Text>
+              <Text
+                style={[
+                  tokens.typeScale.bodySmall,
+                  tokens.tabularNums,
+                  { color: scheme.onSurface },
+                ]}
+              >
+                {formatIsoShort(catalogStats?.builtAt)}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text style={[tokens.typeScale.bodyMedium, { color: scheme.onSurfaceVariant }]}>
+                Last Synced
+              </Text>
+              <Text
+                style={[
+                  tokens.typeScale.bodySmall,
+                  tokens.tabularNums,
+                  { color: scheme.onSurface },
+                ]}
+              >
+                {formatIsoShort(lastCatalogSyncedAt)}
+              </Text>
+            </View>
+            {catalogStats?.mtgjsonDate ? (
+              <View style={styles.kvRow}>
+                <Text style={[tokens.typeScale.bodyMedium, { color: scheme.onSurfaceVariant }]}>
+                  MTGJSON Price Date
+                </Text>
+                <Text
+                  style={[
+                    tokens.typeScale.bodySmall,
+                    tokens.tabularNums,
+                    { color: scheme.onSurface },
+                  ]}
+                >
+                  {catalogStats.mtgjsonDate}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          <View style={styles.groupPadding}>
+            {catalogSyncError ? (
+              <View
+                style={[
+                  styles.feedbackBanner,
+                  { backgroundColor: scheme.errorContainer, marginBottom: 10 },
+                ]}
+              >
+                <Ionicons
+                  name="warning-outline"
+                  size={16}
+                  color={scheme.onErrorContainer}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.bodySmall,
+                    { color: scheme.onErrorContainer, flex: 1 },
+                  ]}
+                >
+                  {catalogSyncError}
+                </Text>
+              </View>
+            ) : null}
+
+            {syncFeedback ? (
+              <View
+                style={[
+                  styles.feedbackBanner,
+                  { backgroundColor: scheme.signals.green.bg, marginBottom: 10 },
+                ]}
+              >
+                <Ionicons
+                  name="checkmark-circle"
+                  size={16}
+                  color={scheme.signals.green.fg}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.bodySmall,
+                    { color: scheme.signals.green.fg, flex: 1 },
+                  ]}
+                >
+                  {syncFeedback}
+                </Text>
+              </View>
+            ) : null}
+
+            {!isCatalogSyncing &&
+            skippedCatalogVersion !== null &&
+            skippedCatalogVersion > catalogVersion ? (
+              <Text
+                style={[
+                  tokens.typeScale.bodySmall,
+                  { color: scheme.onSurfaceVariant, marginBottom: 10 },
+                ]}
+              >
+                Update v{skippedCatalogVersion} was skipped — tap below to download anytime.
+              </Text>
+            ) : null}
+
+            {isCatalogSyncing ? (
+              <View style={styles.syncProgressWrap}>
+                <View style={styles.syncProgressHeader}>
+                  <ManaDrainIcon size={32} animated />
+                  <Text
+                    style={[
+                      tokens.typeScale.bodySmall,
+                      { color: scheme.onSurface, flex: 1 },
+                    ]}
+                    numberOfLines={2}
+                  >
+                    {formatCatalogSyncStatusText(
+                      catalogSyncStage,
+                      catalogBytesWritten,
+                      catalogTotalBytes,
+                      catalogDownloadProgress,
+                    )}
+                  </Text>
+                </View>
+                <View
+                  style={[
+                    styles.progressTrack,
+                    { backgroundColor: scheme.surfaceContainerHighest },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.progressFill,
+                      {
+                        backgroundColor: scheme.primary,
+                        width: `${Math.round(
+                          (catalogSyncStage === 'downloading'
+                            ? (catalogDownloadProgress ?? 0.2) * 0.85
+                            : catalogSyncStage === 'verifying'
+                              ? 0.9
+                              : catalogSyncStage === 'decompressing'
+                                ? 0.94
+                                : catalogSyncStage === 'swapping'
+                                  ? 0.98
+                                  : 0.1) * 100,
+                        )}%`,
+                      },
+                    ]}
+                  />
+                </View>
+                <Pressable
+                  android_ripple={{ color: scheme.ripple }}
+                  style={[
+                    styles.tonalFullBtn,
+                    { backgroundColor: scheme.surfaceContainerHigh },
+                  ]}
+                  onPress={() => {
+                    skipCatalogUpdate();
+                    setSyncFeedback('Catalog download cancelled.');
+                  }}
+                >
+                  <Ionicons
+                    name="close-circle-outline"
+                    size={16}
+                    color={scheme.onSurfaceVariant}
+                  />
+                  <Text
+                    style={[
+                      tokens.typeScale.labelLarge,
+                      { color: scheme.onSurfaceVariant },
+                    ]}
+                  >
+                    Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            ) : (
+              <Pressable
+                android_ripple={{ color: scheme.ripple }}
+                style={({ pressed }) => [
+                  styles.filledFullBtn,
+                  {
+                    backgroundColor: scheme.primary,
+                    opacity: pressed ? 0.88 : 1,
+                  },
+                ]}
+                onPress={handleCheckCatalogUpdate}
+              >
+                <Ionicons
+                  name="cloud-download-outline"
+                  size={18}
+                  color={scheme.onPrimary}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onPrimary },
+                  ]}
+                >
+                  {catalogAttached ? 'Check for Catalog Update' : 'Download Catalog'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+      </View>
+
+      {/* Diagnostics & Crash Logs */}
+      <View style={styles.sectionBlock}>
+        <View style={styles.sectionHeaderRow}>
+          <Text style={[tokens.typeScale.labelLarge, styles.sectionHeaderLabel, { color: scheme.primary }]}>
+            Diagnostics &amp; Crash Logs
+          </Text>
+          <View
+            style={[
+              styles.tonalChip,
+              {
+                backgroundColor: diagnosticsSummary?.hasCrash
+                  ? scheme.errorContainer
+                  : scheme.signals.green.bg,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                tokens.typeScale.labelSmall,
+                {
+                  color: diagnosticsSummary?.hasCrash
+                    ? scheme.onErrorContainer
+                    : scheme.signals.green.fg,
+                  fontWeight: '600',
+                },
+              ]}
+            >
+              {diagnosticsSummary?.hasCrash ? 'Crash recorded' : 'Healthy'}
             </Text>
           </View>
-          <Switch
-            value={quickMode}
-            onValueChange={setQuickMode}
-            trackColor={{ false: colors.border, true: colors.accent }}
-            thumbColor={colors.textPrimary}
-          />
-        </View>
-
-        <View style={styles.divider} />
-
-        {/* Audio Cues */}
-        <View style={styles.toggleRow}>
-          <View style={styles.toggleTextWrap}>
-            <Text style={styles.toggleLabel}>Eyes-Free Audio Chimes</Text>
-            <Text style={styles.toggleDesc}>
-              Distinct pitched chimes for value tiers, staples, commanders &amp; combos.
-            </Text>
-          </View>
-          <Switch
-            value={soundEnabled}
-            onValueChange={setSoundEnabled}
-            trackColor={{ false: colors.border, true: colors.accent }}
-            thumbColor={colors.textPrimary}
-          />
-        </View>
-
-        <View style={styles.divider} />
-
-        {/* Haptics */}
-        <View style={styles.toggleRow}>
-          <View style={styles.toggleTextWrap}>
-            <Text style={styles.toggleLabel}>Haptic Feedback</Text>
-            <Text style={styles.toggleDesc}>
-              Heavy single/double/triple vibration pulses for eyes-free pile routing.
-            </Text>
-          </View>
-          <Switch
-            value={hapticsEnabled}
-            onValueChange={setHapticsEnabled}
-            trackColor={{ false: colors.border, true: colors.accent }}
-            thumbColor={colors.textPrimary}
-          />
-        </View>
-
-        <View style={styles.divider} />
-
-        {/* Exclude Bulk from Running Session Total */}
-        <View style={styles.toggleRow}>
-          <View style={styles.toggleTextWrap}>
-            <Text style={styles.toggleLabel}>
-              Exclude bulk (&lt; {formatPriceCents(bulkCutoffCents, activeCurrency)}) from session total
-            </Text>
-            <Text style={styles.toggleDesc}>
-              Keeps nickel/dime bulk from inflating your running scan-session value.
-            </Text>
-          </View>
-          <Switch
-            value={excludeBulkFromTotal}
-            onValueChange={setExcludeBulkFromTotal}
-            trackColor={{ false: colors.border, true: colors.pillGold }}
-            thumbColor={colors.textPrimary}
-          />
         </View>
 
         <View
           style={[
-            styles.cutoffBox,
-            !excludeBulkFromTotal && styles.cutoffBoxDimmed,
+            styles.groupCard,
+            { backgroundColor: scheme.surfaceContainerLow },
           ]}
         >
-          <View style={styles.cutoffHeaderRow}>
-            <Text style={styles.subLabel}>Bulk Cutoff Threshold</Text>
-            <View style={styles.cutoffInputWrap}>
-              <Text style={styles.cutoffAffix}>{currencySymbol}</Text>
-              <TextInput
-                style={styles.cutoffInput}
-                value={cutoffInput}
-                onChangeText={handleCutoffInputChange}
-                keyboardType="decimal-pad"
-                selectTextOnFocus
-              />
-            </View>
-          </View>
-
-          <View style={styles.cutoffChipsRow}>
-            {BULK_CUTOFF_PRESETS_CENTS.map((cents) => {
-              const active = bulkCutoffCents === cents;
-              return (
-                <Pressable
-                  key={cents}
-                  style={[styles.cutoffChip, active && styles.cutoffChipActive]}
-                  onPress={() => setBulkCutoffCents(cents)}
-                >
-                  <Text
-                    style={[
-                      styles.cutoffChipText,
-                      active && styles.cutoffChipTextActive,
-                    ]}
-                  >
-                    {formatPriceCents(cents, activeCurrency)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      </View>
-
-      {/* 4. Offline Catalog Snapshot Status */}
-      <View style={styles.sectionCard}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleRow}>
-            <Ionicons name="server-outline" size={18} color={colors.pillPurple} />
-            <Text style={styles.sectionTitle}>Offline Catalog Snapshot</Text>
-          </View>
-          <View
-            style={[
-              styles.catalogBadge,
-              catalogAttached
-                ? styles.catalogBadgeReady
-                : styles.catalogBadgeMissing,
-            ]}
-          >
+          <View style={styles.groupPadding}>
             <Text
               style={[
-                styles.catalogBadgeText,
-                { color: catalogAttached ? '#86EFAC' : '#FDE68A' },
+                tokens.typeScale.bodySmall,
+                { color: scheme.onSurfaceVariant, marginBottom: 12 },
               ]}
             >
-              {catalogAttached ? `v${catalogVersion}` : 'NOT LOADED'}
+              {diagnosticsSummary?.hasCrash
+                ? `Crash recorded (${[
+                    diagnosticsSummary.hasNativeCrash ? 'native JVM' : null,
+                    diagnosticsSummary.hasNativeExitCrash ? 'native/ANR exit' : null,
+                    diagnosticsSummary.hasJsCrash ? 'JS error' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}) · ${diagnosticsSummary.eventCount} event${diagnosticsSummary.eventCount === 1 ? '' : 's'} logged.`
+                : `No crashes recorded · ${diagnosticsSummary?.eventCount ?? 0} recent event${(diagnosticsSummary?.eventCount ?? 0) === 1 ? '' : 's'} logged.`}
             </Text>
-          </View>
-        </View>
 
-        <View style={styles.statsGrid}>
-          <View style={styles.statTile}>
-            <Text style={styles.statValue}>
-              {catalogStats ? catalogStats.oracleCount.toLocaleString() : '—'}
-            </Text>
-            <Text style={styles.statLabel}>Oracle Cards</Text>
-          </View>
-          <View style={styles.statTile}>
-            <Text style={styles.statValue}>
-              {catalogStats ? catalogStats.printingCount.toLocaleString() : '—'}
-            </Text>
-            <Text style={styles.statLabel}>Printings</Text>
-          </View>
-          <View style={styles.statTile}>
-            <Text style={styles.statValue}>
-              {catalogStats ? catalogStats.priceCount.toLocaleString() : '—'}
-            </Text>
-            <Text style={styles.statLabel}>Price Rows</Text>
-          </View>
-          <View style={styles.statTile}>
-            <Text style={styles.statValue}>
-              {catalogStats ? catalogStats.commanderCount.toLocaleString() : '—'}
-            </Text>
-            <Text style={styles.statLabel}>Commanders</Text>
-          </View>
-        </View>
-
-        <View style={styles.metaKvList}>
-          <View style={styles.metaKvRow}>
-            <Text style={styles.metaKey}>Catalog Version</Text>
-            <Text style={styles.metaVal}>
-              {catalogAttached
-                ? `v${catalogStats?.catalogVersion ?? catalogVersion}`
-                : 'None'}
-            </Text>
-          </View>
-          <View style={styles.metaKvRow}>
-            <Text style={styles.metaKey}>Snapshot Built At</Text>
-            <Text style={styles.metaVal}>
-              {formatIsoShort(catalogStats?.builtAt)}
-            </Text>
-          </View>
-          <View style={styles.metaKvRow}>
-            <Text style={styles.metaKey}>Last Checked / Synced</Text>
-            <Text style={styles.metaVal}>
-              {formatIsoShort(lastCatalogSyncedAt)}
-            </Text>
-          </View>
-          {catalogStats?.mtgjsonDate ? (
-            <View style={styles.metaKvRow}>
-              <Text style={styles.metaKey}>MTGJSON Price Date</Text>
-              <Text style={styles.metaVal}>{catalogStats.mtgjsonDate}</Text>
-            </View>
-          ) : null}
-        </View>
-
-        {catalogSyncError ? (
-          <View style={styles.errorBanner}>
-            <Ionicons name="warning-outline" size={16} color={colors.danger} />
-            <Text style={styles.errorText}>{catalogSyncError}</Text>
-          </View>
-        ) : null}
-
-        {syncFeedback ? (
-          <View style={styles.successBanner}>
-            <Ionicons name="checkmark-circle" size={16} color={colors.success} />
-            <Text style={styles.successText}>{syncFeedback}</Text>
-          </View>
-        ) : null}
-
-        {!isCatalogSyncing &&
-        skippedCatalogVersion !== null &&
-        skippedCatalogVersion > catalogVersion ? (
-          <Text style={styles.helperCaption}>
-            Update v{skippedCatalogVersion} was skipped — tap below to download anytime.
-          </Text>
-        ) : null}
-
-        {isCatalogSyncing ? (
-          <View style={styles.syncProgressBox}>
-            <View style={styles.syncProgressHeader}>
-              <ManaDrainIcon size={36} animated />
-              <Text style={styles.syncProgressText} numberOfLines={2}>
-                {formatCatalogSyncStatusText(
-                  catalogSyncStage,
-                  catalogBytesWritten,
-                  catalogTotalBytes,
-                  catalogDownloadProgress,
-                )}
-              </Text>
-            </View>
-            <View style={styles.syncProgressTrack}>
+            {diagnosticsFeedback ? (
               <View
                 style={[
-                  styles.syncProgressFill,
+                  styles.feedbackBanner,
                   {
-                    width: `${Math.round(
-                      (catalogSyncStage === 'downloading'
-                        ? (catalogDownloadProgress ?? 0.2) * 0.85
-                        : catalogSyncStage === 'verifying'
-                          ? 0.9
-                          : catalogSyncStage === 'decompressing'
-                            ? 0.94
-                            : catalogSyncStage === 'swapping'
-                              ? 0.98
-                              : 0.1) * 100,
-                    )}%`,
+                    backgroundColor:
+                      diagnosticsFeedback.tone === 'success'
+                        ? scheme.signals.green.bg
+                        : scheme.errorContainer,
+                    marginBottom: 12,
                   },
                 ]}
-              />
+              >
+                <Ionicons
+                  name={
+                    diagnosticsFeedback.tone === 'success'
+                      ? 'checkmark-circle'
+                      : 'warning-outline'
+                  }
+                  size={16}
+                  color={
+                    diagnosticsFeedback.tone === 'success'
+                      ? scheme.signals.green.fg
+                      : scheme.onErrorContainer
+                  }
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.bodySmall,
+                    {
+                      color:
+                        diagnosticsFeedback.tone === 'success'
+                          ? scheme.signals.green.fg
+                          : scheme.onErrorContainer,
+                      flex: 1,
+                    },
+                  ]}
+                >
+                  {diagnosticsFeedback.text}
+                </Text>
+              </View>
+            ) : null}
+
+            <View style={styles.diagActionGrid}>
+              <Pressable
+                android_ripple={{ color: scheme.ripple }}
+                style={[
+                  styles.diagBtn,
+                  { backgroundColor: scheme.primaryContainer },
+                ]}
+                onPress={() => setDiagnosticsModalOpen(true)}
+              >
+                <Ionicons
+                  name="terminal-outline"
+                  size={16}
+                  color={scheme.onPrimaryContainer}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onPrimaryContainer },
+                  ]}
+                >
+                  View Logs
+                </Text>
+              </Pressable>
+
+              <Pressable
+                android_ripple={{ color: scheme.ripple }}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: scheme.primary,
+                    opacity: diagnosticsBusy !== null ? 0.5 : 1,
+                  },
+                ]}
+                onPress={() => void handleShareDiagnostics()}
+                disabled={diagnosticsBusy !== null}
+              >
+                <Ionicons
+                  name="share-outline"
+                  size={16}
+                  color={scheme.onPrimary}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onPrimary },
+                  ]}
+                >
+                  {diagnosticsBusy === 'share' ? 'Preparing…' : 'Share'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                android_ripple={{ color: scheme.ripple }}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: scheme.surfaceContainerHigh,
+                    opacity: diagnosticsBusy !== null ? 0.5 : 1,
+                  },
+                ]}
+                onPress={() => void handleCopyDiagnostics()}
+                disabled={diagnosticsBusy !== null}
+              >
+                <Ionicons
+                  name="copy-outline"
+                  size={16}
+                  color={scheme.onSurface}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onSurface },
+                  ]}
+                >
+                  {diagnosticsBusy === 'copy' ? 'Copying…' : 'Copy Log'}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                android_ripple={{ color: scheme.ripple }}
+                style={[
+                  styles.diagBtn,
+                  {
+                    backgroundColor: scheme.surfaceContainerHigh,
+                    opacity: diagnosticsBusy !== null ? 0.5 : 1,
+                  },
+                ]}
+                onPress={() => void handleClearDiagnostics()}
+                disabled={diagnosticsBusy !== null}
+              >
+                <Ionicons
+                  name="trash-outline"
+                  size={16}
+                  color={scheme.onSurfaceVariant}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onSurfaceVariant },
+                  ]}
+                >
+                  {diagnosticsBusy === 'clear' ? 'Clearing…' : 'Clear'}
+                </Text>
+              </Pressable>
             </View>
-            <Pressable
-              style={({ pressed }) => [
-                styles.cancelCatalogBtn,
-                pressed && styles.btnPressed,
-              ]}
-              onPress={() => {
-                skipCatalogUpdate();
-                setSyncFeedback('Catalog download cancelled.');
-              }}
-            >
-              <Ionicons name="close-circle-outline" size={16} color={colors.textSecondary} />
-              <Text style={styles.cancelCatalogText}>Cancel</Text>
-            </Pressable>
           </View>
-        ) : (
-          <Pressable
-            style={({ pressed }) => [
-              styles.updateCatalogBtn,
-              pressed && styles.btnPressed,
-            ]}
-            onPress={handleCheckCatalogUpdate}
-          >
-            <Ionicons
-              name="cloud-download-outline"
-              size={18}
-              color={colors.textInverse}
-            />
-            <Text style={styles.updateCatalogText}>
-              {catalogAttached ? 'Check for Catalog Update' : 'Download Catalog'}
-            </Text>
-          </Pressable>
-        )}
-      </View>
-
-      {/* 5. Diagnostics & Crash Logs */}
-      <View style={styles.sectionCard}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleRow}>
-            <Ionicons
-              name="bug-outline"
-              size={18}
-              color={diagnosticsSummary?.hasCrash ? colors.danger : colors.accent}
-            />
-            <Text style={styles.sectionTitle}>Diagnostics &amp; Crash Logs</Text>
-          </View>
-          <View
-            style={[
-              styles.catalogBadge,
-              diagnosticsSummary?.hasCrash
-                ? styles.diagBadgeCrash
-                : styles.catalogBadgeReady,
-            ]}
-          >
-            <Text
-              style={[
-                styles.catalogBadgeText,
-                {
-                  color: diagnosticsSummary?.hasCrash ? '#FCA5A5' : '#86EFAC',
-                },
-              ]}
-            >
-              {diagnosticsSummary?.hasCrash ? 'CRASH RECORDED' : 'NO CRASHES'}
-            </Text>
-          </View>
-        </View>
-
-        <Text style={styles.helperCaption}>
-          {diagnosticsSummary?.hasCrash
-            ? `Crash recorded (${[
-                diagnosticsSummary.hasNativeCrash ? 'native JVM' : null,
-                diagnosticsSummary.hasNativeExitCrash ? 'native/ANR exit' : null,
-                diagnosticsSummary.hasJsCrash ? 'JS error' : null,
-              ]
-                .filter(Boolean)
-                .join(', ')}) · ${diagnosticsSummary.eventCount} event${diagnosticsSummary.eventCount === 1 ? '' : 's'} logged.`
-            : `No crashes recorded · ${diagnosticsSummary?.eventCount ?? 0} recent event${(diagnosticsSummary?.eventCount ?? 0) === 1 ? '' : 's'} logged. If the app crashes on launch, long-press the ManaDrain icon -> "Crash Logs" or check Downloads/ManaDrain.`}
-        </Text>
-
-        {diagnosticsFeedback ? (
-          <View
-            style={
-              diagnosticsFeedback.tone === 'success'
-                ? styles.successBanner
-                : styles.errorBanner
-            }
-          >
-            <Ionicons
-              name={
-                diagnosticsFeedback.tone === 'success'
-                  ? 'checkmark-circle'
-                  : 'warning-outline'
-              }
-              size={16}
-              color={
-                diagnosticsFeedback.tone === 'success'
-                  ? colors.success
-                  : colors.danger
-              }
-            />
-            <Text
-              style={
-                diagnosticsFeedback.tone === 'success'
-                  ? styles.successText
-                  : styles.errorText
-              }
-            >
-              {diagnosticsFeedback.text}
-            </Text>
-          </View>
-        ) : null}
-
-        <View style={styles.diagActionGrid}>
-          <Pressable
-            style={({ pressed }) => [
-              styles.diagBtnSecondary,
-              pressed && styles.btnPressed,
-            ]}
-            onPress={() => setDiagnosticsModalOpen(true)}
-          >
-            <Ionicons name="terminal-outline" size={16} color={colors.accent} />
-            <Text style={styles.diagBtnSecondaryText}>View Logs</Text>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.diagBtnPrimary,
-              pressed && styles.btnPressed,
-              diagnosticsBusy !== null && styles.btnDisabled,
-            ]}
-            onPress={() => void handleShareDiagnostics()}
-            disabled={diagnosticsBusy !== null}
-          >
-            <Ionicons name="share-outline" size={16} color={colors.textInverse} />
-            <Text style={styles.diagBtnPrimaryText}>
-              {diagnosticsBusy === 'share' ? 'Preparing...' : 'Share Report'}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.diagBtnNeutral,
-              pressed && styles.btnPressed,
-              diagnosticsBusy !== null && styles.btnDisabled,
-            ]}
-            onPress={() => void handleCopyDiagnostics()}
-            disabled={diagnosticsBusy !== null}
-          >
-            <Ionicons name="copy-outline" size={16} color={colors.textPrimary} />
-            <Text style={styles.diagBtnNeutralText}>
-              {diagnosticsBusy === 'copy' ? 'Copying...' : 'Copy Log'}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.diagBtnNeutral,
-              pressed && styles.btnPressed,
-              diagnosticsBusy !== null && styles.btnDisabled,
-            ]}
-            onPress={() => void handleClearDiagnostics()}
-            disabled={diagnosticsBusy !== null}
-          >
-            <Ionicons name="trash-outline" size={16} color={colors.textSecondary} />
-            <Text style={styles.diagBtnMutedText}>
-              {diagnosticsBusy === 'clear' ? 'Clearing...' : 'Clear Logs'}
-            </Text>
-          </Pressable>
         </View>
       </View>
 
@@ -1136,22 +1585,19 @@ export default function SettingsScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.bg,
   },
   content: {
-    padding: spacing.lg,
-    gap: spacing.md,
-    paddingBottom: spacing.xxl,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 36,
+    gap: 20,
   },
   aboutCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.md,
-    backgroundColor: '#0B1324',
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    padding: spacing.md,
+    gap: 12,
+    borderRadius: 16,
+    padding: 14,
   },
   aboutBody: {
     flex: 1,
@@ -1160,569 +1606,193 @@ const styles = StyleSheet.create({
   aboutTitleRow: {
     flexDirection: 'row',
     alignItems: 'baseline',
-    gap: spacing.xs,
+    gap: 6,
   },
-  aboutTitle: {
-    fontSize: 17,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    letterSpacing: 0.2,
+  sectionBlock: {
+    gap: 8,
   },
-  aboutVersion: {
-    fontSize: 12,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    color: colors.accent,
-  },
-  aboutSubtitle: {
-    fontSize: 12,
-    color: colors.textSecondary,
-  },
-  catalogBadgeSyncing: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  sectionCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    gap: spacing.md,
-  },
-  sectionHeader: {
+  sectionHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: spacing.sm,
+    paddingRight: 4,
   },
-  sectionTitleRow: {
+  sectionHeaderLabel: {
+    paddingHorizontal: 4,
+  },
+  headerTextBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-  },
-  sectionTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  activeTag: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.pillGreen,
-    backgroundColor: colors.pillGreenBg,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    overflow: 'hidden',
-  },
-  marketplaceGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  marketplaceTile: {
-    width: '48%',
-    flexGrow: 1,
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 4,
-  },
-  marketplaceTileSelected: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  tileTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.xs,
-  },
-  tileTitle: {
-    flex: 1,
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  tileTitleSelected: {
-    color: colors.accent,
-  },
-  currencyPill: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: colors.textMuted,
-    backgroundColor: colors.surfaceElevated,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: 4,
-    overflow: 'hidden',
-  },
-  currencyPillSelected: {
-    color: colors.textInverse,
-    backgroundColor: colors.accent,
-  },
-  tileSubtitle: {
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
-  metricSection: {
-    gap: spacing.xs,
-  },
-  subLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  segmentedRow: {
-    flexDirection: 'row',
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: 3,
-    gap: 4,
-  },
-  segmentBtn: {
-    flex: 1,
-    paddingVertical: 8,
-    borderRadius: radius.sm,
-    alignItems: 'center',
-  },
-  segmentBtnSelected: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  segmentText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  segmentTextSelected: {
-    color: colors.accent,
-    fontWeight: '700',
-  },
-  helperCaption: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  newPresetBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: spacing.sm,
+    gap: 2,
+    paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
   },
-  newPresetText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accent,
+  groupCard: {
+    borderRadius: 16,
+    overflow: 'hidden',
   },
-  presetList: {
-    gap: spacing.sm,
+  groupPadding: {
+    padding: 14,
   },
-  presetRow: {
+  listRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.border,
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    minHeight: 56,
   },
-  presetRowActive: {
-    borderColor: colors.accent,
-    backgroundColor: colors.surfaceElevated,
-  },
-  presetInfo: {
+  listRowText: {
     flex: 1,
-    gap: 4,
+    gap: 2,
   },
   presetNameRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
+    gap: 8,
   },
-  presetName: {
+  insetDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginLeft: 46,
+  },
+  fullDivider: {
+    height: StyleSheet.hairlineWidth,
+  },
+  segmentedTrack: {
+    flexDirection: 'row',
+    borderRadius: 999,
+    padding: 3,
+    gap: 3,
+  },
+  segmentItem: {
     flex: 1,
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textPrimary,
+    minHeight: 36,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
   },
-  presetNameActive: {
-    color: colors.accent,
+  tonalChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
   },
-  customBadge: {
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: 4,
-    backgroundColor: colors.pillPurpleBg,
-    borderWidth: 1,
-    borderColor: colors.pillPurple,
-  },
-  customBadgeText: {
-    fontSize: 9,
-    fontWeight: '800',
-    color: '#D8B4FE',
-  },
-  presetSummary: {
-    fontSize: 11,
-    color: colors.textMuted,
-    paddingLeft: 26,
-  },
-  editRulesBtn: {
+  tonalIconTextBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: spacing.sm,
+    paddingHorizontal: 10,
     paddingVertical: 7,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  editRulesText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.md,
-  },
-  toggleTextWrap: {
-    flex: 1,
-    gap: 2,
-  },
-  toggleLabel: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  toggleDesc: {
-    fontSize: 11,
-    color: colors.textMuted,
-    lineHeight: 16,
-  },
-  divider: {
-    height: 1,
-    backgroundColor: colors.borderSubtle,
-  },
-  cutoffBox: {
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.sm,
-    gap: spacing.sm,
-  },
-  cutoffBoxDimmed: {
-    opacity: 0.5,
+    borderRadius: 999,
   },
   cutoffHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    marginBottom: 10,
   },
   cutoffInputWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.surface,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingHorizontal: spacing.sm,
-    height: 34,
-    minWidth: 88,
-  },
-  cutoffAffix: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textMuted,
-    marginRight: 2,
+    gap: 4,
+    paddingHorizontal: 12,
+    height: 36,
+    borderRadius: 10,
   },
   cutoffInput: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    flex: 1,
-    fontSize: 14,
-    color: colors.textPrimary,
+    minWidth: 52,
     textAlign: 'right',
     paddingVertical: 0,
   },
   cutoffChipsRow: {
     flexDirection: 'row',
-    gap: spacing.xs,
+    gap: 8,
   },
   cutoffChip: {
     flex: 1,
-    paddingVertical: 6,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
+    minHeight: 36,
+    borderRadius: 999,
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  cutoffChipActive: {
-    backgroundColor: colors.pillGoldBg,
-    borderColor: colors.pillGold,
-  },
-  cutoffChipText: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 12,
-    color: colors.textSecondary,
-  },
-  cutoffChipTextActive: {
-    color: '#FDE68A',
-    fontWeight: '800',
-  },
-  catalogBadge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-  },
-  catalogBadgeReady: {
-    backgroundColor: colors.pillGreenBg,
-    borderColor: colors.pillGreen,
-  },
-  catalogBadgeMissing: {
-    backgroundColor: colors.pillGoldBg,
-    borderColor: colors.warning,
-  },
-  catalogBadgeText: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    fontWeight: '800',
-  },
-  statsGrid: {
+  statsStrip: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
+    paddingVertical: 14,
+    paddingHorizontal: 10,
   },
-  statTile: {
-    width: '48%',
-    flexGrow: 1,
-    backgroundColor: colors.bg,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
+  statCell: {
+    flex: 1,
+    alignItems: 'center',
     gap: 2,
   },
-  statValue: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 16,
-    fontWeight: '800',
-    color: colors.textPrimary,
+  kvGroup: {
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 4,
+    gap: 8,
   },
-  statLabel: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
-  metaKvList: {
-    gap: 6,
-    backgroundColor: colors.bg,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-    padding: spacing.sm,
-  },
-  metaKvRow: {
+  kvRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: spacing.sm,
   },
-  metaKey: {
-    fontSize: 12,
-    color: colors.textMuted,
-  },
-  metaVal: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 12,
-    color: colors.textSecondary,
-  },
-  errorBanner: {
+  feedbackBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    padding: spacing.sm,
-    borderRadius: radius.sm,
-    backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
   },
-  errorText: {
-    flex: 1,
-    fontSize: 12,
-    color: '#FCA5A5',
-  },
-  successBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    padding: spacing.sm,
-    borderRadius: radius.sm,
-    backgroundColor: colors.pillGreenBg,
-    borderWidth: 1,
-    borderColor: colors.pillGreen,
-  },
-  successText: {
-    flex: 1,
-    fontSize: 12,
-    color: '#86EFAC',
-  },
-  syncProgressBox: {
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    padding: spacing.md,
-    gap: spacing.sm,
+  syncProgressWrap: {
+    gap: 10,
   },
   syncProgressHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
+    gap: 10,
   },
-  syncProgressText: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    color: colors.textPrimary,
-  },
-  syncProgressTrack: {
+  progressTrack: {
     height: 6,
-    width: '100%',
-    borderRadius: radius.pill,
-    backgroundColor: colors.border,
+    borderRadius: 3,
     overflow: 'hidden',
   },
-  syncProgressFill: {
+  progressFill: {
     height: '100%',
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
+    borderRadius: 3,
   },
-  cancelCatalogBtn: {
+  filledFullBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingVertical: 9,
+    gap: 8,
+    minHeight: 44,
+    borderRadius: 999,
+    paddingHorizontal: 18,
   },
-  cancelCatalogText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  updateCatalogBtn: {
+  tonalFullBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: spacing.sm,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 13,
-  },
-  updateCatalogText: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.textInverse,
-  },
-  diagBadgeCrash: {
-    backgroundColor: colors.dangerBg,
-    borderColor: colors.danger,
+    gap: 6,
+    minHeight: 40,
+    borderRadius: 999,
+    paddingHorizontal: 16,
   },
   diagActionGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: spacing.sm,
+    gap: 8,
   },
-  diagBtnPrimary: {
-    width: '48%',
+  diagBtn: {
     flexGrow: 1,
+    flexBasis: '46%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.sm,
-  },
-  diagBtnPrimaryText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: colors.textInverse,
-  },
-  diagBtnSecondary: {
-    width: '48%',
-    flexGrow: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: colors.accentMuted,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.accent,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.sm,
-  },
-  diagBtnSecondaryText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  diagBtnNeutral: {
-    width: '48%',
-    flexGrow: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingVertical: 10,
-    paddingHorizontal: spacing.sm,
-  },
-  diagBtnNeutralText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  diagBtnMutedText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  btnDisabled: {
-    opacity: 0.55,
-  },
-  btnPressed: {
-    opacity: 0.78,
+    minHeight: 42,
+    borderRadius: 999,
+    paddingHorizontal: 12,
   },
 });

@@ -1,123 +1,121 @@
 /**
- * Shared dark-mode design tokens for ManaDrain mobile UI.
- * Optimized for high-contrast glare legibility on a dark camera viewfinder
- * and instant peripheral recognition of 3-pill HUD & triage bucket colors.
+ * Backward-compatible theme facade + Material Design 3 barrel re-exports.
+ *
+ * All legacy `colors`, `spacing`, `radius` / `radii`, `typography`, `bucketTheme`,
+ * and `badgeToneColors` tokens map directly onto the Material Dark scheme so
+ * every screen and component stays 100% consistent with zero Tailwind slate or
+ * neon-cyan leakage.
+ *
+ * Prefer `useTheme()` from `../theme` (or `../theme/ThemeContext`) for reactive
+ * Dark / Light / System / Material You theming.
  */
 
 import type { FlagBadgeTone, TriageBucket } from '@manadrain/core';
+import {
+  type BadgeToneVisual,
+  type BucketVisual,
+  darkScheme,
+} from './theme/schemes';
+import { corner, space, tabularNums, typeScale } from './theme/tokens';
+
+export * from './theme/index';
 
 export const colors = {
-  // Base surfaces (obsidian slate)
-  bg: '#0B0E14',
-  surface: '#131822',
-  surfaceElevated: '#1A2130',
-  surfacePressed: '#222C3F',
-  overlay: 'rgba(11, 14, 20, 0.78)',
-  overlayStrong: 'rgba(11, 14, 20, 0.92)',
+  // Base surfaces (Material Dark neutral carbon)
+  bg: darkScheme.surface,
+  surface: darkScheme.surfaceContainerLow,
+  surfaceElevated: darkScheme.surfaceContainer,
+  surfacePressed: darkScheme.surfaceContainerHighest,
+  overlay: darkScheme.backdrop,
+  overlayStrong: darkScheme.scrimSurface,
 
   // Borders & hairlines
-  border: '#242E42',
-  borderSubtle: '#1B2231',
-  borderStrong: '#34425E',
+  border: darkScheme.outlineVariant,
+  borderSubtle: darkScheme.outlineVariant,
+  borderStrong: darkScheme.outline,
 
   // Typography
-  textPrimary: '#F3F6FC',
-  textSecondary: '#A3B1C6',
-  textMuted: '#6B7A93',
-  textInverse: '#0B0E14',
+  textPrimary: darkScheme.onSurface,
+  textSecondary: darkScheme.onSurfaceVariant,
+  textMuted: darkScheme.onSurfaceVariant,
+  textInverse: darkScheme.onPrimary,
 
-  // Primary brand accent (ManaDrain deep azure / cyan-indigo)
-  accent: '#38BDF8',
-  accentMuted: 'rgba(56, 189, 248, 0.16)',
+  // Primary brand accent (Material Cobalt)
+  accent: darkScheme.primary,
+  accentMuted: darkScheme.primaryContainer,
 
-  // 3-Pill HUD & Signal Tones (Section 5.3)
-  pillGreen: '#22C55E',
-  pillGreenBg: 'rgba(34, 197, 94, 0.18)',
-  pillGold: '#F59E0B',
-  pillGoldBg: 'rgba(245, 158, 11, 0.22)',
-  pillPurple: '#A855F7',
-  pillPurpleBg: 'rgba(168, 85, 247, 0.20)',
-  pillCyan: '#06B6D4',
-  pillCyanBg: 'rgba(6, 182, 212, 0.20)',
-  pillNeutral: '#94A3B8',
-  pillNeutralBg: 'rgba(148, 163, 184, 0.16)',
+  // Signal Tones (borderless M3 tonal palette)
+  pillGreen: darkScheme.signals.green.fg,
+  pillGreenBg: darkScheme.signals.green.bg,
+  pillGold: darkScheme.signals.gold.fg,
+  pillGoldBg: darkScheme.signals.gold.bg,
+  pillPurple: darkScheme.signals.staple.fg,
+  pillPurpleBg: darkScheme.signals.staple.bg,
+  pillCyan: darkScheme.signals.commander.fg,
+  pillCyanBg: darkScheme.signals.commander.bg,
+  pillNeutral: darkScheme.signals.neutral.fg,
+  pillNeutralBg: darkScheme.signals.neutral.bg,
 
   // Semantic statuses
-  success: '#22C55E',
-  warning: '#F59E0B',
-  danger: '#EF4444',
-  dangerBg: 'rgba(239, 68, 68, 0.16)',
+  success: darkScheme.signals.green.fg,
+  warning: darkScheme.signals.gold.fg,
+  danger: darkScheme.error,
+  dangerBg: darkScheme.errorContainer,
 
   // MTG Mana Color Identity Chips
-  manaW: '#F8F3D4',
-  manaU: '#38BDF8',
-  manaB: '#A78BFA',
-  manaR: '#F87171',
-  manaG: '#4ADE80',
-  manaC: '#94A3B8',
+  manaW: darkScheme.mana.W,
+  manaU: darkScheme.mana.U,
+  manaB: darkScheme.mana.B,
+  manaR: darkScheme.mana.R,
+  manaG: darkScheme.mana.G,
+  manaC: darkScheme.mana.C,
 } as const;
 
-export const bucketTheme: Record<
-  TriageBucket,
-  { color: string; bg: string; label: string; shortLabel: string }
-> = {
-  sell: {
-    color: colors.pillGold,
-    bg: colors.pillGoldBg,
-    label: 'Sell / Trade',
-    shortLabel: 'SELL',
-  },
-  commander: {
-    color: colors.pillCyan,
-    bg: colors.pillCyanBg,
-    label: 'Commander Pulls',
-    shortLabel: 'CMDR',
-  },
-  staple: {
-    color: colors.pillPurple,
-    bg: colors.pillPurpleBg,
-    label: 'EDH Staples',
-    shortLabel: 'STAPLE',
-  },
-  bulk: {
-    color: colors.pillNeutral,
-    bg: colors.pillNeutralBg,
-    label: 'Bulk / Discard',
-    shortLabel: 'BULK',
-  },
-};
+export const bucketTheme: Record<TriageBucket, BucketVisual> = darkScheme.buckets;
 
-export const badgeToneColors: Record<FlagBadgeTone, { text: string; bg: string; border: string }> = {
-  gold: { text: '#FDE68A', bg: colors.pillGoldBg, border: colors.pillGold },
-  green: { text: '#86EFAC', bg: colors.pillGreenBg, border: colors.pillGreen },
-  purple: { text: '#D8B4FE', bg: colors.pillPurpleBg, border: colors.pillPurple },
-  cyan: { text: '#67E8F9', bg: colors.pillCyanBg, border: colors.pillCyan },
-  neutral: { text: '#CBD5E1', bg: colors.pillNeutralBg, border: colors.borderStrong },
-};
+export const badgeToneColors: Record<FlagBadgeTone, BadgeToneVisual> =
+  darkScheme.badgeTones;
 
-export const spacing = {
-  xs: 4,
-  sm: 8,
-  md: 12,
-  lg: 16,
-  xl: 24,
-  xxl: 32,
+export const spacing = space;
+
+export const radii = {
+  xs: corner.xs,
+  sm: corner.sm,
+  md: corner.md,
+  lg: corner.lg,
+  xl: corner.xl,
+  pill: corner.full,
+  full: corner.full,
 } as const;
 
-export const radius = {
-  sm: 6,
-  md: 10,
-  lg: 14,
-  pill: 999,
-} as const;
+export const radius = radii;
 
 export const typography = {
-  title: { fontSize: 22, fontWeight: '700' as const, color: colors.textPrimary },
-  heading: { fontSize: 17, fontWeight: '600' as const, color: colors.textPrimary },
-  body: { fontSize: 15, fontWeight: '400' as const, color: colors.textPrimary },
-  caption: { fontSize: 13, fontWeight: '400' as const, color: colors.textSecondary },
-  micro: { fontSize: 11, fontWeight: '600' as const, color: colors.textMuted },
-  mono: { fontSize: 13, fontWeight: '600' as const, fontVariant: ['tabular-nums' as const] },
+  title: {
+    ...typeScale.titleLarge,
+    color: darkScheme.onSurface,
+  },
+  heading: {
+    ...typeScale.titleMedium,
+    color: darkScheme.onSurface,
+  },
+  body: {
+    ...typeScale.bodyLarge,
+    color: darkScheme.onSurface,
+  },
+  caption: {
+    ...typeScale.bodySmall,
+    color: darkScheme.onSurfaceVariant,
+  },
+  micro: {
+    ...typeScale.labelSmall,
+    color: darkScheme.onSurfaceVariant,
+  },
+  mono: {
+    ...typeScale.labelMedium,
+    ...tabularNums,
+    fontWeight: '600' as const,
+  },
 } as const;
 
 export const theme = {
@@ -126,5 +124,6 @@ export const theme = {
   badgeToneColors,
   spacing,
   radius,
+  radii,
   typography,
 } as const;

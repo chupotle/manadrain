@@ -41,14 +41,7 @@ import { useCollectionStore } from '../../src/store/collectionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import { useSettingsStore } from '../../src/store/settingsStore';
 import { useWatchlistStore } from '../../src/store/watchlistStore';
-import {
-  badgeToneColors,
-  bucketTheme,
-  colors,
-  radius,
-  spacing,
-  typography,
-} from '../../src/theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../../src/theme';
 
 type FinishFilter = 'all' | Finish;
 type BucketFilter = 'all' | TriageBucket;
@@ -134,6 +127,9 @@ async function shareContainerCsv(
 }
 
 export default function CollectionScreen() {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+
   const containers = useCollectionStore((s) => s.containers);
   const entriesByContainer = useCollectionStore((s) => s.entriesByContainer);
   const hydrateCollection = useCollectionStore((s) => s.hydrate);
@@ -439,7 +435,7 @@ export default function CollectionScreen() {
 
   const renderEntryRow = useCallback(
     ({ item }: { item: EnrichedCollectionEntry }) => {
-      const bTheme = bucketTheme[item.evaluation.bucket];
+      const bTheme = scheme.buckets[item.evaluation.bucket];
       const topHit = item.evaluation.topCommanderHit ?? item.commanderHits[0] ?? null;
       const extraHitCount = Math.max(
         0,
@@ -450,6 +446,7 @@ export default function CollectionScreen() {
 
       return (
         <Pressable
+          android_ripple={{ color: scheme.ripple }}
           onPress={() => setEditingEntry(item)}
           style={({ pressed }) => [styles.entryCard, pressed && styles.entryCardPressed]}
         >
@@ -472,18 +469,18 @@ export default function CollectionScreen() {
                 {item.entry.finish !== 'nonfoil' && (
                   <View style={styles.finishTag}>
                     <Text style={styles.finishTagText}>
-                      {item.entry.finish === 'etched' ? 'ETCHED' : 'FOIL'}
+                      {item.entry.finish === 'etched' ? 'Etched' : 'Foil'}
                     </Text>
                   </View>
                 )}
                 {item.entry.isMisprint && (
                   <View style={styles.attrTag}>
-                    <Text style={styles.attrTagText}>MISPRINT</Text>
+                    <Text style={styles.attrTagText}>Misprint</Text>
                   </View>
                 )}
                 {item.entry.isAltered && (
                   <View style={styles.attrTag}>
-                    <Text style={styles.attrTagText}>ALTER</Text>
+                    <Text style={styles.attrTagText}>Alter</Text>
                   </View>
                 )}
               </View>
@@ -498,7 +495,7 @@ export default function CollectionScreen() {
               <View
                 style={[
                   styles.bucketMiniBadge,
-                  { backgroundColor: bTheme.bg, borderColor: bTheme.color },
+                  { backgroundColor: bTheme.bg },
                 ]}
               >
                 <Text style={[styles.bucketMiniText, { color: bTheme.color }]}>
@@ -515,12 +512,11 @@ export default function CollectionScreen() {
                 style={[
                   styles.signalChip,
                   {
-                    backgroundColor: badgeToneColors.purple.bg,
-                    borderColor: badgeToneColors.purple.border,
+                    backgroundColor: scheme.badgeTones.purple.bg,
                   },
                 ]}
               >
-                <Text style={[styles.signalChipText, { color: badgeToneColors.purple.text }]}>
+                <Text style={[styles.signalChipText, { color: scheme.badgeTones.purple.text }]}>
                   EDH #{item.oracle.edhrecRank}
                   {item.oracle.globalPlayratePct !== null
                     ? ` · ${Math.round(item.oracle.globalPlayratePct)}%`
@@ -534,13 +530,12 @@ export default function CollectionScreen() {
                 style={[
                   styles.signalChip,
                   {
-                    backgroundColor: badgeToneColors.cyan.bg,
-                    borderColor: badgeToneColors.cyan.border,
+                    backgroundColor: scheme.badgeTones.cyan.bg,
                   },
                 ]}
               >
                 <Text
-                  style={[styles.signalChipText, { color: badgeToneColors.cyan.text }]}
+                  style={[styles.signalChipText, { color: scheme.badgeTones.cyan.text }]}
                   numberOfLines={1}
                 >
                   {topHit.commanderName} {Math.round(topHit.inclusionPct)}% (
@@ -560,7 +555,7 @@ export default function CollectionScreen() {
         </Pressable>
       );
     },
-    [],
+    [scheme, styles],
   );
 
   const openedValuation = openedContainer
@@ -572,7 +567,7 @@ export default function CollectionScreen() {
       {/* Persistent Top Action Header */}
       <View style={styles.topActionBar}>
         <View style={styles.marketplacePill}>
-          <Ionicons name="pricetag-outline" size={13} color={colors.pillGreen} />
+          <Ionicons name="pricetag-outline" size={13} color={scheme.signals.green.fg} />
           <Text style={styles.marketplacePillText}>
             {PROVIDER_LABELS[pricingProvider]} ({defaultCurrency})
           </Text>
@@ -584,7 +579,7 @@ export default function CollectionScreen() {
           accessibilityRole="button"
           accessibilityLabel="Import or Triage CSV"
         >
-          <Ionicons name="cloud-upload-outline" size={16} color={colors.textInverse} />
+          <Ionicons name="cloud-upload-outline" size={16} color={scheme.onPrimary} />
           <Text style={styles.importCsvBtnText}>Import / Triage CSV</Text>
         </Pressable>
       </View>
@@ -617,7 +612,7 @@ export default function CollectionScreen() {
                 style={styles.backToListBtn}
                 accessibilityLabel="Back to containers"
               >
-                <Ionicons name="chevron-back" size={18} color={colors.textPrimary} />
+                <Ionicons name="chevron-back" size={18} color={scheme.primary} />
                 <Text style={styles.backToListText}>Containers</Text>
               </Pressable>
 
@@ -657,7 +652,7 @@ export default function CollectionScreen() {
                 onPress={() => handleExportCurrentContainer('manabox')}
                 style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
               >
-                <Ionicons name="share-outline" size={14} color={colors.accent} />
+                <Ionicons name="share-outline" size={14} color={scheme.onPrimaryContainer} />
                 <Text style={styles.exportBtnText}>Export ManaBox CSV</Text>
               </Pressable>
 
@@ -665,7 +660,7 @@ export default function CollectionScreen() {
                 onPress={() => handleExportCurrentContainer('moxfield')}
                 style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
               >
-                <Ionicons name="share-outline" size={14} color={colors.accent} />
+                <Ionicons name="share-outline" size={14} color={scheme.onPrimaryContainer} />
                 <Text style={styles.exportBtnText}>Export Moxfield CSV</Text>
               </Pressable>
             </View>
@@ -674,19 +669,19 @@ export default function CollectionScreen() {
           {/* Search & Multi-Facet Filter Bar */}
           <View style={styles.filterSection}>
             <View style={styles.searchBox}>
-              <Ionicons name="search-outline" size={16} color={colors.textMuted} />
+              <Ionicons name="search-outline" size={18} color={scheme.onSurfaceVariant} />
               <TextInput
                 value={searchQuery}
                 onChangeText={setSearchQuery}
                 placeholder="Search cards, set, notes, commander..."
-                placeholderTextColor={colors.textMuted}
+                placeholderTextColor={scheme.onSurfaceVariant}
                 style={styles.searchInput}
                 autoCapitalize="none"
                 autoCorrect={false}
               />
               {searchQuery.length > 0 && (
                 <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
-                  <Ionicons name="close-circle" size={16} color={colors.textMuted} />
+                  <Ionicons name="close-circle" size={18} color={scheme.onSurfaceVariant} />
                 </Pressable>
               )}
             </View>
@@ -775,7 +770,7 @@ export default function CollectionScreen() {
             showsVerticalScrollIndicator={false}
             ListEmptyComponent={
               <View style={styles.emptyEntries}>
-                <Ionicons name="albums-outline" size={32} color={colors.textMuted} />
+                <Ionicons name="albums-outline" size={32} color={scheme.onSurfaceVariant} />
                 <Text style={styles.emptyEntriesTitle}>
                   {enrichedEntries.length === 0
                     ? 'This container is empty'
@@ -824,339 +819,323 @@ export default function CollectionScreen() {
   );
 }
 
-const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-    backgroundColor: colors.bg,
-  },
-  topActionBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  marketplacePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 5,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillGreenBg,
-    borderWidth: 1,
-    borderColor: colors.pillGreen,
-  },
-  marketplacePillText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#86EFAC',
-  },
-  importCsvBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    backgroundColor: colors.accent,
-  },
-  importCsvBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-  pressed: {
-    opacity: 0.8,
-  },
-  overviewWrap: {
-    flex: 1,
-    padding: spacing.md,
-  },
-  detailWrap: {
-    flex: 1,
-    padding: spacing.md,
-    gap: spacing.md,
-  },
-  detailHeaderCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  detailHeaderTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  backToListBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 2,
-  },
-  backToListText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.accent,
-  },
-  detailExcludedBadge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillPurpleBg,
-    borderWidth: 1,
-    borderColor: colors.pillPurple,
-  },
-  detailExcludedText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#D8B4FE',
-  },
-  detailTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  detailTitleCol: {
-    flex: 1,
-    gap: 2,
-  },
-  detailTitle: {
-    ...typography.title,
-    fontSize: 20,
-  },
-  detailSubtitle: {
-    ...typography.caption,
-    fontSize: 12,
-  },
-  detailValueCol: {
-    alignItems: 'flex-end',
-  },
-  detailTotalValue: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: colors.pillGreen,
-    fontVariant: ['tabular-nums'],
-  },
-  detailProviderSub: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textMuted,
-  },
-  exportBtnRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-  },
-  exportBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  exportBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  filterSection: {
-    gap: spacing.sm,
-  },
-  searchBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    gap: spacing.sm,
-  },
-  searchInput: {
-    flex: 1,
-    fontSize: 14,
-    color: colors.textPrimary,
-    padding: 0,
-  },
-  filterChipRow: {
-    gap: spacing.xs + 2,
-    alignItems: 'center',
-  },
-  filterChip: {
-    paddingHorizontal: spacing.sm + 2,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  filterChipActive: {
-    backgroundColor: colors.accentMuted,
-    borderColor: colors.accent,
-  },
-  filterChipText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  filterChipTextActive: {
-    color: colors.accent,
-  },
-  filterDivider: {
-    width: 1,
-    height: 18,
-    backgroundColor: colors.border,
-    marginHorizontal: 2,
-  },
-  entriesListContent: {
-    gap: spacing.sm,
-    paddingBottom: spacing.xxl,
-  },
-  entryCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.xs + 2,
-  },
-  entryCardPressed: {
-    backgroundColor: colors.surfacePressed,
-  },
-  entryTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  qtyPill: {
-    minWidth: 34,
-    paddingHorizontal: 6,
-    paddingVertical: 5,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-    alignItems: 'center',
-  },
-  qtyPillText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  entryTitleCol: {
-    flex: 1,
-    gap: 3,
-  },
-  entryName: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: colors.textPrimary,
-  },
-  entrySubRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 5,
-  },
-  entryMeta: {
-    fontSize: 12,
-    color: colors.textMuted,
-  },
-  finishTag: {
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: 4,
-    backgroundColor: colors.pillGoldBg,
-  },
-  finishTagText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#FDE68A',
-  },
-  attrTag: {
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: 4,
-    backgroundColor: colors.dangerBg,
-  },
-  attrTagText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#FCA5A5',
-  },
-  entryPriceCol: {
-    alignItems: 'flex-end',
-    gap: 4,
-  },
-  entryPriceText: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  bucketMiniBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-  },
-  bucketMiniText: {
-    fontSize: 10,
-    fontWeight: '800',
-  },
-  entrySignalsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: 6,
-  },
-  signalChip: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    maxWidth: '100%',
-  },
-  signalChipText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  notesPreview: {
-    fontSize: 11,
-    fontStyle: 'italic',
-    color: colors.textMuted,
-    flexShrink: 1,
-  },
-  emptyEntries: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.xxl,
-    paddingHorizontal: spacing.lg,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.xs + 2,
-  },
-  emptyEntriesTitle: {
-    ...typography.heading,
-  },
-  emptyEntriesSub: {
-    ...typography.caption,
-    textAlign: 'center',
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    screen: {
+      flex: 1,
+      backgroundColor: scheme.surface,
+    },
+    topActionBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: 10,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: scheme.outlineVariant,
+      gap: tokens.space.sm,
+    },
+    marketplacePill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.green.bg,
+    },
+    marketplacePillText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.signals.green.fg,
+      fontWeight: '600',
+    },
+    importCsvBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      paddingHorizontal: 14,
+      minHeight: 36,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+    },
+    importCsvBtnText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimary,
+      fontWeight: '600',
+    },
+    pressed: {
+      opacity: 0.85,
+    },
+    overviewWrap: {
+      flex: 1,
+      padding: tokens.space.lg,
+    },
+    detailWrap: {
+      flex: 1,
+      paddingHorizontal: tokens.space.lg,
+      paddingTop: tokens.space.md,
+      gap: tokens.space.md,
+    },
+    detailHeaderCard: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      padding: tokens.space.lg,
+      gap: tokens.space.sm,
+    },
+    detailHeaderTop: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    },
+    backToListBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingVertical: 2,
+    },
+    backToListText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.primary,
+    },
+    detailExcludedBadge: {
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.staple.bg,
+    },
+    detailExcludedText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.signals.staple.fg,
+    },
+    detailTitleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+    },
+    detailTitleCol: {
+      flex: 1,
+      gap: 2,
+    },
+    detailTitle: {
+      ...tokens.typeScale.titleLarge,
+      color: scheme.onSurface,
+    },
+    detailSubtitle: {
+      ...tokens.typeScale.bodySmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurfaceVariant,
+    },
+    detailValueCol: {
+      alignItems: 'flex-end',
+    },
+    detailTotalValue: {
+      ...tokens.typeScale.titleLarge,
+      ...tokens.tabularNums,
+      color: scheme.signals.green.fg,
+    },
+    detailProviderSub: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+    },
+    exportBtnRow: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+      marginTop: tokens.space.xs,
+    },
+    exportBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      minHeight: 38,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+    },
+    exportBtnText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    filterSection: {
+      gap: tokens.space.sm,
+    },
+    searchBox: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: scheme.surfaceContainerHigh,
+      borderRadius: tokens.corner.full,
+      paddingHorizontal: 16,
+      height: 44,
+      gap: tokens.space.sm,
+    },
+    searchInput: {
+      flex: 1,
+      ...tokens.typeScale.bodyMedium,
+      color: scheme.onSurface,
+      padding: 0,
+    },
+    filterChipRow: {
+      gap: 6,
+      alignItems: 'center',
+    },
+    filterChip: {
+      paddingHorizontal: 12,
+      minHeight: 32,
+      justifyContent: 'center',
+      borderRadius: tokens.corner.sm,
+      backgroundColor: 'transparent',
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: scheme.outlineVariant,
+    },
+    filterChipActive: {
+      backgroundColor: scheme.primaryContainer,
+      borderColor: 'transparent',
+    },
+    filterChipText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onSurfaceVariant,
+    },
+    filterChipTextActive: {
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    filterDivider: {
+      width: StyleSheet.hairlineWidth,
+      height: 18,
+      backgroundColor: scheme.outlineVariant,
+      marginHorizontal: 2,
+    },
+    entriesListContent: {
+      paddingBottom: tokens.space.xxl,
+    },
+    entryCard: {
+      paddingVertical: 12,
+      paddingHorizontal: 4,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: scheme.outlineVariant,
+      gap: 6,
+    },
+    entryCardPressed: {
+      backgroundColor: scheme.surfaceContainerLow,
+    },
+    entryTopRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    qtyPill: {
+      minWidth: 34,
+      paddingHorizontal: 6,
+      paddingVertical: 5,
+      borderRadius: tokens.corner.sm,
+      backgroundColor: scheme.surfaceContainerHigh,
+      alignItems: 'center',
+    },
+    qtyPillText: {
+      ...tokens.typeScale.labelLarge,
+      ...tokens.tabularNums,
+      color: scheme.onSurface,
+    },
+    entryTitleCol: {
+      flex: 1,
+      gap: 2,
+    },
+    entryName: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    entrySubRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      flexWrap: 'wrap',
+      gap: 6,
+    },
+    entryMeta: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    finishTag: {
+      paddingHorizontal: 6,
+      paddingVertical: 1,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.gold.bg,
+    },
+    finishTagText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.signals.gold.fg,
+      fontWeight: '600',
+    },
+    attrTag: {
+      paddingHorizontal: 6,
+      paddingVertical: 1,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.errorContainer,
+    },
+    attrTagText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onErrorContainer,
+      fontWeight: '600',
+    },
+    entryPriceCol: {
+      alignItems: 'flex-end',
+      gap: 4,
+    },
+    entryPriceText: {
+      ...tokens.typeScale.titleSmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurface,
+    },
+    bucketMiniBadge: {
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+    },
+    bucketMiniText: {
+      ...tokens.typeScale.labelSmall,
+      fontWeight: '600',
+    },
+    entrySignalsRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      gap: 6,
+    },
+    signalChip: {
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      maxWidth: '100%',
+    },
+    signalChipText: {
+      ...tokens.typeScale.labelSmall,
+      fontWeight: '500',
+    },
+    notesPreview: {
+      ...tokens.typeScale.bodySmall,
+      fontStyle: 'italic',
+      color: scheme.onSurfaceVariant,
+      flexShrink: 1,
+    },
+    emptyEntries: {
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: tokens.space.xxl,
+      paddingHorizontal: tokens.space.lg,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      gap: 6,
+    },
+    emptyEntriesTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    emptyEntriesSub: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+      textAlign: 'center',
+    },
+  });
+}

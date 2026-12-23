@@ -1,5 +1,4 @@
 import { Stack } from 'expo-router';
-import { StatusBar } from 'expo-status-bar';
 import { useEffect, useRef, useState } from 'react';
 import { AppState, type AppStateStatus, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -20,7 +19,75 @@ import {
   hasAppServices,
   initializeAppContext,
 } from '../src/store/appContext';
-import { colors, spacing, typography } from '../src/theme';
+import { ThemeProvider, useTheme } from '../src/theme';
+
+function RootContent({
+  ready,
+  bootError,
+}: {
+  ready: boolean;
+  bootError: string | null;
+}) {
+  const { scheme, tokens } = useTheme();
+
+  return (
+    <AppErrorBoundary>
+      {bootError ? (
+        <View
+          style={[
+            styles.center,
+            { backgroundColor: scheme.surface, padding: tokens.space.xl, gap: tokens.space.sm },
+          ]}
+        >
+          <ManaDrainIcon size={56} framed accessibilityLabel="ManaDrain" />
+          <Text style={[tokens.typeScale.titleMedium, { color: scheme.onSurface }]}>
+            ManaDrain Initialization Error
+          </Text>
+          <Text
+            style={[
+              tokens.typeScale.bodySmall,
+              { color: scheme.error, textAlign: 'center' },
+            ]}
+          >
+            {bootError}
+          </Text>
+        </View>
+      ) : !ready ? (
+        <View
+          style={[
+            styles.center,
+            { backgroundColor: scheme.surface, padding: tokens.space.xl, gap: tokens.space.sm },
+          ]}
+        >
+          <ManaDrainIcon size={76} animated accessibilityLabel="ManaDrain" />
+          <Text style={[tokens.typeScale.titleLarge, { color: scheme.onSurface }]}>
+            ManaDrain
+          </Text>
+          <Text
+            style={[
+              tokens.typeScale.bodySmall,
+              { color: scheme.onSurfaceVariant },
+            ]}
+          >
+            Initializing offline catalog...
+          </Text>
+        </View>
+      ) : (
+        <View style={[styles.root, { backgroundColor: scheme.surface }]}>
+          <Stack
+            screenOptions={{
+              headerShown: false,
+              contentStyle: { backgroundColor: scheme.surface },
+            }}
+          >
+            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          </Stack>
+          <CatalogSyncBanner />
+        </View>
+      )}
+    </AppErrorBoundary>
+  );
+}
 
 export default function RootLayout() {
   const [ready, setReady] = useState(hasAppServices());
@@ -89,34 +156,9 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
-        <StatusBar style="light" backgroundColor={colors.bg} />
-        <AppErrorBoundary>
-          {bootError ? (
-            <View style={styles.center}>
-              <ManaDrainIcon size={56} framed accessibilityLabel="ManaDrain" />
-              <Text style={typography.heading}>ManaDrain Initialization Error</Text>
-              <Text style={styles.errorText}>{bootError}</Text>
-            </View>
-          ) : !ready ? (
-            <View style={styles.center}>
-              <ManaDrainIcon size={76} animated accessibilityLabel="ManaDrain" />
-              <Text style={typography.title}>ManaDrain</Text>
-              <Text style={typography.caption}>Initializing offline catalog...</Text>
-            </View>
-          ) : (
-            <View style={styles.root}>
-              <Stack
-                screenOptions={{
-                  headerShown: false,
-                  contentStyle: { backgroundColor: colors.bg },
-                }}
-              >
-                <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-              </Stack>
-              <CatalogSyncBanner />
-            </View>
-          )}
-        </AppErrorBoundary>
+        <ThemeProvider>
+          <RootContent ready={ready} bootError={bootError} />
+        </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -125,19 +167,10 @@ export default function RootLayout() {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: colors.bg,
   },
   center: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: spacing.xl,
-    backgroundColor: colors.bg,
-    gap: spacing.sm,
-  },
-  errorText: {
-    ...typography.caption,
-    color: colors.danger,
-    textAlign: 'center',
   },
 });

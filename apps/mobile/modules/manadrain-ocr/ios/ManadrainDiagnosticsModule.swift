@@ -134,4 +134,12 @@ public class ManadrainDiagnostics: NSObject {
       resolve(nil)
     }
   }
+
+  @objc(getMaterialYouPalette:rejecter:)
+  public func getMaterialYouPalette(
+    _ resolve: @escaping (Any?) -> Void,
+    rejecter reject: @escaping (String?, String?, Error?) -> Void
+  ) {
+    resolve(["supported": false])
+  }
 }
