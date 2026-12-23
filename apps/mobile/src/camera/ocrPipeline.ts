@@ -681,15 +681,33 @@ export function processOcrFrame(
         };
       }
 
-      if (fullMatch.printingAmbiguous && deps.refinePrinting) {
+      const matchedIsFoilOnly = (printing.finishesMask & 1) === 0;
+      if ((fullMatch.printingAmbiguous || matchedIsFoilOnly) && deps.refinePrinting) {
         const allPrintings = deps.catalogQueries.findPrintingsForOracle(card.oracleId);
-        if (allPrintings.length > 1) {
+        const hasNonFoilPrinting = allPrintings.some((p) => (p.finishesMask & 1) !== 0);
+        if (allPrintings.length > 1 && (fullMatch.printingAmbiguous || hasNonFoilPrinting)) {
+          const setLockCodes = deps.getSetLockCodes?.() ?? [];
+          const pricingProvider = deps.getPricingProvider?.() ?? 'tcgplayer';
+          const priceCentsByScryfallId = deps.catalogQueries.getPrintingPricesForOracle?.(
+            card.oracleId,
+            pricingProvider,
+          );
+          const safeFallback =
+            selectPrinting(allPrintings, {
+              setCode: null,
+              collectorNorm: null,
+              setLockCodes,
+              canonicalScryfallId: card.canonicalScryfallId,
+              quickMode: true,
+              priceCentsByScryfallId,
+            }).printing ?? printing;
+
           state.voter.reset();
           state.pendingPrintingHold = {
             oracleCard: card,
             normalizedTitle: fullNormTitle,
             candidatePrintings: allPrintings,
-            fallbackPrinting: printing,
+            fallbackPrinting: safeFallback,
             matchSource: 'art_hash',
             needsDisambiguation: false,
             startedAtMs: timestampMs,

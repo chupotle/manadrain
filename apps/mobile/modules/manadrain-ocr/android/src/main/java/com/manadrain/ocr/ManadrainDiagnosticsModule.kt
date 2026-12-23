@@ -535,7 +535,7 @@ class ManadrainDiagnosticsModule(
       }
     }
 
-    private fun isCrashExitReason(reason: Int): Boolean {
+    private fun isCrashExitReason(reason: Int, importance: Int): Boolean {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
         return false
       }
@@ -544,10 +544,11 @@ class ManadrainDiagnosticsModule(
         ApplicationExitInfo.REASON_CRASH_NATIVE,
         ApplicationExitInfo.REASON_ANR,
         ApplicationExitInfo.REASON_SIGNALED,
-        ApplicationExitInfo.REASON_LOW_MEMORY,
         ApplicationExitInfo.REASON_INITIALIZATION_FAILURE,
         ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
         -> true
+        ApplicationExitInfo.REASON_LOW_MEMORY ->
+          importance < ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED
         else -> false
       }
     }
@@ -575,7 +576,7 @@ class ManadrainDiagnosticsModule(
             continue
           }
           val reasonLabel = exitReasonName(info.reason)
-          if (isCrashExitReason(info.reason)) {
+          if (isCrashExitReason(info.reason, info.importance)) {
             hasNewCrash = true
           }
           val safeProcName = TombstoneProtoDecoder.sanitizeControlChars(info.processName ?: "")
