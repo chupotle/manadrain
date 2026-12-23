@@ -24,8 +24,14 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   version: process.env.MANADRAIN_APP_VERSION ?? mobilePkg.version,
   scheme: 'manadrain',
   orientation: 'portrait',
+  icon: './assets/icon.png',
   userInterfaceStyle: 'dark',
   newArchEnabled: true,
+  splash: {
+    image: './assets/splash-icon.png',
+    resizeMode: 'contain',
+    backgroundColor: '#0B1324',
+  },
   ios: {
     bundleIdentifier: 'com.manadrain.app',
     buildNumber: IOS_BUILD_NUMBER,
@@ -41,8 +47,13 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     edgeToEdgeEnabled: true,
     permissions: ['android.permission.CAMERA'],
     adaptiveIcon: {
-      backgroundColor: '#0B0E14',
+      foregroundImage: './assets/adaptive-icon.png',
+      monochromeImage: './assets/adaptive-icon-monochrome.png',
+      backgroundColor: '#0B1324',
     },
+  },
+  web: {
+    favicon: './assets/favicon.png',
   },
   plugins: [
     'expo-router',

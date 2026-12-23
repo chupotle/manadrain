@@ -8,7 +8,6 @@ import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
 import React, { useEffect, useRef } from 'react';
 import {
-  ActivityIndicator,
   Animated,
   Pressable,
   StyleSheet,
@@ -23,6 +22,7 @@ import {
 import { getAppServices, hasAppServices } from '../store/serviceRegistry';
 import { useSettingsStore } from '../store/settingsStore';
 import { colors, radius, spacing } from '../theme';
+import { ManaDrainIcon } from './ManaDrainIcon';
 
 export function resolveCatalogManifestUrl(): string {
   const fromConfig = Constants.expoConfig?.extra?.catalogManifestUrl;
@@ -227,6 +227,13 @@ export function CatalogSyncBanner() {
     return null;
   }
 
+  const isDownloadingOrExtracting =
+    activeStage === 'checking' ||
+    activeStage === 'downloading' ||
+    activeStage === 'verifying' ||
+    activeStage === 'decompressing' ||
+    activeStage === 'swapping';
+
   const statusText = formatCatalogSyncStatusText(
     activeStage,
     catalogBytesWritten,
@@ -242,23 +249,31 @@ export function CatalogSyncBanner() {
   return (
     <View style={[styles.wrapper, { top: topOffset }]} pointerEvents="box-none">
       <View style={styles.card}>
-        <View style={styles.topRow}>
-          <ActivityIndicator size="small" color={colors.accent} />
-          <Text style={styles.statusText} numberOfLines={1}>
-            {statusText}
-          </Text>
-          <Pressable
-            style={({ pressed }) => [styles.skipBtn, pressed && styles.pressed]}
-            onPress={skipCatalogUpdate}
-            hitSlop={6}
-            accessibilityRole="button"
-          >
-            <Text style={styles.skipBtnText}>Skip for now</Text>
-          </Pressable>
-        </View>
+        <View style={styles.syncRow}>
+          <ManaDrainIcon
+            size={40}
+            animated={isDownloadingOrExtracting}
+            accessibilityLabel="Syncing ManaDrain offline catalog"
+          />
+          <View style={styles.syncBody}>
+            <View style={styles.topRow}>
+              <Text style={styles.statusText} numberOfLines={1}>
+                {statusText}
+              </Text>
+              <Pressable
+                style={({ pressed }) => [styles.skipBtn, pressed && styles.pressed]}
+                onPress={skipCatalogUpdate}
+                hitSlop={6}
+                accessibilityRole="button"
+              >
+                <Text style={styles.skipBtnText}>Skip for now</Text>
+              </Pressable>
+            </View>
 
-        <View style={styles.progressTrack}>
-          <Animated.View style={[styles.progressFill, { width: barWidth }]} />
+            <View style={styles.progressTrack}>
+              <Animated.View style={[styles.progressFill, { width: barWidth }]} />
+            </View>
+          </View>
         </View>
       </View>
     </View>
@@ -290,6 +305,15 @@ const styles = StyleSheet.create({
   },
   errorCard: {
     borderColor: colors.danger,
+  },
+  syncRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  syncBody: {
+    flex: 1,
+    gap: spacing.sm,
   },
   topRow: {
     flexDirection: 'row',

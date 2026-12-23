@@ -10,9 +10,9 @@ import type {
   PriceMetric,
   PricingProvider,
 } from '@manadrain/core';
+import Constants from 'expo-constants';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -25,6 +25,7 @@ import {
   formatCatalogSyncStatusText,
   resolveCatalogManifestUrl,
 } from '../../src/components/CatalogSyncBanner';
+import { ManaDrainIcon } from '../../src/components/ManaDrainIcon';
 import {
   PresetRuleEditor,
   summarizePresetRules,
@@ -263,6 +264,7 @@ export default function SettingsScreen() {
     () => presets.find((p) => p.id === activePresetId) ?? presets[0] ?? null,
     [presets, activePresetId],
   );
+  const appVersion = Constants.expoConfig?.version ?? '0.2.3';
 
   return (
     <ScrollView
@@ -270,6 +272,57 @@ export default function SettingsScreen() {
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
+      {/* Brand / About Header Card */}
+      <View style={styles.aboutCard}>
+        <ManaDrainIcon size={44} framed accessibilityLabel="ManaDrain" />
+        <View style={styles.aboutBody}>
+          <View style={styles.aboutTitleRow}>
+            <Text style={styles.aboutTitle}>ManaDrain</Text>
+            <Text style={styles.aboutVersion}>v{appVersion}</Text>
+          </View>
+          <Text style={styles.aboutSubtitle} numberOfLines={1}>
+            {isCatalogSyncing
+              ? 'Syncing offline card catalog...'
+              : catalogAttached
+                ? `Offline catalog v${catalogVersion} · ${
+                    catalogStats
+                      ? `${catalogStats.oracleCount.toLocaleString()} cards`
+                      : 'Ready'
+                  }`
+                : 'Offline catalog not downloaded · Live fallback'}
+          </Text>
+        </View>
+        <View
+          style={[
+            styles.catalogBadge,
+            isCatalogSyncing
+              ? styles.catalogBadgeSyncing
+              : catalogAttached
+                ? styles.catalogBadgeReady
+                : styles.catalogBadgeMissing,
+          ]}
+        >
+          <Text
+            style={[
+              styles.catalogBadgeText,
+              {
+                color: isCatalogSyncing
+                  ? colors.accent
+                  : catalogAttached
+                    ? '#86EFAC'
+                    : '#FDE68A',
+              },
+            ]}
+          >
+            {isCatalogSyncing
+              ? 'SYNCING'
+              : catalogAttached
+                ? `v${catalogVersion}`
+                : 'LIVE'}
+          </Text>
+        </View>
+      </View>
+
       {/* 0. Lookup Mode: Offline Catalog (Recommended) | Live Online */}
       <View style={styles.sectionCard}>
         <View style={styles.sectionHeader}>
@@ -731,7 +784,7 @@ export default function SettingsScreen() {
         {isCatalogSyncing ? (
           <View style={styles.syncProgressBox}>
             <View style={styles.syncProgressHeader}>
-              <ActivityIndicator size="small" color={colors.accent} />
+              <ManaDrainIcon size={36} animated />
               <Text style={styles.syncProgressText} numberOfLines={2}>
                 {formatCatalogSyncStatusText(
                   catalogSyncStage,
@@ -818,6 +871,45 @@ const styles = StyleSheet.create({
     padding: spacing.lg,
     gap: spacing.md,
     paddingBottom: spacing.xxl,
+  },
+  aboutCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    backgroundColor: '#0B1324',
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    padding: spacing.md,
+  },
+  aboutBody: {
+    flex: 1,
+    gap: 2,
+  },
+  aboutTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: spacing.xs,
+  },
+  aboutTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    letterSpacing: 0.2,
+  },
+  aboutVersion: {
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    color: colors.accent,
+  },
+  aboutSubtitle: {
+    fontSize: 12,
+    color: colors.textSecondary,
+  },
+  catalogBadgeSyncing: {
+    backgroundColor: colors.accentMuted,
+    borderColor: colors.accent,
   },
   sectionCard: {
     backgroundColor: colors.surface,

@@ -31,6 +31,7 @@ import {
   formatCatalogSyncStatusText,
   resolveCatalogManifestUrl,
 } from '../../src/components/CatalogSyncBanner';
+import { ManaDrainIcon } from '../../src/components/ManaDrainIcon';
 import {
   ColorIdentityPips,
   CommanderHitPills,
@@ -343,7 +344,11 @@ export default function SearchScreen() {
       {lookupMode === 'offline' && !catalogAttached ? (
         <View style={styles.readinessBanner}>
           <View style={styles.readinessLeft}>
-            <Ionicons name="cloud-offline-outline" size={20} color={colors.warning} />
+            {isCatalogSyncing ? (
+              <ManaDrainIcon size={32} animated />
+            ) : (
+              <Ionicons name="cloud-offline-outline" size={20} color={colors.warning} />
+            )}
             <View style={styles.readinessTextWrap}>
               <Text style={styles.readinessTitle}>
                 {isCatalogSyncing
@@ -448,14 +453,27 @@ export default function SearchScreen() {
       {/* Results List or Idle Prompt */}
       {query.trim().length === 0 ? (
         <View style={styles.idleContainer}>
-          <Ionicons
-            name={useLive ? 'globe-outline' : 'flash-outline'}
-            size={34}
-            color={useLive ? colors.pillCyan : colors.accent}
-          />
-          <Text style={typography.heading}>
-            {useLive ? 'Live Scryfall Lookup' : 'Zero-Network Instant Lookup'}
-          </Text>
+          <View style={styles.brandHero}>
+            <ManaDrainIcon size={44} framed accessibilityLabel="ManaDrain" />
+            <View style={styles.brandTextWrap}>
+              <Text style={styles.brandTitle}>ManaDrain</Text>
+              <View style={styles.brandModeRow}>
+                <Ionicons
+                  name={useLive ? 'globe-outline' : 'flash-outline'}
+                  size={13}
+                  color={useLive ? colors.pillCyan : colors.accent}
+                />
+                <Text
+                  style={[
+                    styles.brandModeText,
+                    { color: useLive ? colors.pillCyan : colors.accent },
+                  ]}
+                >
+                  {useLive ? 'Live Scryfall Lookup' : 'Zero-Network Instant Lookup'}
+                </Text>
+              </View>
+            </View>
+          </View>
           <Text style={styles.idleSubtitle}>
             {useLive
               ? 'Type any card name for live Scryfall search enriched with local Watchlist commander synergy and your collection counts.'
@@ -734,6 +752,30 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: spacing.xl,
     gap: spacing.sm,
+  },
+  brandHero: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    marginBottom: spacing.xs,
+  },
+  brandTextWrap: {
+    gap: 2,
+  },
+  brandTitle: {
+    fontSize: 20,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+    color: colors.textPrimary,
+  },
+  brandModeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  brandModeText: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   idleSubtitle: {
     ...typography.caption,
