@@ -21,9 +21,11 @@ import {
   type CatalogSyncStage,
 } from '../services/catalogSync';
 import { getAppServices, hasAppServices } from './serviceRegistry';
+import type { ThemeMode } from '../theme/schemes';
 
 export const LOOKUP_MODE_KEY = 'lookup_mode';
 export const PREFERRED_CAMERA_ID_KEY = 'preferred_camera_id';
+export const THEME_MODE_KEY = 'theme_mode';
 
 /**
  * Returns `true` when card/commander lookups and OCR scans should route through
@@ -58,6 +60,7 @@ export function shouldAutoSyncCatalog(state: {
 
 export interface SettingsState {
   hydrated: boolean;
+  themeMode: ThemeMode;
   lookupMode: LookupMode;
   /** Persisted rear lens selection key (`RearLensOption.key`, e.g. `"0@uw"`, `"0@1x"`, `"0@2x"`, or legacy raw `deviceId`). */
   preferredCameraId: string | null;
@@ -88,6 +91,7 @@ export interface SettingsState {
 
   hydrate: () => void;
   getActivePreset: () => FlagPreset;
+  setThemeMode: (mode: ThemeMode) => void;
   setLookupMode: (mode: LookupMode) => void;
   setPreferredCameraId: (cameraId: string | null) => void;
   setPricingProvider: (provider: PricingProvider) => void;
@@ -122,6 +126,13 @@ const VALID_METRICS = new Set<PriceMetric>(['market', 'low', 'buylist']);
 
 const VALID_LOOKUP_MODES = new Set<LookupMode>(['offline', 'live']);
 
+const VALID_THEME_MODES = new Set<ThemeMode>([
+  'dark',
+  'light',
+  'system',
+  'material_you',
+]);
+
 function parseBool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
   return value === 'true' || value === '1';
@@ -137,6 +148,7 @@ let activeSyncRunId = 0;
 
 const INITIAL_DATA = {
   hydrated: false,
+  themeMode: 'dark' as ThemeMode,
   lookupMode: 'offline' as LookupMode,
   preferredCameraId: null as string | null,
   pricingProvider: 'tcgplayer' as PricingProvider,
@@ -177,6 +189,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const presets = userRepo.listFlagPresets();
     const catalogState = dbManager.getCatalogState();
 
+    const rawThemeMode = raw[THEME_MODE_KEY] as ThemeMode | undefined;
+    const themeMode: ThemeMode =
+      rawThemeMode && VALID_THEME_MODES.has(rawThemeMode)
+        ? rawThemeMode
+        : 'dark';
+
     const rawLookupMode = raw[LOOKUP_MODE_KEY] as LookupMode | undefined;
     const lookupMode: LookupMode =
       rawLookupMode && VALID_LOOKUP_MODES.has(rawLookupMode)
@@ -201,6 +219,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
     set({
       hydrated: true,
+      themeMode,
       lookupMode,
       preferredCameraId,
       pricingProvider,
@@ -226,6 +245,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       presets[0] ??
       BULK_BOX_SIFTER_PRESET
     );
+  },
+
+  setThemeMode: (themeMode) => {
+    if (!VALID_THEME_MODES.has(themeMode)) {
+      return;
+    }
+    if (hasAppServices()) {
+      getAppServices().userRepo.setSetting(THEME_MODE_KEY, themeMode);
+    }
+    set({ themeMode });
   },
 
   setLookupMode: (lookupMode) => {

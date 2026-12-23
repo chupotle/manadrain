@@ -216,6 +216,7 @@ export function ScanBucketSheet({
       <View style={styles.backdrop}>
         <Pressable style={styles.backdropDismiss} onPress={onClose} />
         <View style={styles.sheet}>
+          <View style={styles.dragHandle} />
           {/* Header */}
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
@@ -389,11 +390,18 @@ const styles = StyleSheet.create({
   },
   sheet: {
     backgroundColor: colors.surface,
-    borderTopLeftRadius: radius.lg,
-    borderTopRightRadius: radius.lg,
-    borderTopWidth: 1,
-    borderColor: colors.border,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     maxHeight: '86%',
+  },
+  dragHandle: {
+    alignSelf: 'center',
+    width: 32,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.borderStrong,
+    marginTop: 12,
+    marginBottom: 4,
   },
   header: {
     flexDirection: 'row',
@@ -401,7 +409,7 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.borderSubtle,
   },
   newSessionBtn: {
@@ -409,12 +417,10 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: radius.pill,
     backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
   },
   newSessionText: {
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textPrimary,
   },
   closeBtn: {
@@ -431,7 +437,7 @@ const styles = StyleSheet.create({
   bannerText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#86EFAC',
+    color: colors.pillGreen,
   },
   body: {
     padding: spacing.md,

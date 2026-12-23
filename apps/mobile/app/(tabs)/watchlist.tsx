@@ -1,11 +1,11 @@
 /**
  * WatchlistScreen — Multi-Commander Watchlist Manager (Section 1 & 4.3).
  *
- * Lists tracked solo & paired commanders with color-identity pips, EDHREC rank/deck
- * counts, cached card count, status badge (`ready`/`stale`/`syncing`/`error`),
- * per-commander active toggle switches, pull-to-refresh + "Refresh All (ETag)",
- * "Add Commander / Pair" modal (`CommanderPairBuilder`), delete actions, and live
- * `WatchlistRamCache` stats (`X active commanders · Y cards cached in RAM`).
+ * Material Design 3 layout:
+ * - Clean `surfaceContainerLow` summary header with M3 Filled (`Add Commander`)
+ *   and Tonal (`Refresh All`) pill buttons
+ * - Flat hairline-divided commander list rows with subtle status dot + quiet label
+ * - Per-commander active switches, cached card counts, and instant RAM cache stats
  */
 
 import { Ionicons } from '@expo/vector-icons';
@@ -32,40 +32,9 @@ import {
   useWatchlistStore,
   type BatchAddCommandersResult,
 } from '../../src/store/watchlistStore';
-import { colors, radius, spacing, typography } from '../../src/theme';
+import { useTheme } from '../../src/theme';
 
 type EffectiveStatus = WatchlistStatus | 'syncing';
-
-const STATUS_BADGE_STYLES: Record<
-  EffectiveStatus,
-  { label: string; color: string; bg: string }
-> = {
-  ready: {
-    label: 'READY',
-    color: '#86EFAC',
-    bg: colors.pillGreenBg,
-  },
-  stale: {
-    label: 'STALE',
-    color: '#FDE68A',
-    bg: colors.pillGoldBg,
-  },
-  syncing: {
-    label: 'SYNCING',
-    color: '#67E8F9',
-    bg: colors.pillCyanBg,
-  },
-  pending: {
-    label: 'PENDING',
-    color: '#CBD5E1',
-    bg: colors.pillNeutralBg,
-  },
-  error: {
-    label: 'ERROR',
-    color: '#FCA5A5',
-    bg: colors.dangerBg,
-  },
-};
 
 function formatRelativeAge(isoDate: string | null): string {
   if (!isoDate) return 'Never synced';
@@ -82,6 +51,8 @@ function formatRelativeAge(isoDate: string | null): string {
 }
 
 export default function WatchlistScreen() {
+  const { scheme, tokens } = useTheme();
+
   const commanders = useWatchlistStore((s) => s.commanders);
   const isSyncing = useWatchlistStore((s) => s.isSyncing);
   const syncingIds = useWatchlistStore((s) => s.syncingIds);
@@ -104,6 +75,14 @@ export default function WatchlistScreen() {
       mountedRef.current = false;
     };
   }, []);
+
+  const statusMeta: Record<EffectiveStatus, { label: string; dotColor: string }> = {
+    ready: { label: 'Ready', dotColor: scheme.signals.green.fg },
+    stale: { label: 'Stale', dotColor: scheme.signals.gold.fg },
+    syncing: { label: 'Syncing', dotColor: scheme.signals.commander.fg },
+    pending: { label: 'Pending', dotColor: scheme.onSurfaceVariant },
+    error: { label: 'Error', dotColor: scheme.error },
+  };
 
   // Synchronously read per-commander cached card counts from user.db
   const cardCountsById = useMemo<Record<number, number>>(() => {
@@ -192,11 +171,11 @@ export default function WatchlistScreen() {
 
     if (addedCount === 1) {
       setStatusBanner(
-        `Added ${result.added[0]!.displayName} · preloading EDHREC synergy...`,
+        `Added ${result.added[0]!.displayName} · preloading EDHREC synergy…`,
       );
     } else {
       setStatusBanner(
-        `Added ${addedCount} commanders · preloading EDHREC synergy...`,
+        `Added ${addedCount} commanders · preloading EDHREC synergy…`,
       );
     }
 
@@ -245,57 +224,96 @@ export default function WatchlistScreen() {
     ramStats.slugKeyCount,
   );
 
-  const renderCommanderCard = ({ item }: { item: WatchedCommander }) => {
+  const renderCommanderRow = ({ item }: { item: WatchedCommander }) => {
     const isItemSyncing = syncingIds.includes(item.id) || refreshingAll;
     const effectiveStatus: EffectiveStatus = isItemSyncing ? 'syncing' : item.status;
-    const badge = STATUS_BADGE_STYLES[effectiveStatus];
+    const meta = statusMeta[effectiveStatus];
     const cachedCount = cardCountsById[item.id] ?? 0;
 
     return (
       <View
         style={[
-          styles.commanderCard,
-          !item.isActive && styles.commanderCardInactive,
+          styles.commanderRow,
+          {
+            borderBottomColor: scheme.outlineVariant,
+            opacity: item.isActive ? 1 : 0.58,
+          },
         ]}
       >
-        {/* Top Row: Color Pips + Name + Active Switch */}
-        <View style={styles.cardTopRow}>
-          <View style={styles.cardTitleWrap}>
+        <View style={styles.rowTopLine}>
+          <View style={styles.rowTitleWrap}>
             <View style={styles.nameLine}>
               <ColorIdentityPips colorIdentity={item.colorIdentity} size="sm" />
-              <Text style={styles.commanderName} numberOfLines={2}>
+              <Text
+                style={[
+                  tokens.typeScale.titleMedium,
+                  styles.commanderName,
+                  { color: scheme.onSurface },
+                ]}
+                numberOfLines={2}
+              >
                 {item.displayName}
               </Text>
             </View>
+
+            {/* Quiet status dot + metadata line */}
             <View style={styles.subMetaRow}>
-              <View
-                style={[
-                  styles.statusBadge,
-                  { backgroundColor: badge.bg, borderColor: badge.color },
-                ]}
-              >
+              <View style={styles.statusInline}>
                 {isItemSyncing ? (
-                  <ActivityIndicator size={10} color={badge.color} />
-                ) : null}
-                <Text style={[styles.statusBadgeText, { color: badge.color }]}>
-                  {badge.label}
+                  <ActivityIndicator size={10} color={meta.dotColor} />
+                ) : (
+                  <View
+                    style={[styles.statusDot, { backgroundColor: meta.dotColor }]}
+                  />
+                )}
+                <Text
+                  style={[
+                    tokens.typeScale.labelSmall,
+                    { color: meta.dotColor },
+                  ]}
+                >
+                  {meta.label}
                 </Text>
               </View>
 
               {item.filterVariant !== 'default' ? (
-                <View style={styles.variantPill}>
-                  <Text style={styles.variantPillText}>
-                    {item.filterVariant.toUpperCase()}
+                <View
+                  style={[
+                    styles.variantChip,
+                    { backgroundColor: scheme.signals.staple.bg },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      tokens.typeScale.labelSmall,
+                      { color: scheme.signals.staple.fg },
+                    ]}
+                  >
+                    {item.filterVariant}
                   </Text>
                 </View>
               ) : null}
 
               {item.rank !== null ? (
-                <Text style={styles.statChip}>#{item.rank}</Text>
+                <Text
+                  style={[
+                    tokens.typeScale.bodySmall,
+                    tokens.tabularNums,
+                    { color: scheme.onSurfaceVariant },
+                  ]}
+                >
+                  #{item.rank}
+                </Text>
               ) : null}
               {item.numDecks !== null ? (
-                <Text style={styles.statChip}>
-                  {formatCompactCount(item.numDecks)} decks
+                <Text
+                  style={[
+                    tokens.typeScale.bodySmall,
+                    tokens.tabularNums,
+                    { color: scheme.onSurfaceVariant },
+                  ]}
+                >
+                  · {formatCompactCount(item.numDecks)} decks
                 </Text>
               ) : null}
             </View>
@@ -304,28 +322,41 @@ export default function WatchlistScreen() {
           <Switch
             value={item.isActive}
             onValueChange={(val) => toggleCommanderActive(item.id, val)}
-            trackColor={{ false: colors.border, true: colors.pillCyan }}
-            thumbColor={colors.textPrimary}
+            trackColor={{
+              false: scheme.surfaceContainerHighest,
+              true: scheme.primaryContainer,
+            }}
+            thumbColor={item.isActive ? scheme.primary : scheme.onSurfaceVariant}
             accessibilityLabel={`Toggle ${item.displayName} active`}
           />
         </View>
 
-        {/* Bottom Row: Cached Card Count + Last Synced + Actions */}
-        <View style={styles.cardBottomRow}>
-          <View style={styles.cacheMetaWrap}>
-            <Text style={styles.cachedCardsText}>
-              {cachedCount} {cachedCount === 1 ? 'card' : 'cards'} cached
+        <View style={styles.rowBottomLine}>
+          <Text
+            style={[
+              tokens.typeScale.bodySmall,
+              tokens.tabularNums,
+              { color: scheme.onSurfaceVariant, flex: 1 },
+            ]}
+            numberOfLines={1}
+          >
+            <Text style={{ color: scheme.signals.commander.fg, fontWeight: '600' }}>
+              {cachedCount} {cachedCount === 1 ? 'card' : 'cards'}
             </Text>
-            <Text style={styles.syncAgeText}>
-              · {formatRelativeAge(item.fetchedAt)}
-            </Text>
-          </View>
+            {' · '}
+            {formatRelativeAge(item.fetchedAt)}
+          </Text>
 
           <View style={styles.rowActions}>
             <Pressable
+              android_ripple={{ color: scheme.ripple, borderless: true }}
               style={({ pressed }) => [
                 styles.iconActionBtn,
-                pressed && styles.btnPressed,
+                {
+                  backgroundColor: pressed
+                    ? scheme.surfaceContainerHighest
+                    : scheme.surfaceContainerHigh,
+                },
               ]}
               disabled={isItemSyncing}
               onPress={() => handleRefreshSingle(item)}
@@ -333,21 +364,25 @@ export default function WatchlistScreen() {
             >
               <Ionicons
                 name="refresh-outline"
-                size={16}
-                color={isItemSyncing ? colors.textMuted : colors.accent}
+                size={18}
+                color={isItemSyncing ? scheme.onSurfaceVariant : scheme.primary}
               />
             </Pressable>
 
             <Pressable
+              android_ripple={{ color: scheme.ripple, borderless: true }}
               style={({ pressed }) => [
                 styles.iconActionBtn,
-                styles.deleteIconBtn,
-                pressed && styles.btnPressed,
+                {
+                  backgroundColor: pressed
+                    ? scheme.errorContainer
+                    : scheme.surfaceContainerHigh,
+                },
               ]}
               onPress={() => handleConfirmDelete(item)}
               accessibilityLabel={`Delete ${item.displayName}`}
             >
-              <Ionicons name="trash-outline" size={16} color={colors.danger} />
+              <Ionicons name="trash-outline" size={18} color={scheme.error} />
             </Pressable>
           </View>
         </View>
@@ -356,102 +391,227 @@ export default function WatchlistScreen() {
   };
 
   return (
-    <View style={styles.container}>
-      {/* RAM Cache Stats Header Card */}
-      <View style={styles.ramHeader}>
-        <View style={styles.ramStatsRow}>
-          <View style={styles.ramIconBox}>
-            <Ionicons name="hardware-chip-outline" size={20} color={colors.pillCyan} />
+    <View style={[styles.container, { backgroundColor: scheme.surface }]}>
+      {/* Material Design 3 Tonal Summary Header */}
+      <View
+        style={[
+          styles.summaryHeader,
+          {
+            backgroundColor: scheme.surfaceContainerLow,
+            borderBottomColor: scheme.outlineVariant,
+          },
+        ]}
+      >
+        <View style={styles.summaryTopRow}>
+          <View
+            style={[
+              styles.summaryIconCircle,
+              { backgroundColor: scheme.signals.commander.bg },
+            ]}
+          >
+            <Ionicons
+              name="hardware-chip-outline"
+              size={20}
+              color={scheme.signals.commander.fg}
+            />
           </View>
-          <View style={styles.ramTextWrap}>
-            <Text style={styles.ramStatsTitle}>
+          <View style={styles.summaryTextWrap}>
+            <Text
+              style={[
+                tokens.typeScale.titleSmall,
+                tokens.tabularNums,
+                { color: scheme.onSurface },
+              ]}
+            >
               {ramStats.activeCommanderCount} active{' '}
               {ramStats.activeCommanderCount === 1 ? 'commander' : 'commanders'} ·{' '}
-              {uniqueCachedCardsInRam} cards cached in RAM
+              {uniqueCachedCardsInRam} cards in RAM
             </Text>
-            <Text style={styles.ramStatsSub}>
-              {ramStats.totalHits} total synergy entries · O(1) &lt;0.1 ms lookup on scan &amp; search
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                tokens.tabularNums,
+                { color: scheme.onSurfaceVariant },
+              ]}
+            >
+              {ramStats.totalHits} synergy entries · &lt;0.1 ms lookup on scan &amp; search
             </Text>
           </View>
         </View>
 
-        {/* Primary Action Row: Add Commander / Pair + Refresh All (ETag) */}
+        {/* M3 Filled Button (Add Commander) + M3 Tonal Button (Refresh All) */}
         <View style={styles.headerActions}>
           <Pressable
+            android_ripple={{ color: scheme.ripple }}
             style={({ pressed }) => [
-              styles.addPrimaryBtn,
-              pressed && styles.btnPressed,
+              styles.filledBtn,
+              {
+                backgroundColor: scheme.primary,
+                opacity: pressed ? 0.88 : 1,
+              },
             ]}
             onPress={() => setBuilderOpen(true)}
           >
-            <Ionicons name="add-circle" size={18} color={colors.textInverse} />
-            <Text style={styles.addPrimaryText}>Add Commander / Pair</Text>
+            <Ionicons name="add" size={18} color={scheme.onPrimary} />
+            <Text
+              style={[
+                tokens.typeScale.labelLarge,
+                { color: scheme.onPrimary },
+              ]}
+            >
+              Add Commander
+            </Text>
           </Pressable>
 
           <Pressable
+            android_ripple={{ color: scheme.ripple }}
             style={({ pressed }) => [
-              styles.refreshAllBtn,
-              (commanders.length === 0 || refreshingAll) && styles.btnDisabled,
-              pressed && styles.btnPressed,
+              styles.tonalBtn,
+              {
+                backgroundColor: scheme.primaryContainer,
+                opacity:
+                  commanders.length === 0 || refreshingAll
+                    ? 0.45
+                    : pressed
+                      ? 0.85
+                      : 1,
+              },
             ]}
             disabled={commanders.length === 0 || refreshingAll}
             onPress={handleRefreshAll}
           >
             {refreshingAll ? (
-              <ActivityIndicator size="small" color={colors.accent} />
+              <ActivityIndicator size="small" color={scheme.onPrimaryContainer} />
             ) : (
-              <Ionicons name="sync-outline" size={16} color={colors.accent} />
+              <Ionicons
+                name="sync-outline"
+                size={16}
+                color={scheme.onPrimaryContainer}
+              />
             )}
-            <Text style={styles.refreshAllText}>Refresh All (ETag)</Text>
+            <Text
+              style={[
+                tokens.typeScale.labelLarge,
+                { color: scheme.onPrimaryContainer },
+              ]}
+            >
+              Refresh All
+            </Text>
           </Pressable>
         </View>
 
         {lastError ? (
-          <View style={styles.errorBanner}>
-            <Ionicons name="warning-outline" size={16} color={colors.danger} />
-            <Text style={styles.errorText}>{lastError}</Text>
+          <View
+            style={[
+              styles.feedbackBanner,
+              { backgroundColor: scheme.errorContainer },
+            ]}
+          >
+            <Ionicons
+              name="warning-outline"
+              size={16}
+              color={scheme.onErrorContainer}
+            />
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                { color: scheme.onErrorContainer, flex: 1 },
+              ]}
+            >
+              {lastError}
+            </Text>
           </View>
         ) : null}
 
         {statusBanner ? (
-          <View style={styles.infoBanner}>
-            <Ionicons name="checkmark-circle-outline" size={16} color={colors.accent} />
-            <Text style={styles.infoText}>{statusBanner}</Text>
+          <View
+            style={[
+              styles.feedbackBanner,
+              { backgroundColor: scheme.primaryContainer },
+            ]}
+          >
+            <Ionicons
+              name="checkmark-circle-outline"
+              size={16}
+              color={scheme.onPrimaryContainer}
+            />
+            <Text
+              style={[
+                tokens.typeScale.bodySmall,
+                { color: scheme.onPrimaryContainer, flex: 1 },
+              ]}
+            >
+              {statusBanner}
+            </Text>
           </View>
         ) : null}
       </View>
 
-      {/* Commander List */}
+      {/* Flat Hairline-Divided Commander List */}
       <FlatList
         data={commanders}
         keyExtractor={(item) => String(item.id)}
-        renderItem={renderCommanderCard}
+        renderItem={renderCommanderRow}
         contentContainerStyle={styles.listContent}
         refreshControl={
           <RefreshControl
             refreshing={refreshingAll || isSyncing}
             onRefresh={handleRefreshAll}
-            tintColor={colors.accent}
+            tintColor={scheme.primary}
           />
         }
         ListEmptyComponent={
           <View style={styles.emptyState}>
-            <Ionicons name="star-outline" size={38} color={colors.pillCyan} />
-            <Text style={typography.heading}>No Watched Commanders</Text>
-            <Text style={styles.emptyDesc}>
-              Track solo commanders or Partner / Background / Doctor pairs. Adding a
-              commander preloads its EDHREC synergy list (~36 KB) into local SQLite
-              and RAM for zero-latency bulk flagging.
+            <View
+              style={[
+                styles.emptyIconCircle,
+                { backgroundColor: scheme.surfaceContainerHigh },
+              ]}
+            >
+              <Ionicons
+                name="star-outline"
+                size={32}
+                color={scheme.primary}
+              />
+            </View>
+            <Text
+              style={[
+                tokens.typeScale.titleMedium,
+                { color: scheme.onSurface },
+              ]}
+            >
+              No watched commanders
+            </Text>
+            <Text
+              style={[
+                tokens.typeScale.bodyMedium,
+                styles.emptyDesc,
+                { color: scheme.onSurfaceVariant },
+              ]}
+            >
+              Track solo commanders or Partner / Background / Doctor pairs to
+              preload offline EDHREC synergy lists for instant bulk flagging.
             </Text>
             <Pressable
+              android_ripple={{ color: scheme.ripple }}
               style={({ pressed }) => [
                 styles.emptyCtaBtn,
-                pressed && styles.btnPressed,
+                {
+                  backgroundColor: scheme.primary,
+                  opacity: pressed ? 0.88 : 1,
+                },
               ]}
               onPress={() => setBuilderOpen(true)}
             >
-              <Ionicons name="add" size={18} color={colors.textInverse} />
-              <Text style={styles.addPrimaryText}>Add Your First Commander</Text>
+              <Ionicons name="add" size={18} color={scheme.onPrimary} />
+              <Text
+                style={[
+                  tokens.typeScale.labelLarge,
+                  { color: scheme.onPrimary },
+                ]}
+              >
+                Add Your First Commander
+              </Text>
             </Pressable>
           </View>
         }
@@ -470,256 +630,152 @@ export default function WatchlistScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.bg,
   },
-  ramHeader: {
-    backgroundColor: colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    padding: spacing.lg,
-    gap: spacing.md,
+  summaryHeader: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  ramStatsRow: {
+  summaryTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.md,
+    gap: 12,
   },
-  ramIconBox: {
-    width: 38,
-    height: 38,
-    borderRadius: radius.md,
-    backgroundColor: colors.pillCyanBg,
-    borderWidth: 1,
-    borderColor: colors.pillCyan,
+  summaryIconCircle: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  ramTextWrap: {
+  summaryTextWrap: {
     flex: 1,
     gap: 2,
   },
-  ramStatsTitle: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  ramStatsSub: {
-    fontSize: 11,
-    color: colors.textMuted,
-  },
   headerActions: {
     flexDirection: 'row',
-    gap: spacing.sm,
+    gap: 10,
   },
-  addPrimaryBtn: {
-    flex: 1.25,
+  filledBtn: {
+    flex: 1.2,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.md,
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 16,
+    borderRadius: 999,
   },
-  addPrimaryText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: colors.textInverse,
-  },
-  refreshAllBtn: {
+  tonalBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.surfaceElevated,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    paddingVertical: 11,
-    paddingHorizontal: spacing.sm,
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: 999,
   },
-  refreshAllText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.accent,
-  },
-  btnDisabled: {
-    opacity: 0.45,
-  },
-  btnPressed: {
-    opacity: 0.78,
-  },
-  errorBanner: {
+  feedbackBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    padding: spacing.sm,
-    borderRadius: radius.sm,
-    backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
-  },
-  errorText: {
-    flex: 1,
-    fontSize: 12,
-    color: '#FCA5A5',
-  },
-  infoBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    padding: spacing.sm,
-    borderRadius: radius.sm,
-    backgroundColor: colors.accentMuted,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  infoText: {
-    flex: 1,
-    fontSize: 12,
-    color: colors.textPrimary,
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
   },
   listContent: {
-    padding: spacing.lg,
-    gap: spacing.sm,
-    paddingBottom: spacing.xxl,
+    paddingBottom: 32,
   },
-  commanderCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    gap: spacing.sm,
+  commanderRow: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  commanderCardInactive: {
-    opacity: 0.65,
-    borderColor: colors.borderSubtle,
-  },
-  cardTopRow: {
+  rowTopLine: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
-    gap: spacing.md,
+    gap: 12,
   },
-  cardTitleWrap: {
+  rowTitleWrap: {
     flex: 1,
-    gap: 6,
+    gap: 4,
   },
   nameLine: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
+    gap: 8,
   },
   commanderName: {
     flex: 1,
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
   },
   subMetaRow: {
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
-    gap: spacing.xs,
+    gap: 8,
   },
-  statusBadge: {
+  statusInline: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    borderWidth: 1,
+    gap: 5,
   },
-  statusBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.5,
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
   },
-  variantPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillPurpleBg,
-    borderWidth: 1,
-    borderColor: colors.pillPurple,
+  variantChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: 999,
   },
-  variantPillText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#D8B4FE',
-  },
-  statChip: {
-    fontWeight: '600',
-    fontVariant: ['tabular-nums'],
-    fontSize: 11,
-    color: colors.textSecondary,
-  },
-  cardBottomRow: {
+  rowBottomLine: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingTop: spacing.xs,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-  },
-  cacheMetaWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    flex: 1,
-  },
-  cachedCardsText: {
-    fontVariant: ['tabular-nums'],
-    fontSize: 12,
-    color: colors.pillCyan,
-    fontWeight: '700',
-  },
-  syncAgeText: {
-    fontSize: 11,
-    color: colors.textMuted,
+    gap: 8,
   },
   rowActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
+    gap: 8,
   },
   iconActionBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  deleteIconBtn: {
-    backgroundColor: colors.dangerBg,
-    borderColor: 'rgba(239, 68, 68, 0.35)',
-  },
   emptyState: {
-    paddingVertical: spacing.xxl,
-    paddingHorizontal: spacing.lg,
+    paddingVertical: 48,
+    paddingHorizontal: 28,
     alignItems: 'center',
-    gap: spacing.sm,
+    gap: 10,
+  },
+  emptyIconCircle: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 4,
   },
   emptyDesc: {
-    ...typography.caption,
     textAlign: 'center',
-    lineHeight: 19,
+    maxWidth: 320,
   },
   emptyCtaBtn: {
-    marginTop: spacing.sm,
+    marginTop: 8,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.accent,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: 12,
-    borderRadius: radius.md,
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 20,
+    borderRadius: 999,
   },
 });

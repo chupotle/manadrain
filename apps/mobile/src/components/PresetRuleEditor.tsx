@@ -1106,15 +1106,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: spacing.xs,
     paddingVertical: 11,
-    borderRadius: radius.md,
+    borderRadius: radius.pill,
     backgroundColor: colors.dangerBg,
-    borderWidth: 1,
-    borderColor: colors.danger,
   },
   dangerBtnText: {
     fontSize: 13,
-    fontWeight: '700',
-    color: '#FCA5A5',
+    fontWeight: '600',
+    color: colors.danger,
   },
   footer: {
     flexDirection: 'row',

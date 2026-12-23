@@ -49,12 +49,12 @@ export interface PrintingPickerProps {
 }
 
 const RARITY_META: Record<CardRarity, { label: string; color: string }> = {
-  mythic: { label: 'M', color: '#F97316' },
-  rare: { label: 'R', color: '#F59E0B' },
-  uncommon: { label: 'U', color: '#94A3B8' },
-  common: { label: 'C', color: '#64748B' },
-  special: { label: 'S', color: '#A855F7' },
-  bonus: { label: 'B', color: '#38BDF8' },
+  mythic: { label: 'M', color: '#E8833A' },
+  rare: { label: 'R', color: colors.pillGold },
+  uncommon: { label: 'U', color: colors.textSecondary },
+  common: { label: 'C', color: colors.textMuted },
+  special: { label: 'S', color: colors.pillPurple },
+  bonus: { label: 'B', color: colors.accent },
 };
 
 function resolvePriceForFinish(

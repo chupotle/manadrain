@@ -17,7 +17,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { colors, radius, spacing, typography } from '../theme';
+import { type ColorScheme, type ThemeTokens, useTheme } from '../theme';
 
 export interface ContainerValuationSummary {
   totalCards: number;
@@ -51,35 +51,37 @@ interface SegmentMeta {
   badgeBg: string;
 }
 
-const SEGMENTS: readonly SegmentMeta[] = [
-  {
-    type: 'binder',
-    label: 'Binders',
-    singular: 'Binder',
-    icon: 'albums-outline',
-    description: 'Owned physical inventory counted toward your collection totals.',
-    accentColor: colors.pillGreen,
-    badgeBg: colors.pillGreenBg,
-  },
-  {
-    type: 'list',
-    label: 'Lists',
-    singular: 'List',
-    icon: 'heart-outline',
-    description: 'Wishlists & buylists — excluded from owned inventory counts.',
-    accentColor: colors.pillPurple,
-    badgeBg: colors.pillPurpleBg,
-  },
-  {
-    type: 'deck',
-    label: 'Decks',
-    singular: 'Deck',
-    icon: 'layers-outline',
-    description: 'Lightweight decklists for tracking ownership gaps.',
-    accentColor: colors.pillCyan,
-    badgeBg: colors.pillCyanBg,
-  },
-];
+function buildSegments(scheme: ColorScheme): readonly SegmentMeta[] {
+  return [
+    {
+      type: 'binder',
+      label: 'Binders',
+      singular: 'Binder',
+      icon: 'albums-outline',
+      description: 'Owned physical inventory counted toward your collection totals.',
+      accentColor: scheme.signals.green.fg,
+      badgeBg: scheme.signals.green.bg,
+    },
+    {
+      type: 'list',
+      label: 'Lists',
+      singular: 'List',
+      icon: 'heart-outline',
+      description: 'Wishlists & buylists — excluded from owned inventory counts.',
+      accentColor: scheme.signals.staple.fg,
+      badgeBg: scheme.signals.staple.bg,
+    },
+    {
+      type: 'deck',
+      label: 'Decks',
+      singular: 'Deck',
+      icon: 'layers-outline',
+      description: 'Lightweight decklists for tracking ownership gaps.',
+      accentColor: scheme.signals.commander.fg,
+      badgeBg: scheme.signals.commander.bg,
+    },
+  ];
+}
 
 const PROVIDER_SHORT_LABELS: Record<PricingProvider, string> = {
   tcgplayer: 'TCG',
@@ -112,6 +114,10 @@ export function ContainerList({
   onRenameContainer,
   onDeleteContainer,
 }: ContainerListProps) {
+  const { scheme, tokens } = useTheme();
+  const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
+  const SEGMENTS = useMemo(() => buildSegments(scheme), [scheme]);
+
   const [createVisible, setCreateVisible] = useState(false);
   const [newName, setNewName] = useState('');
   const [newType, setNewType] = useState<ContainerType>(activeSegment);
@@ -224,7 +230,7 @@ export function ContainerList({
               <Ionicons
                 name={seg.icon}
                 size={15}
-                color={isActive ? colors.textPrimary : colors.textMuted}
+                color={isActive ? scheme.onPrimaryContainer : scheme.onSurfaceVariant}
               />
               <Text style={[styles.segmentLabel, isActive && styles.segmentLabelActive]}>
                 {seg.label}
@@ -253,13 +259,13 @@ export function ContainerList({
             </Text>
             {activeSegment === 'list' && (
               <View style={styles.excludedBadge}>
-                <Ionicons name="information-circle-outline" size={12} color={colors.pillPurple} />
+                <Ionicons name="information-circle-outline" size={12} color={scheme.signals.staple.fg} />
                 <Text style={styles.excludedBadgeText}>Excluded from owned count</Text>
               </View>
             )}
             {activeSegment === 'binder' && (
               <View style={styles.ownedBadge}>
-                <Ionicons name="checkmark-circle-outline" size={12} color={colors.pillGreen} />
+                <Ionicons name="checkmark-circle-outline" size={12} color={scheme.signals.green.fg} />
                 <Text style={styles.ownedBadgeText}>Owned inventory</Text>
               </View>
             )}
@@ -270,7 +276,7 @@ export function ContainerList({
             accessibilityRole="button"
             accessibilityLabel={`New ${activeMeta.singular}`}
           >
-            <Ionicons name="add" size={16} color={colors.textInverse} />
+            <Ionicons name="add" size={16} color={scheme.onPrimary} />
             <Text style={styles.newButtonText}>New {activeMeta.singular}</Text>
           </Pressable>
         </View>
@@ -302,7 +308,7 @@ export function ContainerList({
       >
         {filteredContainers.length === 0 ? (
           <View style={styles.emptyState}>
-            <Ionicons name={activeMeta.icon} size={36} color={colors.textMuted} />
+            <Ionicons name={activeMeta.icon} size={36} color={scheme.onSurfaceVariant} />
             <Text style={styles.emptyTitle}>No {activeMeta.label} Yet</Text>
             <Text style={styles.emptySubtitle}>
               Create your first {activeMeta.singular.toLowerCase()} or import a ManaBox / Moxfield
@@ -312,7 +318,7 @@ export function ContainerList({
               onPress={openCreateModal}
               style={({ pressed }) => [styles.emptyCta, pressed && styles.buttonPressed]}
             >
-              <Ionicons name="add-circle-outline" size={18} color={colors.textInverse} />
+              <Ionicons name="add-circle-outline" size={18} color={scheme.onPrimary} />
               <Text style={styles.emptyCtaText}>Create {activeMeta.singular}</Text>
             </Pressable>
           </View>
@@ -383,7 +389,7 @@ export function ContainerList({
                       style={styles.iconActionBtn}
                       accessibilityLabel={`Rename ${container.name}`}
                     >
-                      <Ionicons name="pencil-outline" size={16} color={colors.textSecondary} />
+                      <Ionicons name="pencil-outline" size={16} color={scheme.onSurfaceVariant} />
                     </Pressable>
                     <Pressable
                       onPress={(e) => {
@@ -394,9 +400,9 @@ export function ContainerList({
                       style={styles.iconActionBtn}
                       accessibilityLabel={`Delete ${container.name}`}
                     >
-                      <Ionicons name="trash-outline" size={16} color={colors.danger} />
+                      <Ionicons name="trash-outline" size={16} color={scheme.error} />
                     </Pressable>
-                    <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                    <Ionicons name="chevron-forward" size={18} color={scheme.onSurfaceVariant} />
                   </View>
                 </View>
               </Pressable>
@@ -427,7 +433,6 @@ export function ContainerList({
                     style={[
                       styles.typeChip,
                       selected && {
-                        borderColor: seg.accentColor,
                         backgroundColor: seg.badgeBg,
                       },
                     ]}
@@ -435,7 +440,7 @@ export function ContainerList({
                     <Ionicons
                       name={seg.icon}
                       size={14}
-                      color={selected ? seg.accentColor : colors.textSecondary}
+                      color={selected ? seg.accentColor : scheme.onSurfaceVariant}
                     />
                     <Text
                       style={[
@@ -467,7 +472,7 @@ export function ContainerList({
                     ? 'e.g. Yuriko Upgrades Buylist'
                     : 'e.g. Yuriko cEDH'
               }
-              placeholderTextColor={colors.textMuted}
+              placeholderTextColor={scheme.onSurfaceVariant}
               style={styles.textInput}
               autoFocus
               returnKeyType="done"
@@ -504,7 +509,7 @@ export function ContainerList({
               value={renameDraft}
               onChangeText={setRenameDraft}
               placeholder="Container name"
-              placeholderTextColor={colors.textMuted}
+              placeholderTextColor={scheme.onSurfaceVariant}
               style={styles.textInput}
               autoFocus
               returnKeyType="done"
@@ -528,382 +533,358 @@ export function ContainerList({
   );
 }
 
-const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    gap: spacing.md,
-  },
-  segmentBar: {
-    flexDirection: 'row',
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: 4,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: 4,
-  },
-  segmentTab: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.xs,
-    borderRadius: radius.md,
-    gap: 6,
-  },
-  segmentTabActive: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-  },
-  segmentLabel: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textMuted,
-  },
-  segmentLabelActive: {
-    color: colors.textPrimary,
-  },
-  segmentCountPill: {
-    minWidth: 20,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: radius.pill,
-    backgroundColor: colors.borderSubtle,
-    alignItems: 'center',
-  },
-  segmentCountText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.textMuted,
-  },
-  summaryCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  summaryTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  summaryTitleGroup: {
-    flex: 1,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  summaryTitle: {
-    ...typography.heading,
-  },
-  excludedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillPurpleBg,
-    borderWidth: 1,
-    borderColor: colors.pillPurple,
-  },
-  excludedBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#D8B4FE',
-  },
-  ownedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillGreenBg,
-  },
-  ownedBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#86EFAC',
-  },
-  summaryDesc: {
-    ...typography.caption,
-  },
-  summaryStatsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.bg,
-    borderRadius: radius.md,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  statBlock: {
-    flex: 1,
-    gap: 2,
-  },
-  statDivider: {
-    width: 1,
-    height: 28,
-    backgroundColor: colors.border,
-    marginHorizontal: spacing.md,
-  },
-  statLabel: {
-    ...typography.micro,
-    textTransform: 'uppercase',
-    letterSpacing: 0.4,
-  },
-  statValue: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  newButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: colors.accent,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-  },
-  newButtonText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-  buttonPressed: {
-    opacity: 0.8,
-  },
-  listScroll: {
-    flex: 1,
-  },
-  listContent: {
-    gap: spacing.sm,
-    paddingBottom: spacing.xxl,
-  },
-  containerCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  containerCardSelected: {
-    borderColor: colors.accent,
-  },
-  containerCardPressed: {
-    backgroundColor: colors.surfacePressed,
-  },
-  containerMain: {
-    flex: 1,
-    gap: 4,
-  },
-  containerTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  containerName: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: colors.textPrimary,
-    flexShrink: 1,
-  },
-  cardExcludedPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillPurpleBg,
-    borderWidth: 1,
-    borderColor: colors.pillPurple,
-  },
-  cardExcludedPillText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#D8B4FE',
-  },
-  cardDeckPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    backgroundColor: colors.pillCyanBg,
-  },
-  cardDeckPillText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#67E8F9',
-  },
-  containerMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  containerMetaText: {
-    ...typography.caption,
-  },
-  containerRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  valueColumn: {
-    alignItems: 'flex-end',
-  },
-  valueAmount: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    fontVariant: ['tabular-nums'],
-  },
-  valueProviderTag: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: colors.textMuted,
-  },
-  cardActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  iconActionBtn: {
-    padding: 6,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surfaceElevated,
-  },
-  emptyState: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.xxl,
-    paddingHorizontal: spacing.xl,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    gap: spacing.sm,
-  },
-  emptyTitle: {
-    ...typography.heading,
-  },
-  emptySubtitle: {
-    ...typography.caption,
-    textAlign: 'center',
-  },
-  emptyCta: {
-    marginTop: spacing.xs,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: colors.accent,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.pill,
-  },
-  emptyCtaText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: colors.overlay,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: spacing.lg,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 420,
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.lg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    gap: spacing.md,
-  },
-  modalTitle: {
-    ...typography.heading,
-    fontSize: 18,
-  },
-  modalHint: {
-    ...typography.caption,
-    color: '#D8B4FE',
-  },
-  fieldLabel: {
-    ...typography.micro,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  typeChipRow: {
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  typeChip: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surfaceElevated,
-  },
-  typeChipText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  textInput: {
-    backgroundColor: colors.bg,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 2,
-    fontSize: 15,
-    color: colors.textPrimary,
-  },
-  modalButtons: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: spacing.sm,
-    marginTop: spacing.xs,
-  },
-  cancelBtn: {
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  cancelBtnText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  primaryBtn: {
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radius.md,
-    backgroundColor: colors.accent,
-  },
-  primaryBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: colors.textInverse,
-  },
-});
+function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
+  return StyleSheet.create({
+    root: {
+      flex: 1,
+      gap: tokens.space.md,
+    },
+    segmentBar: {
+      flexDirection: 'row',
+      backgroundColor: scheme.surfaceContainerHigh,
+      borderRadius: tokens.corner.full,
+      padding: 3,
+      gap: 3,
+    },
+    segmentTab: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      minHeight: 38,
+      paddingHorizontal: 6,
+      borderRadius: tokens.corner.full,
+      gap: 5,
+    },
+    segmentTabActive: {
+      backgroundColor: scheme.primaryContainer,
+    },
+    segmentLabel: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onSurfaceVariant,
+    },
+    segmentLabelActive: {
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    segmentCountPill: {
+      minWidth: 20,
+      paddingHorizontal: 6,
+      paddingVertical: 1,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      alignItems: 'center',
+    },
+    segmentCountText: {
+      ...tokens.typeScale.labelSmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurfaceVariant,
+      fontWeight: '600',
+    },
+    summaryCard: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      padding: tokens.space.lg,
+      gap: tokens.space.sm,
+    },
+    summaryTopRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+    },
+    summaryTitleGroup: {
+      flex: 1,
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    summaryTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    excludedBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.staple.bg,
+    },
+    excludedBadgeText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.signals.staple.fg,
+    },
+    ownedBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: tokens.space.sm,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.green.bg,
+    },
+    ownedBadgeText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.signals.green.fg,
+    },
+    summaryDesc: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    summaryStatsRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingTop: tokens.space.sm,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: scheme.outlineVariant,
+    },
+    statBlock: {
+      flex: 1,
+      gap: 2,
+    },
+    statDivider: {
+      width: StyleSheet.hairlineWidth,
+      height: 28,
+      backgroundColor: scheme.outlineVariant,
+      marginHorizontal: tokens.space.md,
+    },
+    statLabel: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+    },
+    statValue: {
+      ...tokens.typeScale.titleMedium,
+      ...tokens.tabularNums,
+      color: scheme.onSurface,
+    },
+    newButton: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      backgroundColor: scheme.primary,
+      paddingHorizontal: 14,
+      minHeight: 36,
+      borderRadius: tokens.corner.full,
+    },
+    newButtonText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimary,
+      fontWeight: '600',
+    },
+    buttonPressed: {
+      opacity: 0.85,
+    },
+    listScroll: {
+      flex: 1,
+    },
+    listContent: {
+      paddingBottom: tokens.space.xxl,
+    },
+    containerCard: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: 14,
+      paddingHorizontal: 6,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: scheme.outlineVariant,
+      gap: tokens.space.sm,
+    },
+    containerCardSelected: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.md,
+    },
+    containerCardPressed: {
+      backgroundColor: scheme.surfaceContainerLow,
+    },
+    containerMain: {
+      flex: 1,
+      gap: 3,
+    },
+    containerTitleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    containerName: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+      flexShrink: 1,
+    },
+    cardExcludedPill: {
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.staple.bg,
+    },
+    cardExcludedPillText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.signals.staple.fg,
+    },
+    cardDeckPill: {
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.signals.commander.bg,
+    },
+    cardDeckPillText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.signals.commander.fg,
+    },
+    containerMetaRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    containerMetaText: {
+      ...tokens.typeScale.bodySmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurfaceVariant,
+    },
+    containerRight: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    valueColumn: {
+      alignItems: 'flex-end',
+    },
+    valueAmount: {
+      ...tokens.typeScale.titleSmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurface,
+    },
+    valueProviderTag: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+    },
+    cardActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    iconActionBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      backgroundColor: scheme.surfaceContainerHigh,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    emptyState: {
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: tokens.space.xxl,
+      paddingHorizontal: tokens.space.xl,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.lg,
+      gap: tokens.space.sm,
+    },
+    emptyTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+    },
+    emptySubtitle: {
+      ...tokens.typeScale.bodyMedium,
+      color: scheme.onSurfaceVariant,
+      textAlign: 'center',
+    },
+    emptyCta: {
+      marginTop: tokens.space.xs,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      backgroundColor: scheme.primary,
+      paddingHorizontal: 18,
+      minHeight: 42,
+      borderRadius: tokens.corner.full,
+    },
+    emptyCtaText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.onPrimary,
+    },
+    modalBackdrop: {
+      flex: 1,
+      backgroundColor: scheme.backdrop,
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: tokens.space.lg,
+    },
+    modalCard: {
+      width: '100%',
+      maxWidth: 420,
+      backgroundColor: scheme.surfaceContainerHigh,
+      borderRadius: tokens.corner.xl,
+      padding: tokens.space.xl,
+      gap: tokens.space.md,
+    },
+    modalTitle: {
+      ...tokens.typeScale.titleLarge,
+      color: scheme.onSurface,
+    },
+    modalHint: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.signals.staple.fg,
+    },
+    fieldLabel: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onSurfaceVariant,
+    },
+    typeChipRow: {
+      flexDirection: 'row',
+      gap: tokens.space.sm,
+    },
+    typeChip: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      minHeight: 38,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+    },
+    typeChipText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onSurfaceVariant,
+    },
+    textInput: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 12,
+      ...tokens.typeScale.bodyLarge,
+      color: scheme.onSurface,
+    },
+    modalButtons: {
+      flexDirection: 'row',
+      justifyContent: 'flex-end',
+      gap: tokens.space.sm,
+      marginTop: tokens.space.xs,
+    },
+    cancelBtn: {
+      paddingHorizontal: tokens.space.lg,
+      minHeight: 40,
+      justifyContent: 'center',
+      borderRadius: tokens.corner.full,
+    },
+    cancelBtnText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.primary,
+    },
+    primaryBtn: {
+      paddingHorizontal: tokens.space.lg,
+      minHeight: 40,
+      justifyContent: 'center',
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+    },
+    primaryBtnText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.onPrimary,
+    },
+  });
+}

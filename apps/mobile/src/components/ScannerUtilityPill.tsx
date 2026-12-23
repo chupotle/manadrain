@@ -201,6 +201,7 @@ export function ScannerUtilityPill({
         <View style={styles.modalBackdrop}>
           <Pressable style={styles.backdropDismiss} onPress={() => setSettingsOpen(false)} />
           <View style={styles.modalSheet}>
+            <View style={styles.dragHandle} />
             <View style={styles.sheetHeader}>
               <Text style={typography.heading}>Scanner Settings</Text>
               <Pressable onPress={() => setSettingsOpen(false)} style={styles.closeBtn}>
@@ -470,10 +471,10 @@ const styles = StyleSheet.create({
   pillContainer: {
     position: 'absolute',
     right: spacing.md,
-    backgroundColor: colors.overlay,
+    backgroundColor: 'rgba(18, 19, 22, 0.86)',
     borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: colors.border,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
     paddingVertical: spacing.xs,
     alignItems: 'center',
     zIndex: 20,
@@ -493,7 +494,7 @@ const styles = StyleSheet.create({
   },
   lensPillText: {
     fontSize: 12,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.textPrimary,
     paddingHorizontal: 3,
     fontVariant: ['tabular-nums'],
@@ -510,7 +511,7 @@ const styles = StyleSheet.create({
   divider: {
     width: 22,
     height: StyleSheet.hairlineWidth,
-    backgroundColor: colors.borderStrong,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
     marginVertical: 2,
   },
   activeDot: {
@@ -524,7 +525,7 @@ const styles = StyleSheet.create({
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.65)',
+    backgroundColor: 'rgba(12, 13, 16, 0.72)',
     justifyContent: 'flex-end',
   },
   backdropDismiss: {
@@ -532,11 +533,18 @@ const styles = StyleSheet.create({
   },
   modalSheet: {
     backgroundColor: colors.surface,
-    borderTopLeftRadius: radius.lg,
-    borderTopRightRadius: radius.lg,
-    borderTopWidth: 1,
-    borderColor: colors.border,
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
     maxHeight: '82%',
+  },
+  dragHandle: {
+    alignSelf: 'center',
+    width: 32,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.borderStrong,
+    marginTop: 12,
+    marginBottom: 4,
   },
   sheetHeader: {
     flexDirection: 'row',
@@ -544,7 +552,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.borderSubtle,
   },
   closeBtn: {

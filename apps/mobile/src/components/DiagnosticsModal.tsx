@@ -154,10 +154,10 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
                 <Text
                   style={[
                     styles.statusBadgeText,
-                    { color: report.hasCrash ? '#FCA5A5' : '#86EFAC' },
+                    { color: report.hasCrash ? colors.danger : colors.pillGreen },
                   ]}
                 >
-                  {report.hasCrash ? 'CRASH' : 'CLEAN'}
+                  {report.hasCrash ? 'Crash' : 'Clean'}
                 </Text>
               </View>
             ) : null}
@@ -202,12 +202,12 @@ export function DiagnosticsModal({ visible, onClose }: DiagnosticsModalProps) {
             <Ionicons
               name={copied ? 'checkmark-circle' : 'copy-outline'}
               size={15}
-              color={copied ? '#86EFAC' : colors.accent}
+              color={copied ? colors.pillGreen : colors.accent}
             />
             <Text
               style={[
                 styles.toolBtnText,
-                { color: copied ? '#86EFAC' : colors.accent },
+                { color: copied ? colors.pillGreen : colors.accent },
               ]}
             >
               {copied ? 'Copied!' : 'Copy'}
@@ -303,35 +303,30 @@ const styles = StyleSheet.create({
   },
   headerTitle: {
     fontSize: 16,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.textPrimary,
     flexShrink: 1,
   },
   statusBadge: {
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: radius.pill,
-    borderWidth: 1,
   },
   statusBadgeCrash: {
     backgroundColor: colors.dangerBg,
-    borderColor: colors.danger,
   },
   statusBadgeClean: {
     backgroundColor: colors.pillGreenBg,
-    borderColor: colors.pillGreen,
   },
   statusBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
+    fontSize: 11,
+    fontWeight: '600',
   },
   closeBtn: {
-    width: 32,
-    height: 32,
+    width: 34,
+    height: 34,
     borderRadius: radius.pill,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -346,18 +341,15 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 5,
     paddingVertical: 9,
-    borderRadius: radius.sm,
+    borderRadius: radius.pill,
     backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
   },
   toolBtnSuccess: {
     backgroundColor: colors.pillGreenBg,
-    borderColor: colors.pillGreen,
   },
   toolBtnText: {
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '600',
     color: colors.textPrimary,
   },
   shareBtn: {
@@ -367,35 +359,33 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 5,
     paddingVertical: 9,
-    borderRadius: radius.sm,
+    borderRadius: radius.pill,
     backgroundColor: colors.accent,
   },
   shareBtnText: {
     fontSize: 12,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.textInverse,
   },
   statusBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 7,
-    borderRadius: radius.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 8,
+    borderRadius: radius.md,
     backgroundColor: colors.pillGoldBg,
-    borderWidth: 1,
-    borderColor: colors.warning,
   },
   statusBannerText: {
     flex: 1,
     fontSize: 12,
-    color: '#FDE68A',
+    color: colors.pillGold,
   },
   consoleContainer: {
     flex: 1,
-    backgroundColor: '#070A10',
+    backgroundColor: '#0C0D10',
     borderRadius: radius.md,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
     overflow: 'hidden',
   },

@@ -9,12 +9,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Environment
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -798,6 +800,103 @@ class ManadrainDiagnosticsModule(
       } finally {
         promise.resolve(null)
       }
+    }
+  }
+
+  private fun colorToHex(color: Int): String {
+    return String.format(Locale.US, "#%06X", color and 0xFFFFFF)
+  }
+
+  private fun blendColors(base: Int, overlay: Int, ratio: Float): Int {
+    val clamped = ratio.coerceIn(0f, 1f)
+    val inv = 1f - clamped
+    val r = (Color.red(base) * inv + Color.red(overlay) * clamped).toInt().coerceIn(0, 255)
+    val g = (Color.green(base) * inv + Color.green(overlay) * clamped).toInt().coerceIn(0, 255)
+    val b = (Color.blue(base) * inv + Color.blue(overlay) * clamped).toInt().coerceIn(0, 255)
+    return Color.rgb(r, g, b)
+  }
+
+  @ReactMethod
+  fun getMaterialYouPalette(promise: Promise) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      val unsupported = Arguments.createMap().apply {
+        putBoolean("supported", false)
+      }
+      promise.resolve(unsupported)
+      return
+    }
+
+    try {
+      val ctx = reactApplicationContext.applicationContext ?: reactApplicationContext
+      fun sysColor(resId: Int): Int = ContextCompat.getColor(ctx, resId)
+
+      val n1_0 = sysColor(android.R.color.system_neutral1_0)
+      val n1_10 = sysColor(android.R.color.system_neutral1_10)
+      val n1_50 = sysColor(android.R.color.system_neutral1_50)
+      val n1_100 = sysColor(android.R.color.system_neutral1_100)
+      val n1_700 = sysColor(android.R.color.system_neutral1_700)
+      val n1_800 = sysColor(android.R.color.system_neutral1_800)
+      val n1_900 = sysColor(android.R.color.system_neutral1_900)
+      val n1_1000 = sysColor(android.R.color.system_neutral1_1000)
+
+      val n2_100 = sysColor(android.R.color.system_neutral2_100)
+      val n2_200 = sysColor(android.R.color.system_neutral2_200)
+      val n2_400 = sysColor(android.R.color.system_neutral2_400)
+      val n2_500 = sysColor(android.R.color.system_neutral2_500)
+      val n2_700 = sysColor(android.R.color.system_neutral2_700)
+
+      val a1_100 = sysColor(android.R.color.system_accent1_100)
+      val a1_200 = sysColor(android.R.color.system_accent1_200)
+      val a1_600 = sysColor(android.R.color.system_accent1_600)
+      val a1_700 = sysColor(android.R.color.system_accent1_700)
+      val a1_800 = sysColor(android.R.color.system_accent1_800)
+      val a1_900 = sysColor(android.R.color.system_accent1_900)
+
+      val darkMap = Arguments.createMap().apply {
+        putString("surface", colorToHex(n1_900))
+        putString("surfaceContainerLowest", colorToHex(n1_1000))
+        putString("surfaceContainerLow", colorToHex(blendColors(n1_900, n1_800, 0.30f)))
+        putString("surfaceContainer", colorToHex(blendColors(n1_900, n1_800, 0.55f)))
+        putString("surfaceContainerHigh", colorToHex(n1_800))
+        putString("surfaceContainerHighest", colorToHex(blendColors(n1_800, n1_700, 0.45f)))
+        putString("onSurface", colorToHex(n1_100))
+        putString("onSurfaceVariant", colorToHex(n2_200))
+        putString("outline", colorToHex(n2_400))
+        putString("outlineVariant", colorToHex(n2_700))
+        putString("primary", colorToHex(a1_200))
+        putString("onPrimary", colorToHex(a1_800))
+        putString("primaryContainer", colorToHex(a1_700))
+        putString("onPrimaryContainer", colorToHex(a1_100))
+      }
+
+      val lightMap = Arguments.createMap().apply {
+        putString("surface", colorToHex(n1_10))
+        putString("surfaceContainerLowest", colorToHex(n1_0))
+        putString("surfaceContainerLow", colorToHex(n1_50))
+        putString("surfaceContainer", colorToHex(blendColors(n1_50, n2_100, 0.45f)))
+        putString("surfaceContainerHigh", colorToHex(n2_100))
+        putString("surfaceContainerHighest", colorToHex(blendColors(n2_100, n2_200, 0.45f)))
+        putString("onSurface", colorToHex(n1_900))
+        putString("onSurfaceVariant", colorToHex(n2_700))
+        putString("outline", colorToHex(n2_500))
+        putString("outlineVariant", colorToHex(n2_200))
+        putString("primary", colorToHex(a1_600))
+        putString("onPrimary", "#FFFFFF")
+        putString("primaryContainer", colorToHex(a1_100))
+        putString("onPrimaryContainer", colorToHex(a1_900))
+      }
+
+      val result = Arguments.createMap().apply {
+        putBoolean("supported", true)
+        putMap("dark", darkMap)
+        putMap("light", lightMap)
+      }
+      promise.resolve(result)
+    } catch (_: Throwable) {
+      val fallback = Arguments.createMap().apply {
+        putBoolean("supported", false)
+      }
+      promise.resolve(fallback)
     }
   }
 
