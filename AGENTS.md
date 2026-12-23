@@ -44,8 +44,8 @@ Engineering guide for AI coding agents working in `chupotle/manadrain`.
   - UI & Helpers: feature-grouped components in `src/components/{common,scanner,cards,collection,watchlist,settings}/` (including extracted helpers/subcomponents `settings/presetDraft.ts`, `cards/CardMarketplacePriceGrid.tsx`, `cards/CardEdhrecSections.tsx`, `watchlist/commanderPairHelpers.ts`, `watchlist/PairSlotsPanel.tsx`, `collection/csvTriageHelpers.ts`, `collection/CsvTriageInputPhase.tsx`, `collection/CsvTriageResultsPhase.tsx`), Material Design 3 tokens/schemes in `src/theme/` (with compatibility facade in `src/theme/legacy.ts`), and shared formatters/labels in `src/utils/` (plus Expo-only `src/utils/shareCsv.ts`, intentionally outside `src/utils/index.ts` so Node tests stay RN-free).
   - State: Zustand stores (`src/store/`).
   - Custom native plugins in `apps/mobile/modules/manadrain-ocr/` injected at prebuild time by `apps/mobile/plugins/withManadrainOcr.js`:
-    - **Android (`android/src/main/java/com/manadrain/ocr/`):** `ManadrainOcrFrameProcessorPlugin.kt`, `ArtHashIndex.kt`, `ManadrainCatalogIoModule.kt`, `ManadrainDiagnosticsModule.kt`, `ManadrainCrashReportActivity.kt` (isolated `:crash` process + launcher shortcut), `TombstoneProtoDecoder.kt`.
-    - **iOS (`ios/`):** `ManadrainOcrFrameProcessorPlugin.swift`/`.m`, `ArtHashIndex.swift`, `ManadrainCatalogIoModule.swift`/`.m`, `ManadrainDiagnosticsModule.swift`/`.m`.
+    - **Android (`android/src/main/java/com/manadrain/ocr/`):** `ManadrainOcrFrameProcessorPlugin.kt`, `OcrLineFilter.kt`, `YuvFrameImageOps.kt`, `ArtHashIndex.kt`, `CardBoundsDetector.kt`, `ManadrainCatalogIoModule.kt`, `ManadrainDiagnosticsModule.kt`, `ManadrainCrashReportActivity.kt` (isolated `:crash` process + launcher shortcut), `TombstoneProtoDecoder.kt`.
+    - **iOS (`ios/`):** `ManadrainOcrFrameProcessorPlugin.swift`/`.m`, `OcrLineFilter.swift`, `YuvFrameImageOps.swift`, `ArtHashIndex.swift`, `CardBoundsDetector.swift`, `ManadrainCatalogIoModule.swift`/`.m`, `ManadrainDiagnosticsModule.swift`/`.m`.
 
 ---
 

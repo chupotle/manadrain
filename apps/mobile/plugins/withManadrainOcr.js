@@ -36,6 +36,9 @@ const CRASH_ACTIVITY_CLASS = 'com.manadrain.ocr.ManadrainCrashReportActivity';
 
 const ANDROID_FILES = [
   'ArtHashIndex.kt',
+  'CardBoundsDetector.kt',
+  'OcrLineFilter.kt',
+  'YuvFrameImageOps.kt',
   'ManadrainOcrFrameProcessorPlugin.kt',
   'ManadrainOcrFrameProcessorPluginPackage.kt',
   'ManadrainCatalogIoModule.kt',
@@ -45,6 +48,9 @@ const ANDROID_FILES = [
 ];
 const IOS_FILES = [
   'ArtHashIndex.swift',
+  'CardBoundsDetector.swift',
+  'OcrLineFilter.swift',
+  'YuvFrameImageOps.swift',
   'ManadrainOcrFrameProcessorPlugin.swift',
   'ManadrainOcrFrameProcessorPlugin.m',
   'ManadrainCatalogIoModule.swift',
