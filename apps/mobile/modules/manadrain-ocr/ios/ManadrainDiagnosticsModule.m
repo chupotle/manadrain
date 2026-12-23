@@ -20,4 +20,8 @@ RCT_EXTERN_METHOD(saveDiagnosticsToDownloads:(NSString *)report
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(setKeepScreenOn:(BOOL)enabled
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
+
 @end

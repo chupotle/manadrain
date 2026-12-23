@@ -55,6 +55,7 @@ import {
   selectSafeCameraFps,
   serializeLumaSignatureCsv,
   sortCameraDevicesForSelection,
+  useKeepScreenAwake,
   type NativeOcrFrameResult,
   type NormalizedCardRect,
   type OcrFrameOutcome,
@@ -282,6 +283,9 @@ export default function ScanScreen() {
       sub.remove();
     };
   }, []);
+
+  // Keep the screen awake while the Scanner tab is focused in the foreground
+  useKeepScreenAwake(screenFocused && appActive);
 
   // Automatically disable torch if the newly selected camera device has no torch
   useEffect(() => {
