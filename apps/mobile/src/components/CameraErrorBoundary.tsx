@@ -8,6 +8,7 @@
  */
 
 import React from 'react';
+import { logError } from '../diagnostics';
 
 export interface CameraErrorBoundaryProps {
   /** Currently bound camera device ID; changing this prop resets error state automatically. */
@@ -36,7 +37,13 @@ export class CameraErrorBoundary extends React.Component<
     return { hasError: true };
   }
 
-  override componentDidCatch(error: Error): void {
+  override componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    logError('CameraErrorBoundary', error, {
+      deviceId: this.props.deviceId,
+      ...(info.componentStack
+        ? { componentStack: info.componentStack.trim().slice(0, 1200) }
+        : {}),
+    });
     this.props.onCameraError(this.props.deviceId, error);
   }
 

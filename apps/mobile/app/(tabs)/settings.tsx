@@ -11,10 +11,12 @@ import type {
   PricingProvider,
 } from '@manadrain/core';
 import Constants from 'expo-constants';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useFocusEffect } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   Text,
@@ -25,6 +27,7 @@ import {
   formatCatalogSyncStatusText,
   resolveCatalogManifestUrl,
 } from '../../src/components/CatalogSyncBanner';
+import { DiagnosticsModal } from '../../src/components/DiagnosticsModal';
 import { ManaDrainIcon } from '../../src/components/ManaDrainIcon';
 import {
   PresetRuleEditor,
@@ -36,6 +39,13 @@ import {
   formatPriceCents,
 } from '../../src/components/SignalBadges';
 import { CATALOG_ALIAS } from '../../src/db/databaseManager';
+import {
+  buildDiagnosticsReport,
+  clearAllDiagnostics,
+  copyReportToClipboard,
+  getDiagnosticsSummary,
+  type DiagnosticsSummary,
+} from '../../src/diagnostics';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
   shouldUseLiveLookup,
@@ -203,6 +213,122 @@ export default function SettingsScreen() {
   const [creatingNewPreset, setCreatingNewPreset] = useState(false);
   const [cutoffInput, setCutoffInput] = useState((bulkCutoffCents / 100).toFixed(2));
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+  const [diagnosticsSummary, setDiagnosticsSummary] =
+    useState<DiagnosticsSummary | null>(null);
+  const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState<
+    'share' | 'copy' | 'clear' | null
+  >(null);
+  const [diagnosticsFeedback, setDiagnosticsFeedback] = useState<{
+    tone: 'success' | 'warn';
+    text: string;
+  } | null>(null);
+  const diagFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const refreshDiagnosticsStatus = useCallback(async () => {
+    try {
+      const summary = await getDiagnosticsSummary();
+      setDiagnosticsSummary(summary);
+    } catch {
+      // Non-fatal diagnostics status check
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshDiagnosticsStatus();
+    }, [refreshDiagnosticsStatus]),
+  );
+
+  useEffect(() => {
+    return () => {
+      if (diagFeedbackTimerRef.current) {
+        clearTimeout(diagFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showDiagnosticsFeedback = useCallback(
+    (tone: 'success' | 'warn', text: string) => {
+      if (diagFeedbackTimerRef.current) {
+        clearTimeout(diagFeedbackTimerRef.current);
+      }
+      setDiagnosticsFeedback({ tone, text });
+      diagFeedbackTimerRef.current = setTimeout(() => {
+        diagFeedbackTimerRef.current = null;
+        setDiagnosticsFeedback(null);
+      }, 3000);
+    },
+    [],
+  );
+
+  const handleShareDiagnostics = useCallback(async () => {
+    if (diagnosticsBusy) return;
+    setDiagnosticsBusy('share');
+    try {
+      const report = await buildDiagnosticsReport();
+      setDiagnosticsSummary({
+        hasCrash: report.hasCrash,
+        hasNativeCrash: report.hasNativeCrash,
+        hasNativeExitCrash: report.hasNativeExitCrash,
+        hasJsCrash: report.hasJsCrash,
+        eventCount: report.eventCount,
+      });
+      await Share.share({
+        title: 'ManaDrain Crash & Diagnostics Log',
+        message: report.reportText,
+      });
+    } catch {
+      showDiagnosticsFeedback('warn', 'Unable to open share sheet.');
+    } finally {
+      setDiagnosticsBusy(null);
+    }
+  }, [diagnosticsBusy, showDiagnosticsFeedback]);
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    if (diagnosticsBusy) return;
+    setDiagnosticsBusy('copy');
+    try {
+      const report = await buildDiagnosticsReport();
+      setDiagnosticsSummary({
+        hasCrash: report.hasCrash,
+        hasNativeCrash: report.hasNativeCrash,
+        hasNativeExitCrash: report.hasNativeExitCrash,
+        hasJsCrash: report.hasJsCrash,
+        eventCount: report.eventCount,
+      });
+      const copied = await copyReportToClipboard(report.reportText);
+      if (copied) {
+        showDiagnosticsFeedback('success', 'Copied! Full crash & diagnostics log is on your clipboard.');
+      } else {
+        showDiagnosticsFeedback('warn', 'Clipboard unavailable on this device — use Share Report instead.');
+      }
+    } catch {
+      showDiagnosticsFeedback('warn', 'Failed to copy diagnostics report.');
+    } finally {
+      setDiagnosticsBusy(null);
+    }
+  }, [diagnosticsBusy, showDiagnosticsFeedback]);
+
+  const handleClearDiagnostics = useCallback(async () => {
+    if (diagnosticsBusy) return;
+    setDiagnosticsBusy('clear');
+    try {
+      await clearAllDiagnostics();
+      setDiagnosticsSummary({
+        hasCrash: false,
+        hasNativeCrash: false,
+        hasNativeExitCrash: false,
+        hasJsCrash: false,
+        eventCount: 0,
+      });
+      showDiagnosticsFeedback('success', 'Cleared stored crash & diagnostics logs.');
+    } catch {
+      showDiagnosticsFeedback('warn', 'Failed to clear diagnostics logs.');
+    } finally {
+      setDiagnosticsBusy(null);
+    }
+  }, [diagnosticsBusy, showDiagnosticsFeedback]);
 
   useEffect(() => {
     setCutoffInput((bulkCutoffCents / 100).toFixed(2));
@@ -848,6 +974,151 @@ export default function SettingsScreen() {
         )}
       </View>
 
+      {/* 5. Diagnostics & Crash Logs */}
+      <View style={styles.sectionCard}>
+        <View style={styles.sectionHeader}>
+          <View style={styles.sectionTitleRow}>
+            <Ionicons
+              name="bug-outline"
+              size={18}
+              color={diagnosticsSummary?.hasCrash ? colors.danger : colors.accent}
+            />
+            <Text style={styles.sectionTitle}>Diagnostics &amp; Crash Logs</Text>
+          </View>
+          <View
+            style={[
+              styles.catalogBadge,
+              diagnosticsSummary?.hasCrash
+                ? styles.diagBadgeCrash
+                : styles.catalogBadgeReady,
+            ]}
+          >
+            <Text
+              style={[
+                styles.catalogBadgeText,
+                {
+                  color: diagnosticsSummary?.hasCrash ? '#FCA5A5' : '#86EFAC',
+                },
+              ]}
+            >
+              {diagnosticsSummary?.hasCrash ? 'CRASH RECORDED' : 'NO CRASHES'}
+            </Text>
+          </View>
+        </View>
+
+        <Text style={styles.helperCaption}>
+          {diagnosticsSummary?.hasCrash
+            ? `Crash recorded (${[
+                diagnosticsSummary.hasNativeCrash ? 'native JVM' : null,
+                diagnosticsSummary.hasNativeExitCrash ? 'native/ANR exit' : null,
+                diagnosticsSummary.hasJsCrash ? 'JS error' : null,
+              ]
+                .filter(Boolean)
+                .join(', ')}) · ${diagnosticsSummary.eventCount} event${diagnosticsSummary.eventCount === 1 ? '' : 's'} logged.`
+            : `No crashes recorded · ${diagnosticsSummary?.eventCount ?? 0} recent event${(diagnosticsSummary?.eventCount ?? 0) === 1 ? '' : 's'} logged. If the app crashes on launch, long-press the ManaDrain icon -> "Crash Logs" or check Downloads/ManaDrain.`}
+        </Text>
+
+        {diagnosticsFeedback ? (
+          <View
+            style={
+              diagnosticsFeedback.tone === 'success'
+                ? styles.successBanner
+                : styles.errorBanner
+            }
+          >
+            <Ionicons
+              name={
+                diagnosticsFeedback.tone === 'success'
+                  ? 'checkmark-circle'
+                  : 'warning-outline'
+              }
+              size={16}
+              color={
+                diagnosticsFeedback.tone === 'success'
+                  ? colors.success
+                  : colors.danger
+              }
+            />
+            <Text
+              style={
+                diagnosticsFeedback.tone === 'success'
+                  ? styles.successText
+                  : styles.errorText
+              }
+            >
+              {diagnosticsFeedback.text}
+            </Text>
+          </View>
+        ) : null}
+
+        <View style={styles.diagActionGrid}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.diagBtnSecondary,
+              pressed && styles.btnPressed,
+            ]}
+            onPress={() => setDiagnosticsModalOpen(true)}
+          >
+            <Ionicons name="terminal-outline" size={16} color={colors.accent} />
+            <Text style={styles.diagBtnSecondaryText}>View Logs</Text>
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.diagBtnPrimary,
+              pressed && styles.btnPressed,
+              diagnosticsBusy !== null && styles.btnDisabled,
+            ]}
+            onPress={() => void handleShareDiagnostics()}
+            disabled={diagnosticsBusy !== null}
+          >
+            <Ionicons name="share-outline" size={16} color={colors.textInverse} />
+            <Text style={styles.diagBtnPrimaryText}>
+              {diagnosticsBusy === 'share' ? 'Preparing...' : 'Share Report'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.diagBtnNeutral,
+              pressed && styles.btnPressed,
+              diagnosticsBusy !== null && styles.btnDisabled,
+            ]}
+            onPress={() => void handleCopyDiagnostics()}
+            disabled={diagnosticsBusy !== null}
+          >
+            <Ionicons name="copy-outline" size={16} color={colors.textPrimary} />
+            <Text style={styles.diagBtnNeutralText}>
+              {diagnosticsBusy === 'copy' ? 'Copying...' : 'Copy Log'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.diagBtnNeutral,
+              pressed && styles.btnPressed,
+              diagnosticsBusy !== null && styles.btnDisabled,
+            ]}
+            onPress={() => void handleClearDiagnostics()}
+            disabled={diagnosticsBusy !== null}
+          >
+            <Ionicons name="trash-outline" size={16} color={colors.textSecondary} />
+            <Text style={styles.diagBtnMutedText}>
+              {diagnosticsBusy === 'clear' ? 'Clearing...' : 'Clear Logs'}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Diagnostics Log Viewer Modal */}
+      <DiagnosticsModal
+        visible={diagnosticsModalOpen}
+        onClose={() => {
+          setDiagnosticsModalOpen(false);
+          void refreshDiagnosticsStatus();
+        }}
+      />
+
       {/* Flagging Rule Editor Modal */}
       <PresetRuleEditor
         visible={editingPreset !== null}
@@ -1378,6 +1649,75 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
     color: colors.textInverse,
+  },
+  diagBadgeCrash: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.danger,
+  },
+  diagActionGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  diagBtnPrimary: {
+    width: '48%',
+    flexGrow: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: colors.accent,
+    borderRadius: radius.md,
+    paddingVertical: 11,
+    paddingHorizontal: spacing.sm,
+  },
+  diagBtnPrimaryText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.textInverse,
+  },
+  diagBtnSecondary: {
+    width: '48%',
+    flexGrow: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: colors.accentMuted,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    paddingVertical: 11,
+    paddingHorizontal: spacing.sm,
+  },
+  diagBtnSecondaryText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.accent,
+  },
+  diagBtnNeutral: {
+    width: '48%',
+    flexGrow: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: colors.surfaceElevated,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    paddingVertical: 10,
+    paddingHorizontal: spacing.sm,
+  },
+  diagBtnNeutralText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  diagBtnMutedText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textSecondary,
   },
   btnDisabled: {
     opacity: 0.55,

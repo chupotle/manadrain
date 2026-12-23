@@ -4,11 +4,17 @@ import { useEffect, useRef, useState } from 'react';
 import { AppState, type AppStateStatus, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { AppErrorBoundary } from '../src/components/AppErrorBoundary';
 import {
   CatalogSyncBanner,
   resolveCatalogManifestUrl,
 } from '../src/components/CatalogSyncBanner';
 import { ManaDrainIcon } from '../src/components/ManaDrainIcon';
+import {
+  installGlobalErrorHandlers,
+  logBreadcrumb,
+  logError,
+} from '../src/diagnostics';
 import { runRootBackgroundSync } from '../src/services/backgroundSync';
 import {
   hasAppServices,
@@ -23,14 +29,20 @@ export default function RootLayout() {
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
 
   useEffect(() => {
+    installGlobalErrorHandlers();
+  }, []);
+
+  useEffect(() => {
     if (hasAppServices()) {
       setReady(true);
       return;
     }
     try {
       initializeAppContext();
+      logBreadcrumb('AppBoot', 'Offline app context initialized');
       setReady(true);
     } catch (err) {
+      logError('AppBoot', err, undefined, { fatal: true });
       setBootError(err instanceof Error ? err.message : String(err));
     }
   }, []);
@@ -78,31 +90,33 @@ export default function RootLayout() {
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
         <StatusBar style="light" backgroundColor={colors.bg} />
-        {bootError ? (
-          <View style={styles.center}>
-            <ManaDrainIcon size={56} framed accessibilityLabel="ManaDrain" />
-            <Text style={typography.heading}>ManaDrain Initialization Error</Text>
-            <Text style={styles.errorText}>{bootError}</Text>
-          </View>
-        ) : !ready ? (
-          <View style={styles.center}>
-            <ManaDrainIcon size={76} animated accessibilityLabel="ManaDrain" />
-            <Text style={typography.title}>ManaDrain</Text>
-            <Text style={typography.caption}>Initializing offline catalog...</Text>
-          </View>
-        ) : (
-          <View style={styles.root}>
-            <Stack
-              screenOptions={{
-                headerShown: false,
-                contentStyle: { backgroundColor: colors.bg },
-              }}
-            >
-              <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-            </Stack>
-            <CatalogSyncBanner />
-          </View>
-        )}
+        <AppErrorBoundary>
+          {bootError ? (
+            <View style={styles.center}>
+              <ManaDrainIcon size={56} framed accessibilityLabel="ManaDrain" />
+              <Text style={typography.heading}>ManaDrain Initialization Error</Text>
+              <Text style={styles.errorText}>{bootError}</Text>
+            </View>
+          ) : !ready ? (
+            <View style={styles.center}>
+              <ManaDrainIcon size={76} animated accessibilityLabel="ManaDrain" />
+              <Text style={typography.title}>ManaDrain</Text>
+              <Text style={typography.caption}>Initializing offline catalog...</Text>
+            </View>
+          ) : (
+            <View style={styles.root}>
+              <Stack
+                screenOptions={{
+                  headerShown: false,
+                  contentStyle: { backgroundColor: colors.bg },
+                }}
+              >
+                <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+              </Stack>
+              <CatalogSyncBanner />
+            </View>
+          )}
+        </AppErrorBoundary>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );

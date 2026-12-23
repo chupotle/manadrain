@@ -64,6 +64,7 @@ import { QuickActionPill } from '../../src/components/QuickActionPill';
 import { ScanBucketSheet } from '../../src/components/ScanBucketSheet';
 import { ScannerHUD } from '../../src/components/ScannerHUD';
 import { ScannerUtilityPill } from '../../src/components/ScannerUtilityPill';
+import { logBreadcrumb, logError } from '../../src/diagnostics';
 import { useScanSessionStore } from '../../src/store/scanSessionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
@@ -116,6 +117,7 @@ export default function ScanScreen() {
   const lastSyncedVotingRef = useRef<boolean>(false);
   const detectedRectRef = useRef<NormalizedCardRect | null>(null);
   const detectedRectMissesRef = useRef<number>(0);
+  const lastCameraInventorySigRef = useRef<string>('');
 
   const { hasPermission, requestPermission } = useCameraPermission();
   const allDevices = useCameraDevices();
@@ -145,6 +147,40 @@ export default function ScanScreen() {
       }),
     [allDevices, failedDeviceIdSet],
   );
+
+  // Deduplicated breadcrumb logging rear camera enumeration for real-device diagnostics
+  useEffect(() => {
+    const rearDevices = allDevices.filter((d) => d.position === 'back');
+    if (rearDevices.length === 0) {
+      return;
+    }
+    const summary = rearDevices.map((d) => ({
+      id: d.id,
+      position: d.position,
+      isMultiCam: d.isMultiCam,
+      physicalDevices: d.physicalDevices,
+      formatsCount: d.formats?.length ?? 0,
+      minZoom: d.minZoom,
+      maxZoom: d.maxZoom,
+      neutralZoom: d.neutralZoom,
+      hardwareLevel: d.hardwareLevel,
+    }));
+    const lensSummary = rearLensOptions.map((opt) => ({
+      key: opt.key,
+      deviceId: opt.deviceId,
+      label: opt.label,
+      zoom: opt.zoom,
+    }));
+    const sig = JSON.stringify({ summary, lensSummary });
+    if (sig === lastCameraInventorySigRef.current) {
+      return;
+    }
+    lastCameraInventorySigRef.current = sig;
+    logBreadcrumb('Camera', `Enumerated ${rearDevices.length} rear device(s)`, {
+      devices: summary,
+      lenses: lensSummary,
+    });
+  }, [allDevices, rearLensOptions]);
   const activeRearLens = useMemo(
     () => resolveSelectedRearLens(rearLensOptions, preferredCameraId),
     [rearLensOptions, preferredCameraId],
@@ -540,6 +576,7 @@ export default function ScanScreen() {
       isSwitchingCameraShared.value = false;
 
       if (!failingDeviceId) {
+        logBreadcrumb('Camera', 'Recovering from unknown camera failure', undefined, 'warn');
         showTemporaryHint('CAMERA RESET · RETRYING', 1800);
         return;
       }
@@ -549,6 +586,16 @@ export default function ScanScreen() {
       const remaining = sortCameraDevicesForSelection(allDevices, {
         failedDeviceIds: new Set([...failedDeviceIds, failingDeviceId]),
       });
+
+      logBreadcrumb(
+        'Camera',
+        'Recovering from failed camera device',
+        {
+          failingDeviceId,
+          remainingCount: remaining.length,
+        },
+        'warn',
+      );
 
       if (remaining.length > 0) {
         setFailedDeviceIds((prev) =>
@@ -575,7 +622,13 @@ export default function ScanScreen() {
 
   const handleCameraError = useCallback(
     (error: CameraRuntimeError) => {
-      if (!isFatalLensBindingError(error.code)) {
+      const fatalLensBinding = isFatalLensBindingError(error.code);
+      logError('Camera', error, {
+        code: error.code,
+        deviceId: activeDevice?.id ?? null,
+        fatalLensBinding,
+      });
+      if (!fatalLensBinding) {
         return;
       }
       recoverFromFailedDevice(activeDevice?.id);
@@ -607,6 +660,15 @@ export default function ScanScreen() {
         return;
       }
       lastLensSwitchAtRef.current = now;
+
+      logBreadcrumb('Camera', 'Switching rear lens', {
+        fromDeviceId: currentDeviceId ?? null,
+        toDeviceId: nextDeviceId ?? null,
+        targetKey,
+        label: targetLabel ?? targetLens?.label ?? 'Auto (Wide 1x)',
+        zoom: targetLens?.zoom ?? null,
+        isPhysicalDeviceSwitch,
+      });
 
       setFocusLocked(false);
       if (targetLens) {

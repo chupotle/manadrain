@@ -32,7 +32,10 @@ class ManadrainOcrFrameProcessorPluginPackage : ReactPackage {
 
   override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> {
     ensureRegistered()
-    return listOf(ManadrainCatalogIoModule(reactContext))
+    return listOf(
+      ManadrainCatalogIoModule(reactContext),
+      ManadrainDiagnosticsModule(reactContext),
+    )
   }
 
   override fun createViewManagers(
