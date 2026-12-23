@@ -15,6 +15,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { logBreadcrumb } from '../diagnostics';
 import {
   DEFAULT_CATALOG_MANIFEST_URL,
   type CatalogSyncStage,
@@ -201,6 +202,7 @@ export function CatalogSyncBanner() {
             <Pressable
               style={({ pressed }) => [styles.retryBtn, pressed && styles.pressed]}
               onPress={() => {
+                logBreadcrumb('CatalogSyncBanner', 'User tapped Retry');
                 void retryCatalogSync(
                   lastCatalogManifestUrl ?? resolveCatalogManifestUrl(),
                 );
@@ -212,7 +214,10 @@ export function CatalogSyncBanner() {
             </Pressable>
             <Pressable
               style={({ pressed }) => [styles.skipBtn, pressed && styles.pressed]}
-              onPress={skipCatalogUpdate}
+              onPress={() => {
+                logBreadcrumb('CatalogSyncBanner', 'User skipped catalog sync from error banner');
+                skipCatalogUpdate();
+              }}
               accessibilityRole="button"
             >
               <Text style={styles.skipBtnText}>Skip for now</Text>

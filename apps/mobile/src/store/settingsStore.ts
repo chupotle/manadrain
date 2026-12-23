@@ -13,6 +13,7 @@ import {
   type PricingProvider,
 } from '@manadrain/core';
 import { create } from 'zustand';
+import { logBreadcrumb, logError } from '../diagnostics';
 import {
   DEFAULT_CATALOG_MANIFEST_URL,
   SKIPPED_CATALOG_VERSION_KEY,
@@ -376,6 +377,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       ...(force ? { sessionSkippedCatalog: false, skippedCatalogVersion: null } : {}),
     });
 
+    logBreadcrumb('CatalogSync', 'Sync started', {
+      force,
+      manual,
+      manifestUrl,
+    });
+
     const result = await catalogSync.syncIfNeeded(manifestUrl, {
       force,
       onManifestResolved: (manifest) => {
@@ -414,6 +421,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     if (result.status === 'updated') {
       const now = new Date().toISOString();
       userRepo.setSetting('catalog_synced_at', now);
+      logBreadcrumb('CatalogSync', 'Catalog updated', {
+        previousVersion: result.previousVersion,
+        version: result.version,
+        attached: catalogState.attached,
+      });
       set({
         catalogVersion: result.version,
         catalogAttached: catalogState.attached,
@@ -428,6 +440,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         lastCatalogSyncedAt: now,
       });
     } else if (result.status === 'up_to_date') {
+      logBreadcrumb('CatalogSync', 'Catalog up to date', {
+        version: result.version,
+        attached: catalogState.attached,
+      });
       set({
         catalogVersion: result.version,
         catalogAttached: catalogState.attached,
@@ -439,6 +455,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         pendingCatalogVersion: null,
       });
     } else if (result.status === 'skipped') {
+      logBreadcrumb('CatalogSync', 'Catalog update skipped', {
+        version: result.version,
+      });
       set({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
@@ -451,6 +470,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         pendingCatalogVersion: null,
       });
     } else if (result.status === 'cancelled') {
+      logBreadcrumb('CatalogSync', 'Catalog sync cancelled');
       set({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
@@ -461,6 +481,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         pendingCatalogVersion: null,
       });
     } else if (result.status === 'incompatible_schema') {
+      logBreadcrumb(
+        'CatalogSync',
+        'Incompatible catalog schema',
+        {
+          remoteSchemaVersion: result.remoteSchemaVersion,
+          expectedSchemaVersion: result.expectedSchemaVersion,
+        },
+        'warn',
+      );
       set({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',
@@ -471,6 +500,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         catalogSyncError: `Catalog schema v${result.remoteSchemaVersion} requires app update (supports v${result.expectedSchemaVersion})`,
       });
     } else {
+      logError('CatalogSync', new Error(result.message), {
+        manifestUrl,
+        attached: catalogState.attached,
+      });
       set({
         catalogAttached: catalogState.attached,
         catalogSyncStage: 'idle',

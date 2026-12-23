@@ -47,5 +47,10 @@ jobs:
           CI=1 pnpm --filter @manadrain/mobile exec expo prebuild --platform android --clean --no-install
           test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainOcrFrameProcessorPlugin.kt
           test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainOcrFrameProcessorPluginPackage.kt
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainDiagnosticsModule.kt
+          test -f apps/mobile/android/app/src/main/java/com/manadrain/ocr/ManadrainCrashReportActivity.kt
+          test -f apps/mobile/android/app/src/main/res/xml/shortcuts.xml
+          grep -q 'ManadrainCrashReportActivity' apps/mobile/android/app/src/main/AndroidManifest.xml
+          grep -q 'android.app.shortcuts' apps/mobile/android/app/src/main/AndroidManifest.xml
           grep -q 'com.google.mlkit:text-recognition' apps/mobile/android/app/build.gradle
           grep -q 'ManadrainOcrFrameProcessorPluginPackage' apps/mobile/android/app/src/main/java/com/manadrain/app/MainApplication.kt
