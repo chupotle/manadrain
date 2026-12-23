@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/chupotle/manadrain/compare/v0.5.0...v0.5.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **mobile:** fix active tab pill border radius on Android Fabric and unify M3 nav bar ([#31](https://github.com/chupotle/manadrain/issues/31)) ([c39e369](https://github.com/chupotle/manadrain/commit/c39e3691fc247ac483a3915ffd367b09397c5552))
+
 ## [0.5.0](https://github.com/chupotle/manadrain/compare/v0.4.0...v0.5.0) (2026-12-23)
 
 
