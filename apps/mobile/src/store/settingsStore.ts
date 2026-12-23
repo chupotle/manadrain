@@ -22,6 +22,7 @@ import {
 } from '../services/catalogSync';
 import { getAppServices, hasAppServices } from './serviceRegistry';
 import type { ThemeMode } from '../theme/schemes';
+import { parseSettingBool, parseSettingInt } from '../utils';
 
 export const LOOKUP_MODE_KEY = 'lookup_mode';
 export const PREFERRED_CAMERA_ID_KEY = 'preferred_camera_id';
@@ -133,17 +134,6 @@ const VALID_THEME_MODES = new Set<ThemeMode>([
   'material_you',
 ]);
 
-function parseBool(value: string | undefined, fallback: boolean): boolean {
-  if (value === undefined) return fallback;
-  return value === 'true' || value === '1';
-}
-
-function parseIntOr(value: string | undefined, fallback: number): number {
-  if (value === undefined) return fallback;
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
 let activeSyncRunId = 0;
 
 const INITIAL_DATA = {
@@ -213,8 +203,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
     const activePresetId = raw.active_preset_id || DEFAULT_FLAG_PRESET_ID;
     const catalogVersion =
-      catalogState.version ?? parseIntOr(raw.catalog_version, 0);
-    const parsedSkipped = parseIntOr(raw[SKIPPED_CATALOG_VERSION_KEY], 0);
+      catalogState.version ?? parseSettingInt(raw.catalog_version, 0);
+    const parsedSkipped = parseSettingInt(raw[SKIPPED_CATALOG_VERSION_KEY], 0);
     const skippedCatalogVersion = parsedSkipped > 0 ? parsedSkipped : null;
 
     set({
@@ -226,11 +216,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       priceMetric,
       activePresetId,
       presets: presets.length > 0 ? presets : [...BUILTIN_FLAG_PRESETS],
-      quickMode: parseBool(raw.quick_mode, true),
-      soundEnabled: parseBool(raw.sound_enabled, true),
-      hapticsEnabled: parseBool(raw.haptics_enabled, false),
-      excludeBulkFromTotal: parseBool(raw.exclude_bulk_from_total, false),
-      bulkCutoffCents: Math.max(0, parseIntOr(raw.bulk_cutoff_cents, 100)),
+      quickMode: parseSettingBool(raw.quick_mode, true),
+      soundEnabled: parseSettingBool(raw.sound_enabled, true),
+      hapticsEnabled: parseSettingBool(raw.haptics_enabled, false),
+      excludeBulkFromTotal: parseSettingBool(raw.exclude_bulk_from_total, false),
+      bulkCutoffCents: Math.max(0, parseSettingInt(raw.bulk_cutoff_cents, 100)),
       catalogVersion,
       catalogAttached: catalogState.attached,
       skippedCatalogVersion,

@@ -9,12 +9,14 @@
 import {
   computeSessionTotal,
   createInitialScanState,
+  defaultCurrencyForProvider,
   exportManaBoxCsv,
   exportMoxfieldCsv,
   getAvailableFinishes,
   getNextAvailableFinish,
   getScanItems,
   groupScanItemsByBucket,
+  resolvePriceForProviderAndFinish,
   scanStateReducer,
   selectPrinting,
   type CardPrice,
@@ -117,26 +119,6 @@ const EMPTY_TOTAL: SessionTotalSummary = {
 const liveMatchesByScryfallId = new Map<string, LiveScanMatch>();
 const liveOraclesByOracleId = new Map<string, OracleCard>();
 
-function resolveLivePrice(
-  prices: readonly CardPrice[],
-  provider: PricingProvider,
-  finish: Finish,
-): CardPrice | null {
-  const exact = prices.find((p) => p.provider === provider && p.finish === finish);
-  if (exact) {
-    return exact;
-  }
-  if (provider !== 'tcgplayer') {
-    const tcgFallback = prices.find(
-      (p) => p.provider === 'tcgplayer' && p.finish === finish,
-    );
-    if (tcgFallback) {
-      return tcgFallback;
-    }
-  }
-  return null;
-}
-
 function computeTotalForMachine(machine: ScanSessionState): SessionTotalSummary {
   const settings = useSettingsStore.getState();
   return computeSessionTotal(getScanItems(machine), {
@@ -160,7 +142,7 @@ function buildSignalsForPrinting(
     liveOraclesByOracleId.get(oracleId) ??
     null;
   const price = resolvedLive
-    ? (resolveLivePrice(resolvedLive.prices, provider, finish) ??
+    ? (resolvePriceForProviderAndFinish(resolvedLive.prices, provider, finish).price ??
       catalogQueries.getPriceForPrinting(scryfallId, provider, finish))
     : catalogQueries.getPriceForPrinting(scryfallId, provider, finish);
   const commanderHits = ramCache.lookup(oracleId, oracle?.edhrecSlug);
@@ -172,7 +154,7 @@ function buildSignalsForPrinting(
     cardName: oracle?.name ?? oracleId,
     finish,
     provider,
-    currency: price?.currency ?? (provider === 'cardmarket' ? 'EUR' : 'USD'),
+    currency: price?.currency ?? defaultCurrencyForProvider(provider),
     marketCents: price?.marketCents ?? null,
     lowCents: price?.lowCents ?? null,
     buylistCents: price?.buylistCents ?? null,

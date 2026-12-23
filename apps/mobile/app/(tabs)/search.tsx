@@ -27,12 +27,12 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { CardDetailSheet } from '../../src/components/CardDetailSheet';
+import { CardDetailSheet } from '../../src/components/cards/CardDetailSheet';
 import {
   formatCatalogSyncStatusText,
   resolveCatalogManifestUrl,
-} from '../../src/components/CatalogSyncBanner';
-import { ManaDrainIcon } from '../../src/components/ManaDrainIcon';
+} from '../../src/components/common/CatalogSyncBanner';
+import { ManaDrainIcon } from '../../src/components/common/ManaDrainIcon';
 import {
   CommanderHitPills,
   EdhrecPill,
@@ -40,7 +40,7 @@ import {
   PROVIDER_DISPLAY_NAMES,
   PROVIDER_SHORT_LABELS,
   formatPriceCents,
-} from '../../src/components/SignalBadges';
+} from '../../src/components/common/SignalBadges';
 import type { CardSearchResult } from '../../src/db/catalogQueries';
 import type { OwnershipSummary } from '../../src/db/userRepository';
 import { useCollectionStore } from '../../src/store/collectionStore';
