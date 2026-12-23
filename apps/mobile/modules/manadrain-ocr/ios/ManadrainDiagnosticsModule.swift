@@ -122,4 +122,16 @@ public class ManadrainDiagnostics: NSObject {
       }
     }
   }
+
+  @objc(setKeepScreenOn:resolve:reject:)
+  public func setKeepScreenOn(
+    _ enabled: Bool,
+    resolve: @escaping (Any?) -> Void,
+    reject: @escaping (String?, String?, Error?) -> Void
+  ) {
+    DispatchQueue.main.async {
+      UIApplication.shared.isIdleTimerDisabled = enabled
+      resolve(nil)
+    }
+  }
 }

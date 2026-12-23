@@ -14,6 +14,7 @@ import android.os.Environment
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
+import android.view.WindowManager
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -776,6 +777,26 @@ class ManadrainDiagnosticsModule(
           err.message ?: "Failed to save diagnostics to Downloads",
           err,
         )
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setKeepScreenOn(enabled: Boolean, promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      try {
+        val window = reactApplicationContext.currentActivity?.window
+        if (window != null) {
+          if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+          } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+          }
+        }
+      } catch (_: Throwable) {
+        // Safe no-op if activity or window is unavailable
+      } finally {
+        promise.resolve(null)
       }
     }
   }
