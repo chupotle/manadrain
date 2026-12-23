@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import {
   evaluateCardFlags,
+  resolvePriceMetricCents,
   resolveSignalPriceCents,
   type CardPrice,
   type CollectionEntry,
@@ -12,8 +13,6 @@ import {
   type FlagEvaluationResult,
   type FlagSignals,
   type OracleCard,
-  type PriceMetric,
-  type PricingProvider,
   type Printing,
   type TriageBucket,
 } from '@manadrain/core';
@@ -30,18 +29,24 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { CollectionEntryEditor } from '../../src/components/CollectionEntryEditor';
+import { CollectionEntryEditor } from '../../src/components/collection/CollectionEntryEditor';
 import {
   ContainerList,
   type ContainerValuationSummary,
-} from '../../src/components/ContainerList';
-import { CsvTriageModal } from '../../src/components/CsvTriageModal';
+} from '../../src/components/collection/ContainerList';
+import { CsvTriageModal } from '../../src/components/collection/CsvTriageModal';
 import type { UpdateCollectionEntryPatch } from '../../src/db/userRepository';
 import { useCollectionStore } from '../../src/store/collectionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import { useSettingsStore } from '../../src/store/settingsStore';
 import { useWatchlistStore } from '../../src/store/watchlistStore';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../src/theme';
+import {
+  PROVIDER_DISPLAY_NAMES,
+  PROVIDER_SHORT_LABELS,
+  formatPriceCents,
+  sanitizeFilenameSegment,
+} from '../../src/utils';
 
 type FinishFilter = 'all' | Finish;
 type BucketFilter = 'all' | TriageBucket;
@@ -59,44 +64,7 @@ interface EnrichedCollectionEntry {
   evaluation: FlagEvaluationResult;
 }
 
-const PROVIDER_LABELS: Record<PricingProvider, string> = {
-  tcgplayer: 'TCGplayer',
-  cardkingdom: 'Card Kingdom',
-  cardmarket: 'Cardmarket',
-  manapool: 'Mana Pool',
-};
-
-const PROVIDER_SHORT: Record<PricingProvider, string> = {
-  tcgplayer: 'TCG',
-  cardkingdom: 'CK',
-  cardmarket: 'MKM',
-  manapool: 'MP',
-};
-
 const PRICE_FLOOR_OPTIONS: readonly PriceFloorCents[] = [0, 100, 500, 2000];
-
-function formatMoney(cents: number, currency: Currency): string {
-  const symbol = currency === 'EUR' ? '€' : '$';
-  return `${symbol}${(cents / 100).toFixed(2)}`;
-}
-
-function resolvePriceMetricValue(price: CardPrice | null, metric: PriceMetric): number | null {
-  if (!price) return null;
-  if (metric === 'low') return price.lowCents ?? price.marketCents;
-  if (metric === 'buylist') {
-    if ((price.buylistQty ?? 0) <= 0) return null;
-    return price.buylistCents;
-  }
-  return price.marketCents;
-}
-
-function sanitizeFilenameSegment(name: string): string {
-  const cleaned = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return cleaned || 'collection';
-}
 
 async function shareContainerCsv(
   containerName: string,
@@ -206,7 +174,7 @@ export default function CollectionScreen() {
           );
           priceCache.set(key, price);
         }
-        const unitCents = resolvePriceMetricValue(price, priceMetric);
+        const unitCents = resolvePriceMetricCents(price, priceMetric);
         if (unitCents !== null) {
           totalValueCents += unitCents * entry.quantity;
           pricedEntries += 1;
@@ -412,7 +380,7 @@ export default function CollectionScreen() {
         finish,
       );
       return {
-        cents: resolvePriceMetricValue(price, priceMetric),
+        cents: resolvePriceMetricCents(price, priceMetric),
         currency: price?.currency ?? defaultCurrency,
       };
     },
@@ -489,7 +457,7 @@ export default function CollectionScreen() {
             <View style={styles.entryPriceCol}>
               <Text style={styles.entryPriceText}>
                 {item.linePriceCents !== null
-                  ? formatMoney(item.linePriceCents, item.currency)
+                  ? formatPriceCents(item.linePriceCents, item.currency)
                   : '—'}
               </Text>
               <View
@@ -569,7 +537,7 @@ export default function CollectionScreen() {
         <View style={styles.marketplacePill}>
           <Ionicons name="pricetag-outline" size={13} color={scheme.signals.green.fg} />
           <Text style={styles.marketplacePillText}>
-            {PROVIDER_LABELS[pricingProvider]} ({defaultCurrency})
+            {PROVIDER_DISPLAY_NAMES[pricingProvider]} ({defaultCurrency})
           </Text>
         </View>
 
@@ -635,13 +603,13 @@ export default function CollectionScreen() {
               </View>
               <View style={styles.detailValueCol}>
                 <Text style={styles.detailTotalValue}>
-                  {formatMoney(
+                  {formatPriceCents(
                     openedValuation?.totalValueCents ?? 0,
                     openedValuation?.currency ?? defaultCurrency,
                   )}
                 </Text>
                 <Text style={styles.detailProviderSub}>
-                  {PROVIDER_SHORT[pricingProvider]} · {priceMetric.toUpperCase()}
+                  {PROVIDER_SHORT_LABELS[pricingProvider]} · {priceMetric.toUpperCase()}
                 </Text>
               </View>
             </View>

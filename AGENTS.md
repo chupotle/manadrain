@@ -33,14 +33,15 @@ Engineering guide for AI coding agents working in `chupotle/manadrain`.
 - **`packages/core` (`@manadrain/core`)**
   - Pure TypeScript with **zero runtime dependencies** (no React Native or Node native modules).
   - Uses `NodeNext` relative `.js` imports (e.g., `./types/index.js`); `apps/mobile/metro.config.js` remaps `.js` specifiers inside `.ts`/`.tsx` files so Metro resolves workspace TypeScript directly.
-  - Key areas: `src/db/schema.ts` (SQLite DDL/PRAGMAs), `src/matching/` (`artHash.ts`, `collectorParser.ts`, `fuzzyRanker.ts`, `ocrNormalizer.ts`), `src/flagging/` (multi-signal engine, presets, scan state machine), `src/edhrec/`, `src/scryfall/`, `src/csv/` (ManaBox 17-col, Moxfield, MTGA).
+  - Key areas: `src/db/schema.ts` (SQLite DDL/PRAGMAs), `src/pricing.ts` (shared currency/metric/fallback helpers), `src/matching/` (`artHash.ts`, `collectorParser.ts`, `ocrNormalizer.ts`, `titleMatcher.ts`, `multiFrameVoter.ts`, `printingSelector.ts`, plus `fuzzyRanker.ts` compatibility barrel), `src/flagging/` (multi-signal engine, presets, scan state machine), `src/edhrec/`, `src/scryfall/`, `src/csv/` (ManaBox 17-col, Moxfield, MTGA).
 - **`packages/catalog-builder` (`@manadrain/catalog-builder`)**
   - Streaming Node 22 ETL (`better-sqlite3`, `sharp`) ingesting Scryfall, MTGJSON, Card Kingdom, Mana Pool, and EDHREC feeds.
-  - Computes 256-bit YCbCr perceptual hashes (`artHashBuilder.ts`, `fullCardHashBuilder.ts`, `seedArtHashes.ts`) and verifies output (`verifySnapshot.ts`).
+  - Computes 256-bit YCbCr perceptual hashes (`src/hashing/incrementalHashCache.ts`, `artHashBuilder.ts`, `fullCardHashBuilder.ts`, `seedArtHashes.ts`), orchestrates snapshot builds via `src/snapshot/` (`fileArtifacts.ts`, `statements.ts`, `passes.ts`, `buildSnapshot.ts`), and verifies output (`verifySnapshot.ts`).
 - **`apps/mobile` (`@manadrain/mobile`)**
   - Expo SDK 53 (`expo ~53.0.27`, React Native `0.79.6`, React `19.0.0`, New Architecture enabled).
-  - Storage: `expo-sqlite` v15 JSI synchronous API (`src/db/`).
-  - Camera & Scanner: `react-native-vision-camera` v4 + `react-native-worklets-core` (`src/camera/`).
+  - Storage: `expo-sqlite` v15 JSI synchronous API (`src/db/`, row mappers in `src/db/mappers/`).
+  - Camera & Scanner: `react-native-vision-camera` v4 + `react-native-worklets-core` (`src/camera/`, pipeline stages in `src/camera/pipeline/`, rear-lens controller in `src/camera/useRearCameraController.ts`).
+  - UI & Helpers: feature-grouped components in `src/components/{common,scanner,cards,collection,watchlist,settings}/`, Material Design 3 tokens/schemes in `src/theme/` (with compatibility facade in `src/theme/legacy.ts`), and shared formatters/labels in `src/utils/`.
   - State: Zustand stores (`src/store/`).
   - Custom native plugins in `apps/mobile/modules/manadrain-ocr/` injected at prebuild time by `apps/mobile/plugins/withManadrainOcr.js`:
     - **Android (`android/src/main/java/com/manadrain/ocr/`):** `ManadrainOcrFrameProcessorPlugin.kt`, `ArtHashIndex.kt`, `ManadrainCatalogIoModule.kt`, `ManadrainDiagnosticsModule.kt`, `ManadrainCrashReportActivity.kt` (isolated `:crash` process + launcher shortcut), `TombstoneProtoDecoder.kt`.

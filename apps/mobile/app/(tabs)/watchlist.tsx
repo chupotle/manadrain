@@ -22,33 +22,20 @@ import {
   Text,
   View,
 } from 'react-native';
-import { CommanderPairBuilder } from '../../src/components/CommanderPairBuilder';
+import { CommanderPairBuilder } from '../../src/components/watchlist/CommanderPairBuilder';
 import {
   ColorIdentityPips,
   formatCompactCount,
-} from '../../src/components/SignalBadges';
+} from '../../src/components/common/SignalBadges';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
 import {
   useWatchlistStore,
   type BatchAddCommandersResult,
 } from '../../src/store/watchlistStore';
 import { useTheme } from '../../src/theme';
+import { formatRelativeAge } from '../../src/utils';
 
 type EffectiveStatus = WatchlistStatus | 'syncing';
-
-function formatRelativeAge(isoDate: string | null): string {
-  if (!isoDate) return 'Never synced';
-  const parsed = Date.parse(isoDate);
-  if (!Number.isFinite(parsed)) return 'Synced';
-  const diffMs = Math.max(0, Date.now() - parsed);
-  const mins = Math.floor(diffMs / 60_000);
-  if (mins < 1) return 'Synced just now';
-  if (mins < 60) return `Synced ${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `Synced ${hrs}h ago`;
-  const days = Math.floor(hrs / 24);
-  return `Synced ${days}d ago`;
-}
 
 export default function WatchlistScreen() {
   const { scheme, tokens } = useTheme();

@@ -3,12 +3,12 @@ import { useEffect, useRef, useState } from 'react';
 import { AppState, type AppStateStatus, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { AppErrorBoundary } from '../src/components/AppErrorBoundary';
+import { AppErrorBoundary } from '../src/components/common/AppErrorBoundary';
 import {
   CatalogSyncBanner,
   resolveCatalogManifestUrl,
-} from '../src/components/CatalogSyncBanner';
-import { ManaDrainIcon } from '../src/components/ManaDrainIcon';
+} from '../src/components/common/CatalogSyncBanner';
+import { ManaDrainIcon } from '../src/components/common/ManaDrainIcon';
 import {
   installGlobalErrorHandlers,
   logBreadcrumb,
