@@ -15,10 +15,10 @@
 ## Key Features
 
 - **Hybrid `< 2 ms` Offline Card Recognition:** 256-bit YCbCr Full-Card and Art-Crop perceptual hash matcher covering all 114k+ printings at 0°/90°/180°/270° with background-agnostic Sobel edge bounds and white-chute BFS, paired with `640px` ML Kit (Android) / Apple Vision (iOS) OCR and Zero-Flash Variant Confirmation fallback.
-- **Multi-Signal Bulk Triage:** Evaluates TCGplayer, Card Kingdom, Cardmarket, and Mana Pool pricing alongside global EDHREC rank/inclusion % and multi-commander watchlist inclusion & synergy, with 3 configurable triage presets and distinct per-category audio/haptic cues.
-- **Offline-First Split SQLite Catalog:** Syncs compressed daily catalog snapshots (`catalog-v{YYYYMMDD}.sqlite.gz`) into a read-only SQLite database separate from local WAL user data, with automatic Live Scryfall fallback for brand-new or uncached cards.
+- **Multi-Signal Bulk Triage:** Evaluates TCGplayer, Card Kingdom, Cardmarket, and Mana Pool pricing alongside global EDHREC rank/inclusion % and multi-commander watchlist inclusion & synergy, with 3 configurable triage presets, warm per-tier value payout sound cues, and a toggleable bulk scan sound/haptics suite.
+- **Offline-First Split SQLite Catalog:** Syncs compressed daily catalog snapshots (`catalog-v{YYYYMMDD}.sqlite.gz`) into a read-only SQLite database separate from local WAL user data, with SHA-256 and `built_at` verification to skip redundant downloads, resilient local re-attach, and automatic Live Scryfall fallback for brand-new or uncached cards.
 - **Material Design 3 UI:** Full `Dark | Light | System | Material You` theming, including native Android 12+ dynamic wallpaper color palettes.
-- **Collection Management & CSV Interop:** Organize scanned cards into binders/boxes and import or export ManaBox (17-column), Moxfield, and MTGA CSV/decklist formats.
+- **Collection Management & Interop:** Organize scanned cards into binders/boxes, import or export ManaBox (17-column), Moxfield, TCGplayer, and MTGA CSV/decklist formats, and jump directly from card details to Scryfall, EDHREC, TCGplayer, Card Kingdom, Cardmarket, and Mana Pool with bespoke marketplace icons.
 - **Built-In Crash & Diagnostics Tooling:** Captures JS errors, native crashes, and Android 11+ decoded Tombstone Protobuf stack traces, accessible in-app or via an isolated `:crash` home-screen shortcut even if the main process fails to boot.
 
 ## Monorepo Structure

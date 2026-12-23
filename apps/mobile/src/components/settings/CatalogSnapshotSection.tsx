@@ -84,6 +84,7 @@ export interface CatalogSnapshotSectionProps {
   syncFeedback: string | null;
   onCancelSync: () => void;
   onCheckUpdate: () => void;
+  onForceRedownload?: () => void;
 }
 
 export function CatalogSnapshotSection({
@@ -101,6 +102,7 @@ export function CatalogSnapshotSection({
   syncFeedback,
   onCancelSync,
   onCheckUpdate,
+  onForceRedownload,
 }: CatalogSnapshotSectionProps) {
   const { scheme, tokens } = useTheme();
 
@@ -361,31 +363,59 @@ export function CatalogSnapshotSection({
               </Pressable>
             </View>
           ) : (
-            <Pressable
-              android_ripple={{ color: scheme.ripple }}
-              style={({ pressed }) => [
-                styles.filledFullBtn,
-                {
-                  backgroundColor: scheme.primary,
-                  opacity: pressed ? 0.88 : 1,
-                },
-              ]}
-              onPress={onCheckUpdate}
-            >
-              <Ionicons
-                name="cloud-download-outline"
-                size={18}
-                color={scheme.onPrimary}
-              />
-              <Text
-                style={[
-                  tokens.typeScale.labelLarge,
-                  { color: scheme.onPrimary },
+            <View style={styles.actionGroup}>
+              <Pressable
+                android_ripple={{ color: scheme.ripple }}
+                style={({ pressed }) => [
+                  styles.filledFullBtn,
+                  {
+                    backgroundColor: scheme.primary,
+                    opacity: pressed ? 0.88 : 1,
+                  },
                 ]}
+                onPress={onCheckUpdate}
               >
-                {catalogAttached ? 'Check for Catalog Update' : 'Download Catalog'}
-              </Text>
-            </Pressable>
+                <Ionicons
+                  name="cloud-download-outline"
+                  size={18}
+                  color={scheme.onPrimary}
+                />
+                <Text
+                  style={[
+                    tokens.typeScale.labelLarge,
+                    { color: scheme.onPrimary },
+                  ]}
+                >
+                  {catalogAttached ? 'Check for Catalog Update' : 'Download Catalog'}
+                </Text>
+              </Pressable>
+              {catalogAttached && onForceRedownload ? (
+                <Pressable
+                  android_ripple={{ color: scheme.ripple }}
+                  style={({ pressed }) => [
+                    styles.subtleTextBtn,
+                    { opacity: pressed ? 0.72 : 1 },
+                  ]}
+                  onPress={onForceRedownload}
+                  accessibilityRole="button"
+                  accessibilityLabel="Force re-download offline catalog"
+                >
+                  <Ionicons
+                    name="refresh-outline"
+                    size={15}
+                    color={scheme.onSurfaceVariant}
+                  />
+                  <Text
+                    style={[
+                      tokens.typeScale.labelMedium,
+                      { color: scheme.onSurfaceVariant },
+                    ]}
+                  >
+                    Force Re-download Catalog
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           )}
         </View>
       </View>
@@ -432,6 +462,9 @@ const styles = StyleSheet.create({
     height: '100%',
     borderRadius: 3,
   },
+  actionGroup: {
+    gap: 8,
+  },
   filledFullBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -440,6 +473,15 @@ const styles = StyleSheet.create({
     minHeight: 44,
     borderRadius: 999,
     paddingHorizontal: 18,
+  },
+  subtleTextBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 36,
+    borderRadius: 999,
+    paddingHorizontal: 14,
   },
   tonalFullBtn: {
     flexDirection: 'row',
