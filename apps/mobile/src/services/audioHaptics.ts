@@ -35,11 +35,21 @@ export interface PlayCueOptions {
   hapticsEnabled?: boolean;
 }
 
+export const POLYPHONIC_AUDIO_CUES: ReadonlySet<AudioCueType> = new Set([
+  'value_tier_1',
+  'value_tier_2',
+  'value_tier_3',
+]);
+
+export const DEFAULT_POLYPHONIC_VOICES = 2;
+
 export interface AudioHapticsServiceOptions {
   sources?: AudioCueSourceMap;
   audioBackend?: AudioBackend;
   hapticsBackend?: HapticsBackend;
   sleepMs?: (ms: number) => Promise<void>;
+  /** Number of preloaded round-robin voices for polyphonic value cues (default: 2). */
+  polyphonicVoices?: number;
 }
 
 /**
@@ -167,13 +177,19 @@ export class AudioHapticsService {
   private readonly audioBackend: AudioBackend;
   private readonly hapticsBackend: HapticsBackend;
   private readonly sleepMs: (ms: number) => Promise<void>;
-  private readonly players = new Map<AudioCueType, AudioCuePlayerLike>();
+  private readonly polyphonicVoices: number;
+  private readonly players = new Map<AudioCueType, AudioCuePlayerLike[]>();
+  private readonly nextVoiceIndex = new Map<AudioCueType, number>();
   private preloaded = false;
 
   constructor(options: AudioHapticsServiceOptions = {}) {
     this.audioBackend = options.audioBackend ?? createDefaultExpoAudioBackend();
     this.hapticsBackend = options.hapticsBackend ?? createDefaultExpoHapticsBackend();
     this.sleepMs = options.sleepMs ?? defaultSleep;
+    this.polyphonicVoices = Math.max(
+      1,
+      Math.round(options.polyphonicVoices ?? DEFAULT_POLYPHONIC_VOICES),
+    );
 
     if (options.sources) {
       this.preload(options.sources);
@@ -182,6 +198,8 @@ export class AudioHapticsService {
 
   /**
    * Preloads audio buffers for low-latency (`<200 ms`) eyes-free scanner playback.
+   * Value tiers allocate round-robin player pools so rapid consecutive scans do
+   * not cut off an active chime tail.
    */
   preload(sources: AudioCueSourceMap): void {
     this.dispose();
@@ -194,13 +212,21 @@ export class AudioHapticsService {
       [AudioCueType, number | string | undefined]
     >) {
       if (source === undefined || source === null) continue;
-      try {
-        const player = this.audioBackend.createPlayer(source);
-        if (player) {
-          this.players.set(cue, player);
+      const voiceCount = POLYPHONIC_AUDIO_CUES.has(cue) ? this.polyphonicVoices : 1;
+      const pool: AudioCuePlayerLike[] = [];
+      for (let i = 0; i < voiceCount; i += 1) {
+        try {
+          const player = this.audioBackend.createPlayer(source);
+          if (player) {
+            pool.push(player);
+          }
+        } catch {
+          // Gracefully skip missing/unloadable sound assets
         }
-      } catch {
-        // Gracefully skip missing/unloadable sound assets
+      }
+      if (pool.length > 0) {
+        this.players.set(cue, pool);
+        this.nextVoiceIndex.set(cue, 0);
       }
     }
     this.preloaded = true;
@@ -211,14 +237,19 @@ export class AudioHapticsService {
   }
 
   hasLoadedSound(cue: AudioCueType): boolean {
-    return this.players.has(cue);
+    return (this.players.get(cue)?.length ?? 0) > 0;
   }
 
   async playAudioCue(cue: AudioCueType): Promise<void> {
-    const player = this.players.get(cue);
-    if (!player) {
+    const pool = this.players.get(cue);
+    if (!pool || pool.length === 0) {
       return;
     }
+    // Advance round-robin voice synchronously before awaiting seekTo so rapid/concurrent
+    // calls alternate players instead of cutting off an active sound tail.
+    const idx = this.nextVoiceIndex.get(cue) ?? 0;
+    const player = pool[idx % pool.length]!;
+    this.nextVoiceIndex.set(cue, (idx + 1) % pool.length);
     try {
       if (player.seekTo) {
         await player.seekTo(0);
@@ -288,14 +319,17 @@ export class AudioHapticsService {
   }
 
   dispose(): void {
-    for (const player of this.players.values()) {
-      try {
-        player.remove?.();
-      } catch {
-        // Ignore cleanup errors
+    for (const pool of this.players.values()) {
+      for (const player of pool) {
+        try {
+          player.remove?.();
+        } catch {
+          // Ignore cleanup errors
+        }
       }
     }
     this.players.clear();
+    this.nextVoiceIndex.clear();
     this.preloaded = false;
   }
 }
