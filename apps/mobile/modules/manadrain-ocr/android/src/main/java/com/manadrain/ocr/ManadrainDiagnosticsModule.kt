@@ -62,6 +62,7 @@ class ManadrainDiagnosticsModule(
     private const val CRASH_LAUNCH_COOLDOWN_MS = 3000L
     private const val MAX_NATIVE_CRASH_BYTES = 48 * 1024
     private const val MAX_EXIT_TRACE_BYTES = 8 * 1024
+    private const val MAX_TOMBSTONE_PROTO_BYTES = 512 * 1024
     private const val MAX_LOGCAT_BYTES = 24 * 1024
     private const val LOGCAT_TIMEOUT_MS = 2500L
 
@@ -141,7 +142,9 @@ class ManadrainDiagnosticsModule(
         if (!file.exists() || !file.isFile) {
           ""
         } else {
-          file.readText(StandardCharsets.UTF_8).trim()
+          TombstoneProtoDecoder.sanitizeControlChars(
+            file.readText(StandardCharsets.UTF_8),
+          ).trim()
         }
       } catch (err: Throwable) {
         "(Failed to read native-crash.log: ${err.message})"
@@ -155,7 +158,9 @@ class ManadrainDiagnosticsModule(
           ""
         } else {
           file.inputStream().use { input ->
-            readStreamCapped(input, maxBytes, keepTail = true).trim()
+            TombstoneProtoDecoder.sanitizeControlChars(
+              readStreamCapped(input, maxBytes, keepTail = true),
+            ).trim()
           }
         }
       } catch (err: Throwable) {
@@ -177,7 +182,8 @@ class ManadrainDiagnosticsModule(
     ): String {
       val appContext = context.applicationContext ?: context
       val filename = "ManaDrain-$filePrefix-${formatFileTimestamp(System.currentTimeMillis())}.txt"
-      val bytes = content.toByteArray(StandardCharsets.UTF_8)
+      val sanitizedContent = TombstoneProtoDecoder.sanitizeControlChars(content)
+      val bytes = sanitizedContent.toByteArray(StandardCharsets.UTF_8)
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val resolver = appContext.contentResolver
@@ -426,6 +432,20 @@ class ManadrainDiagnosticsModule(
       }
     }
 
+    fun readBytesCapped(stream: InputStream, maxBytes: Int): ByteArray {
+      val buffer = ByteArray(8192)
+      val out = ByteArrayOutputStream()
+      var total = 0
+      while (total < maxBytes) {
+        val toRead = minOf(buffer.size, maxBytes - total)
+        val read = stream.read(buffer, 0, toRead)
+        if (read <= 0) break
+        out.write(buffer, 0, read)
+        total += read
+      }
+      return out.toByteArray()
+    }
+
     fun readStreamCapped(stream: InputStream, maxBytes: Int, keepTail: Boolean): String {
       val buffer = ByteArray(4096)
       if (!keepTail) {
@@ -448,7 +468,9 @@ class ManadrainDiagnosticsModule(
             break
           }
         }
-        val text = out.toString(StandardCharsets.UTF_8.name())
+        val text = TombstoneProtoDecoder.sanitizeControlChars(
+          out.toString(StandardCharsets.UTF_8.name()),
+        )
         return if (truncated) "$text\n[Trace truncated at ${maxBytes} bytes]" else text
       }
 
@@ -468,17 +490,21 @@ class ManadrainDiagnosticsModule(
       }
       val finalBytes = out.toByteArray()
       return if (finalBytes.size > maxBytes) {
-        val tail = String(
-          finalBytes,
-          finalBytes.size - maxBytes,
-          maxBytes,
-          StandardCharsets.UTF_8,
+        val tail = TombstoneProtoDecoder.sanitizeControlChars(
+          String(
+            finalBytes,
+            finalBytes.size - maxBytes,
+            maxBytes,
+            StandardCharsets.UTF_8,
+          ),
         )
         val nl = tail.indexOf('\n')
         val clean = if (nl in 0..256) tail.substring(nl + 1) else tail
         "[Earlier log lines truncated]\n$clean"
       } else {
-        val text = String(finalBytes, StandardCharsets.UTF_8)
+        val text = TombstoneProtoDecoder.sanitizeControlChars(
+          String(finalBytes, StandardCharsets.UTF_8),
+        )
         if (truncated) "[Earlier log lines truncated]\n$text" else text
       }
     }
@@ -549,9 +575,10 @@ class ManadrainDiagnosticsModule(
           if (isCrashExitReason(info.reason)) {
             hasNewCrash = true
           }
+          val safeProcName = TombstoneProtoDecoder.sanitizeControlChars(info.processName ?: "")
           sb.append("[#").append(index + 1).append("] ")
             .append(formatUtcIso(info.timestamp))
-            .append(" | proc=").append(info.processName)
+            .append(" | proc=").append(safeProcName)
             .append(" | reason=").append(reasonLabel)
             .append(" (").append(info.reason).append(')')
             .append(" | status=").append(info.status)
@@ -560,20 +587,32 @@ class ManadrainDiagnosticsModule(
             .append(" | pss=").append(info.pss).append("KB")
             .append(" | rss=").append(info.rss).append("KB\n")
 
-          val desc = info.description
+          val desc = info.description?.let { TombstoneProtoDecoder.sanitizeControlChars(it) }
           if (!desc.isNullOrBlank()) {
             sb.append("  description: ").append(desc.trim()).append('\n')
           }
 
           val traceText = try {
             info.traceInputStream?.use { stream ->
-              readStreamCapped(stream, MAX_EXIT_TRACE_BYTES, keepTail = false)
+              if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                val protoBytes = readBytesCapped(stream, MAX_TOMBSTONE_PROTO_BYTES)
+                TombstoneProtoDecoder.decode(protoBytes, maxFrames = 25)
+              } else {
+                TombstoneProtoDecoder.sanitizeControlChars(
+                  readStreamCapped(stream, MAX_EXIT_TRACE_BYTES, keepTail = false),
+                )
+              }
             }
           } catch (err: Throwable) {
             "(Failed to read exit trace: ${err.message})"
           }
           if (!traceText.isNullOrBlank()) {
-            sb.append("  trace:\n")
+            val traceLabel = if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+              "  tombstone:\n"
+            } else {
+              "  trace:\n"
+            }
+            sb.append(traceLabel)
             for (line in traceText.lines()) {
               sb.append("    ").append(line).append('\n')
             }
@@ -591,7 +630,7 @@ class ManadrainDiagnosticsModule(
           if (skippedCleared > 0) {
             sb.append("($skippedCleared earlier OS exit entries hidden after log clear)\n")
           }
-          Pair(sb.toString().trimEnd(), hasNewCrash)
+          Pair(TombstoneProtoDecoder.sanitizeControlChars(sb.toString()).trimEnd(), hasNewCrash)
         }
       } catch (err: Throwable) {
         Pair("(Failed to read ApplicationExitInfo: ${err.message})", false)
@@ -714,7 +753,8 @@ class ManadrainDiagnosticsModule(
           promise.reject("CLIPBOARD_UNAVAILABLE", "Android ClipboardManager is unavailable")
           return@runOnUiThread
         }
-        val clip = ClipData.newPlainText("ManaDrain Diagnostics", text)
+        val cleanText = TombstoneProtoDecoder.sanitizeControlChars(text)
+        val clip = ClipData.newPlainText("ManaDrain Diagnostics", cleanText)
         clipboard.setPrimaryClip(clip)
         promise.resolve(true)
       } catch (err: Throwable) {
@@ -779,7 +819,9 @@ class ManadrainDiagnosticsModule(
         proc.waitFor(500, TimeUnit.MILLISECONDS)
       }
 
-      output.trim().ifEmpty { "(No logcat output for PID $pid)" }
+      TombstoneProtoDecoder.sanitizeControlChars(output)
+        .trim()
+        .ifEmpty { "(No logcat output for PID $pid)" }
     } catch (err: Throwable) {
       "(logcat unavailable: ${err.message})"
     } finally {

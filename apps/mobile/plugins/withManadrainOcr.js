@@ -38,6 +38,7 @@ const ANDROID_FILES = [
   'ManadrainOcrFrameProcessorPlugin.kt',
   'ManadrainOcrFrameProcessorPluginPackage.kt',
   'ManadrainCatalogIoModule.kt',
+  'TombstoneProtoDecoder.kt',
   'ManadrainDiagnosticsModule.kt',
   'ManadrainCrashReportActivity.kt',
 ];
