@@ -1,15 +1,17 @@
 /**
- * CommanderPairBuilder — Modal/sheet to add either a solo commander or a
- * 2-commander pair (Partner / Partner With / Friends Forever, Choose a Background,
- * Doctor + Doctor's Companion) using `CatalogQueries.searchCommandersCatalog`.
- * Automatically pairs roles, previews the canonical EDHREC slug & merged color
- * identity, and calls `useWatchlistStore.addCommander(...)` to preload & cache
- * EDHREC data offline.
+ * CommanderPairBuilder — Modal/sheet to multi-select and batch-add solo
+ * commanders and/or 2-commander pairs (Partner / Partner With / Friends Forever,
+ * Choose a Background, Doctor + Doctor's Companion) using
+ * `CatalogQueries.searchCommandersCatalog` or live Scryfall search.
+ *
+ * Preserves pending selections across multiple searches, blocks commanders
+ * already on the user's watchlist, shows a horizontal scrollable selected chips
+ * bar, and submits all queued commanders in one non-blocking batch via
+ * `useWatchlistStore.addCommanders(...)`.
  */
 
 import { Ionicons } from '@expo/vector-icons';
 import {
-  deriveCommanderPairSlug,
   slugifyEdhrecName,
   type CommanderFilterVariant,
   type PairRole,
@@ -22,26 +24,44 @@ import {
   Modal,
   Pressable,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
 import type { CommanderCatalogCandidate } from '../db/catalogQueries';
-import {
-  mergeColorIdentities,
-  type WatchlistSyncOutcome,
-} from '../services/watchlistSync';
+import type { WatchlistSyncOutcome } from '../services/watchlistSync';
 import { getAppServices, hasAppServices } from '../store/serviceRegistry';
 import { shouldUseLiveLookup, useSettingsStore } from '../store/settingsStore';
-import { useWatchlistStore } from '../store/watchlistStore';
+import {
+  useWatchlistStore,
+  type BatchAddCommandersResult,
+} from '../store/watchlistStore';
 import { colors, radius, spacing, typography } from '../theme';
+import {
+  EMPTY_COMMANDER_SELECTION,
+  addCommanderSelection,
+  buildWatchlistIndex,
+  clearCommanderSelection,
+  createPendingCommanderItem,
+  formatAddCtaLabel,
+  getSelectedCommanders,
+  isCandidateInWatchlist,
+  isCandidateSelected,
+  removeCommanderSelection,
+  toAddWatchlistInputs,
+  toggleCommanderSelection,
+  type CommanderPickerSelectionState,
+  type PendingCommanderItem,
+} from '../watchlist/commanderPickerSelection';
 import { ColorIdentityPips, formatCompactCount } from './SignalBadges';
 
 export interface CommanderPairBuilderProps {
   visible: boolean;
   onClose: () => void;
   onAdded?: (outcome: WatchlistSyncOutcome) => void;
+  onAddedBatch?: (result: BatchAddCommandersResult) => void;
 }
 
 type BuilderMode = 'solo' | 'pair';
@@ -118,10 +138,6 @@ function describePairRule(primaryRole: PairRole, partnerRole: PairRole): string 
   return 'Partner Pair (alphabetical slug)';
 }
 
-function isPairableRole(role: PairRole): boolean {
-  return role !== 'none';
-}
-
 const LIVE_COMMANDER_DEBOUNCE_MS = 300;
 
 function mapLiveCommanderCandidate(
@@ -144,17 +160,22 @@ export function CommanderPairBuilder({
   visible,
   onClose,
   onAdded,
+  onAddedBatch,
 }: CommanderPairBuilderProps) {
   const lookupMode = useSettingsStore((s) => s.lookupMode);
   const catalogAttached = useSettingsStore((s) => s.catalogAttached);
-  const addCommander = useWatchlistStore((s) => s.addCommander);
+  const watchedCommanders = useWatchlistStore((s) => s.commanders);
+  const addCommanders = useWatchlistStore((s) => s.addCommanders);
 
   const [mode, setMode] = useState<BuilderMode>('solo');
   const [pairPreset, setPairPreset] = useState<PairFilterPreset>('all_pairable');
   const [allowAnyPartner, setAllowAnyPartner] = useState(false);
   const [query, setQuery] = useState('');
-  const [primary, setPrimary] = useState<CommanderCatalogCandidate | null>(null);
-  const [partner, setPartner] = useState<CommanderCatalogCandidate | null>(null);
+  const [selection, setSelection] = useState<CommanderPickerSelectionState>(
+    EMPTY_COMMANDER_SELECTION,
+  );
+  const [pairPrimary, setPairPrimary] = useState<CommanderCatalogCandidate | null>(null);
+  const [pairPartner, setPairPartner] = useState<CommanderCatalogCandidate | null>(null);
   const [filterVariant, setFilterVariant] = useState<CommanderFilterVariant>('default');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -165,13 +186,24 @@ export function CommanderPairBuilder({
 
   const useLive = shouldUseLiveLookup(lookupMode, catalogAttached);
 
+  const watchlistIndex = useMemo(
+    () => buildWatchlistIndex(watchedCommanders),
+    [watchedCommanders],
+  );
+
+  const selectedItems = useMemo(
+    () => getSelectedCommanders(selection),
+    [selection],
+  );
+
   const resetState = () => {
     setMode('solo');
     setPairPreset('all_pairable');
     setAllowAnyPartner(false);
     setQuery('');
-    setPrimary(null);
-    setPartner(null);
+    setSelection(clearCommanderSelection());
+    setPairPrimary(null);
+    setPairPartner(null);
     setFilterVariant('default');
     setSubmitting(false);
     setErrorMsg(null);
@@ -192,25 +224,27 @@ export function CommanderPairBuilder({
     setQuery('');
     setAllowAnyPartner(false);
     if (nextMode === 'solo') {
-      setPartner(null);
+      setPairPrimary(null);
+      setPairPartner(null);
     }
   };
 
-  const selectingPartnerStep = mode === 'pair' && primary !== null && partner === null;
+  const selectingPartnerStep =
+    mode === 'pair' && pairPrimary !== null && pairPartner === null;
 
   const activePairRoles = useMemo<PairRole[] | undefined>(() => {
     if (mode === 'solo') {
       return undefined;
     }
-    if (selectingPartnerStep && primary) {
+    if (selectingPartnerStep && pairPrimary) {
       if (allowAnyPartner) return undefined;
-      return getCompatiblePartnerRoles(primary.pairRole);
+      return getCompatiblePartnerRoles(pairPrimary.pairRole);
     }
     if (allowAnyPartner) {
       return undefined;
     }
     return getPrimaryRolesForPreset(pairPreset);
-  }, [mode, selectingPartnerStep, primary, pairPreset, allowAnyPartner]);
+  }, [mode, selectingPartnerStep, pairPrimary, pairPreset, allowAnyPartner]);
 
   // Debounced Live Scryfall commander search when in Live mode or offline-catalog fallback
   useEffect(() => {
@@ -266,8 +300,8 @@ export function CommanderPairBuilder({
           list = filtered;
         }
       }
-      if (selectingPartnerStep && primary) {
-        return list.filter((c) => c.slug !== primary.slug);
+      if (selectingPartnerStep && pairPrimary) {
+        return list.filter((c) => c.slug !== pairPrimary.slug);
       }
       return list;
     }
@@ -277,8 +311,8 @@ export function CommanderPairBuilder({
     const list = getAppServices().catalogQueries.searchCommandersCatalog(query, 35, {
       pairRoles: activePairRoles,
     });
-    if (selectingPartnerStep && primary) {
-      return list.filter((c) => c.slug !== primary.slug);
+    if (selectingPartnerStep && pairPrimary) {
+      return list.filter((c) => c.slug !== pairPrimary.slug);
     }
     return list;
   }, [
@@ -289,57 +323,92 @@ export function CommanderPairBuilder({
     query,
     activePairRoles,
     selectingPartnerStep,
-    primary,
+    pairPrimary,
   ]);
 
-  // Derived preview slug & merged WUBRG colors
-  const preview = useMemo(() => {
-    if (!primary) return null;
-    if (mode === 'pair' && partner) {
-      const slug = deriveCommanderPairSlug(
-        { slug: primary.slug, pairRole: primary.pairRole },
-        { slug: partner.slug, pairRole: partner.pairRole },
-      );
-      const colorIdentity = mergeColorIdentities(
-        primary.colorIdentity,
-        partner.colorIdentity,
-      );
-      return {
-        displayName: `${primary.displayName} // ${partner.displayName}`,
-        slug,
-        colorIdentity,
-        ruleNote: describePairRule(primary.pairRole, partner.pairRole),
-      };
+  // Derived preview for an active 2-Commander Pair being built
+  const stagedPairPreview = useMemo(() => {
+    if (mode !== 'pair' || !pairPrimary || !pairPartner) {
+      return null;
     }
+    const item = createPendingCommanderItem(pairPrimary, pairPartner);
+    const inWatchlist = isCandidateInWatchlist(pairPrimary, watchlistIndex, pairPartner);
+    const alreadyQueued = isCandidateSelected(selection, pairPrimary, pairPartner);
     return {
-      displayName: primary.displayName,
-      slug: primary.slug,
-      colorIdentity: mergeColorIdentities(primary.colorIdentity),
-      ruleNote: primary.partnerOracleId ? 'Pre-indexed Pair' : 'Solo Commander',
+      item,
+      inWatchlist,
+      alreadyQueued,
+      ruleNote: describePairRule(pairPrimary.pairRole, pairPartner.pairRole),
     };
-  }, [mode, primary, partner]);
+  }, [mode, pairPrimary, pairPartner, watchlistIndex, selection]);
 
-  const canSubmit =
-    !submitting &&
-    primary !== null &&
-    (mode === 'solo' || partner !== null);
+  // Combine queued multi-select items with any complete, unqueued pair in Pair mode
+  const effectiveBatchItems = useMemo<PendingCommanderItem[]>(() => {
+    if (
+      stagedPairPreview &&
+      !stagedPairPreview.inWatchlist &&
+      !stagedPairPreview.alreadyQueued
+    ) {
+      return [...selectedItems, stagedPairPreview.item];
+    }
+    return selectedItems;
+  }, [selectedItems, stagedPairPreview]);
+
+  const effectiveCount = effectiveBatchItems.length;
+  const isSinglePair =
+    effectiveCount === 1 && effectiveBatchItems[0]?.partner !== null;
+  const ctaLabel = formatAddCtaLabel(effectiveCount, { isSinglePair });
+  const canSubmit = !submitting && effectiveCount > 0;
 
   const handleSelectCandidate = (candidate: CommanderCatalogCandidate) => {
     setErrorMsg(null);
     if (mode === 'solo') {
-      setPrimary(candidate);
-      setPartner(null);
+      if (isCandidateInWatchlist(candidate, watchlistIndex)) {
+        return;
+      }
+      setSelection((prev) =>
+        toggleCommanderSelection(prev, candidate, watchlistIndex),
+      );
       return;
     }
 
-    if (!primary) {
-      setPrimary(candidate);
-      setPartner(null);
+    if (!pairPrimary) {
+      setPairPrimary(candidate);
+      setPairPartner(null);
       setQuery('');
       setAllowAnyPartner(false);
     } else {
-      setPartner(candidate);
+      setPairPartner(candidate);
     }
+  };
+
+  const handleQueueStagedPair = () => {
+    if (!pairPrimary || !pairPartner) {
+      return;
+    }
+    if (isCandidateInWatchlist(pairPrimary, watchlistIndex, pairPartner)) {
+      setErrorMsg('This commander pair is already in your Watchlist.');
+      return;
+    }
+    setSelection((prev) =>
+      addCommanderSelection(prev, pairPrimary, watchlistIndex, pairPartner),
+    );
+    setPairPrimary(null);
+    setPairPartner(null);
+    setQuery('');
+    setAllowAnyPartner(false);
+    setErrorMsg(null);
+  };
+
+  const handleRemoveChip = (key: string) => {
+    setSelection((prev) => removeCommanderSelection(prev, key));
+  };
+
+  const handleClearSelection = () => {
+    setSelection(clearCommanderSelection());
+    setPairPrimary(null);
+    setPairPartner(null);
+    setErrorMsg(null);
   };
 
   const handleQuickAddByManualName = () => {
@@ -356,54 +425,40 @@ export function CommanderPairBuilder({
       pairRole: 'none',
       source: 'oracle_fallback',
     };
+    if (mode === 'solo') {
+      if (isCandidateInWatchlist(manualCandidate, watchlistIndex)) {
+        setErrorMsg(`"${trimmed}" is already in your Watchlist.`);
+        return;
+      }
+      setSelection((prev) =>
+        addCommanderSelection(prev, manualCandidate, watchlistIndex),
+      );
+      setQuery('');
+      return;
+    }
     handleSelectCandidate(manualCandidate);
     setQuery('');
   };
 
   const handleSubmit = async () => {
-    if (!primary || (mode === 'pair' && !partner)) {
+    if (!canSubmit) {
       return;
     }
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const outcome = await addCommander({
-        primary: {
-          slug: primary.slug,
-          displayName: primary.displayName,
-          oracleId: primary.oracleId,
-          colorIdentity: primary.colorIdentity,
-          pairRole: primary.pairRole,
-          numDecks: primary.numDecks,
-          rank: primary.rank,
-        },
-        partner:
-          mode === 'pair' && partner
-            ? {
-                slug: partner.slug,
-                displayName: partner.displayName,
-                oracleId: partner.oracleId,
-                colorIdentity: partner.colorIdentity,
-                pairRole: partner.pairRole,
-                numDecks: partner.numDecks,
-                rank: partner.rank,
-              }
-            : null,
-        filterVariant,
-        isActive: true,
-        syncImmediately: true,
-      });
+      const inputs = toAddWatchlistInputs(effectiveBatchItems, filterVariant);
+      const result = await addCommanders(inputs, { backgroundSync: true });
 
-      if (outcome.status === 'error' || outcome.status === 'not_found') {
-        setErrorMsg(
-          outcome.message ??
-            `Could not fetch EDHREC page for "${outcome.commander.slug}".`,
-        );
-        setSubmitting(false);
-        return;
+      onAddedBatch?.(result);
+      if (onAdded && result.added.length === 1) {
+        void result.syncPromise.then((outcomes) => {
+          if (outcomes[0]) {
+            onAdded(outcomes[0]);
+          }
+        });
       }
 
-      onAdded?.(outcome);
       resetState();
       onClose();
     } catch (err) {
@@ -413,14 +468,87 @@ export function CommanderPairBuilder({
   };
 
   const renderCandidate = ({ item }: { item: CommanderCatalogCandidate }) => {
-    const isSelected =
-      item.slug === primary?.slug || item.slug === partner?.slug;
+    if (mode === 'solo') {
+      const alreadyWatchlisted = isCandidateInWatchlist(item, watchlistIndex);
+      const isSelected = !alreadyWatchlisted && isCandidateSelected(selection, item);
+
+      return (
+        <Pressable
+          style={({ pressed }) => [
+            styles.candidateRow,
+            isSelected && styles.candidateRowSelected,
+            alreadyWatchlisted && styles.candidateRowWatchlisted,
+            pressed && !alreadyWatchlisted && styles.candidateRowPressed,
+          ]}
+          disabled={alreadyWatchlisted}
+          onPress={() => handleSelectCandidate(item)}
+          accessibilityRole="checkbox"
+          accessibilityState={{
+            checked: isSelected || alreadyWatchlisted,
+            disabled: alreadyWatchlisted,
+          }}
+        >
+          <View style={styles.candidateLeft}>
+            <View style={styles.candidateTitleRow}>
+              <ColorIdentityPips colorIdentity={item.colorIdentity} size="sm" />
+              <Text
+                style={[
+                  styles.candidateName,
+                  alreadyWatchlisted && styles.candidateNameMuted,
+                ]}
+                numberOfLines={1}
+              >
+                {item.displayName}
+              </Text>
+            </View>
+            <View style={styles.candidateMetaRow}>
+              {item.rank !== null ? (
+                <Text style={styles.candidateMeta}>#{item.rank}</Text>
+              ) : null}
+              {item.numDecks !== null ? (
+                <Text style={styles.candidateMeta}>
+                  {formatCompactCount(item.numDecks)} decks
+                </Text>
+              ) : null}
+              {item.pairRole !== 'none' ? (
+                <View style={styles.roleTag}>
+                  <Text style={styles.roleTagText}>
+                    {PAIR_ROLE_LABELS[item.pairRole]}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+
+          {alreadyWatchlisted ? (
+            <View style={styles.watchlistedBadge}>
+              <Ionicons name="checkmark-done" size={12} color="#86EFAC" />
+              <Text style={styles.watchlistedBadgeText}>In Watchlist</Text>
+            </View>
+          ) : (
+            <View
+              style={[
+                styles.checkbox,
+                isSelected && styles.checkboxChecked,
+              ]}
+            >
+              {isSelected ? (
+                <Ionicons name="checkmark" size={15} color={colors.textInverse} />
+              ) : null}
+            </View>
+          )}
+        </Pressable>
+      );
+    }
+
+    const isPairSelected =
+      item.slug === pairPrimary?.slug || item.slug === pairPartner?.slug;
 
     return (
       <Pressable
         style={({ pressed }) => [
           styles.candidateRow,
-          isSelected && styles.candidateRowSelected,
+          isPairSelected && styles.candidateRowSelected,
           pressed && styles.candidateRowPressed,
         ]}
         onPress={() => handleSelectCandidate(item)}
@@ -451,9 +579,9 @@ export function CommanderPairBuilder({
           </View>
         </View>
         <Ionicons
-          name={isSelected ? 'checkmark-circle' : 'add-circle-outline'}
+          name={isPairSelected ? 'checkmark-circle' : 'add-circle-outline'}
           size={20}
-          color={isSelected ? colors.accent : colors.textMuted}
+          color={isPairSelected ? colors.accent : colors.textMuted}
         />
       </Pressable>
     );
@@ -470,9 +598,9 @@ export function CommanderPairBuilder({
         {/* Header */}
         <View style={styles.header}>
           <View style={styles.headerTitleWrap}>
-            <Text style={typography.heading}>Add Commander</Text>
+            <Text style={typography.heading}>Add Commanders</Text>
             <Text style={styles.subtitle}>
-              Preloads & caches EDHREC synergy offline
+              Select one or more commanders to preload EDHREC synergy
             </Text>
           </View>
           <Pressable
@@ -485,7 +613,7 @@ export function CommanderPairBuilder({
           </Pressable>
         </View>
 
-        {/* Solo vs 2-Commander Pair Mode Switcher */}
+        {/* Solo / Multi vs 2-Commander Pair Mode Switcher */}
         <View style={styles.modeBar}>
           <Pressable
             style={[styles.modeTab, mode === 'solo' && styles.modeTabActive]}
@@ -497,7 +625,7 @@ export function CommanderPairBuilder({
                 mode === 'solo' && styles.modeTabTextActive,
               ]}
             >
-              Solo Commander
+              Solo / Multi-Add
             </Text>
           </Pressable>
           <Pressable
@@ -522,22 +650,22 @@ export function CommanderPairBuilder({
               <Pressable
                 style={[
                   styles.pairSlot,
-                  !primary && styles.pairSlotActive,
+                  !pairPrimary && styles.pairSlotActive,
                 ]}
                 onPress={() => {
-                  setPrimary(null);
-                  setPartner(null);
+                  setPairPrimary(null);
+                  setPairPartner(null);
                   setQuery('');
                   setAllowAnyPartner(false);
                 }}
               >
                 <Text style={styles.pairSlotLabel}>1. Primary</Text>
                 <Text style={styles.pairSlotValue} numberOfLines={1}>
-                  {primary ? primary.displayName : 'Select commander…'}
+                  {pairPrimary ? pairPrimary.displayName : 'Select commander…'}
                 </Text>
-                {primary && primary.pairRole !== 'none' ? (
+                {pairPrimary && pairPrimary.pairRole !== 'none' ? (
                   <Text style={styles.pairSlotRole}>
-                    {PAIR_ROLE_LABELS[primary.pairRole]}
+                    {PAIR_ROLE_LABELS[pairPrimary.pairRole]}
                   </Text>
                 ) : null}
               </Pressable>
@@ -550,26 +678,26 @@ export function CommanderPairBuilder({
                   selectingPartnerStep && styles.pairSlotActive,
                 ]}
                 onPress={() => {
-                  if (primary) {
-                    setPartner(null);
+                  if (pairPrimary) {
+                    setPairPartner(null);
                     setQuery('');
                   }
                 }}
               >
                 <Text style={styles.pairSlotLabel}>
                   2.{' '}
-                  {primary?.pairRole === 'choose_background'
+                  {pairPrimary?.pairRole === 'choose_background'
                     ? 'Background'
-                    : primary?.pairRole === 'doctor'
+                    : pairPrimary?.pairRole === 'doctor'
                       ? 'Companion'
                       : 'Partner'}
                 </Text>
                 <Text style={styles.pairSlotValue} numberOfLines={1}>
-                  {partner ? partner.displayName : 'Select partner…'}
+                  {pairPartner ? pairPartner.displayName : 'Select partner…'}
                 </Text>
-                {partner && partner.pairRole !== 'none' ? (
+                {pairPartner && pairPartner.pairRole !== 'none' ? (
                   <Text style={styles.pairSlotRole}>
-                    {PAIR_ROLE_LABELS[partner.pairRole]}
+                    {PAIR_ROLE_LABELS[pairPartner.pairRole]}
                   </Text>
                 ) : null}
               </Pressable>
@@ -632,9 +760,9 @@ export function CommanderPairBuilder({
             placeholder={
               selectingPartnerStep
                 ? `Search ${
-                    primary?.pairRole === 'choose_background'
+                    pairPrimary?.pairRole === 'choose_background'
                       ? 'Background'
-                      : primary?.pairRole === 'doctor'
+                      : pairPrimary?.pairRole === 'doctor'
                         ? "Doctor's Companion"
                         : 'Partner'
                   }...`
@@ -647,11 +775,44 @@ export function CommanderPairBuilder({
           {liveLoading ? (
             <ActivityIndicator size="small" color={colors.pillCyan} />
           ) : query.length > 0 ? (
-            <Pressable onPress={() => setQuery('')}>
+            <Pressable
+              onPress={() => setQuery('')}
+              accessibilityLabel="Clear search query"
+            >
               <Ionicons name="close-circle" size={18} color={colors.textMuted} />
             </Pressable>
           ) : null}
         </View>
+
+        {/* Selected Chips Bar (persists across searches) */}
+        {selectedItems.length > 0 ? (
+          <View style={styles.selectedBarWrap}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.selectedBarContent}
+            >
+              {selectedItems.map((item) => (
+                <Pressable
+                  key={item.key}
+                  onPress={() => handleRemoveChip(item.key)}
+                  style={({ pressed }) => [
+                    styles.selectedChip,
+                    pressed && styles.btnPressed,
+                  ]}
+                  accessibilityLabel={`Remove ${item.displayName} from selection`}
+                >
+                  <ColorIdentityPips colorIdentity={item.colorIdentity} size="sm" />
+                  <Text style={styles.selectedChipText} numberOfLines={1}>
+                    {item.displayName}
+                  </Text>
+                  <Ionicons name="close" size={14} color={colors.accent} />
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
+        ) : null}
 
         {/* Candidate List */}
         <FlatList
@@ -660,6 +821,7 @@ export function CommanderPairBuilder({
           renderItem={renderCandidate}
           contentContainerStyle={styles.listContent}
           keyboardShouldPersistTaps="handled"
+          extraData={{ selection, watchedCommanders, pairPrimary, pairPartner }}
           ListEmptyComponent={
             <View style={styles.emptyWrap}>
               {liveLoading ? (
@@ -679,7 +841,7 @@ export function CommanderPairBuilder({
                     >
                       <Ionicons name="add" size={16} color={colors.accent} />
                       <Text style={styles.manualBtnText}>
-                        Use "{query.trim()}" ({slugifyEdhrecName(query.trim())})
+                        Select "{query.trim()}" ({slugifyEdhrecName(query.trim())})
                       </Text>
                     </Pressable>
                   ) : null}
@@ -698,7 +860,7 @@ export function CommanderPairBuilder({
                     >
                       <Ionicons name="add" size={16} color={colors.accent} />
                       <Text style={styles.manualBtnText}>
-                        Use "{query.trim()}" ({slugifyEdhrecName(query.trim())})
+                        Select "{query.trim()}" ({slugifyEdhrecName(query.trim())})
                       </Text>
                     </Pressable>
                   ) : null}
@@ -708,32 +870,42 @@ export function CommanderPairBuilder({
           }
         />
 
-        {/* Bottom Selection Preview + EDHREC Filter Variant + Preload Submit */}
+        {/* Sticky Bottom Action Bar */}
         <View style={styles.footer}>
-          {preview ? (
+          {stagedPairPreview ? (
             <View style={styles.previewCard}>
               <View style={styles.previewTop}>
-                <ColorIdentityPips colorIdentity={preview.colorIdentity} size="sm" />
+                <ColorIdentityPips
+                  colorIdentity={stagedPairPreview.item.colorIdentity}
+                  size="sm"
+                />
                 <Text style={styles.previewName} numberOfLines={1}>
-                  {preview.displayName}
+                  {stagedPairPreview.item.displayName}
                 </Text>
-                {mode === 'solo' &&
-                primary &&
-                isPairableRole(primary.pairRole) ? (
+                {stagedPairPreview.inWatchlist ? (
+                  <View style={styles.watchlistedBadge}>
+                    <Ionicons name="checkmark-done" size={12} color="#86EFAC" />
+                    <Text style={styles.watchlistedBadgeText}>In Watchlist</Text>
+                  </View>
+                ) : stagedPairPreview.alreadyQueued ? (
+                  <View style={styles.queuedBadge}>
+                    <Ionicons name="checkmark" size={12} color={colors.accent} />
+                    <Text style={styles.queuedBadgeText}>Queued</Text>
+                  </View>
+                ) : (
                   <Pressable
-                    onPress={() => {
-                      setMode('pair');
-                      setPartner(null);
-                      setQuery('');
-                    }}
-                    style={styles.pairShortcutBtn}
+                    onPress={handleQueueStagedPair}
+                    style={({ pressed }) => [
+                      styles.pairShortcutBtn,
+                      pressed && styles.btnPressed,
+                    ]}
                   >
-                    <Text style={styles.pairShortcutText}>+ Pair</Text>
+                    <Text style={styles.pairShortcutText}>+ Queue Pair</Text>
                   </Pressable>
-                ) : null}
+                )}
               </View>
               <Text style={styles.previewSlug} numberOfLines={1}>
-                edhrec: /commanders/{preview.slug} · {preview.ruleNote}
+                edhrec: /commanders/{stagedPairPreview.item.key} · {stagedPairPreview.ruleNote}
               </Text>
             </View>
           ) : null}
@@ -768,31 +940,52 @@ export function CommanderPairBuilder({
             </View>
           ) : null}
 
-          <Pressable
-            style={({ pressed }) => [
-              styles.submitBtn,
-              !canSubmit && styles.submitBtnDisabled,
-              pressed && canSubmit && styles.btnPressed,
-            ]}
-            disabled={!canSubmit}
-            onPress={handleSubmit}
-          >
-            {submitting ? (
-              <>
-                <ActivityIndicator size="small" color={colors.textInverse} />
-                <Text style={styles.submitBtnText}>Preloading EDHREC...</Text>
-              </>
-            ) : (
-              <>
-                <Ionicons name="cloud-download-outline" size={18} color={colors.textInverse} />
-                <Text style={styles.submitBtnText}>
-                  {mode === 'pair'
-                    ? 'Add Pair & Preload Offline'
-                    : 'Add Commander & Preload Offline'}
-                </Text>
-              </>
-            )}
-          </Pressable>
+          <View style={styles.footerActionsRow}>
+            {effectiveCount > 0 ? (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.clearBtn,
+                  submitting && styles.submitBtnDisabled,
+                  pressed && !submitting && styles.btnPressed,
+                ]}
+                disabled={submitting}
+                onPress={handleClearSelection}
+                accessibilityLabel="Clear selected commanders"
+              >
+                <Text style={styles.clearBtnText}>Clear</Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.submitBtn,
+                !canSubmit && styles.submitBtnDisabled,
+                pressed && canSubmit && styles.btnPressed,
+              ]}
+              disabled={!canSubmit}
+              onPress={handleSubmit}
+            >
+              {submitting ? (
+                <>
+                  <ActivityIndicator size="small" color={colors.textInverse} />
+                  <Text style={styles.submitBtnText}>Adding...</Text>
+                </>
+              ) : (
+                <>
+                  <Ionicons
+                    name={
+                      effectiveCount > 1
+                        ? 'checkmark-done-outline'
+                        : 'cloud-download-outline'
+                    }
+                    size={18}
+                    color={colors.textInverse}
+                  />
+                  <Text style={styles.submitBtnText}>{ctaLabel}</Text>
+                </>
+              )}
+            </Pressable>
+          </View>
         </View>
       </SafeAreaView>
     </Modal>
@@ -964,6 +1157,33 @@ const styles = StyleSheet.create({
     fontSize: 15,
     paddingVertical: 0,
   },
+  selectedBarWrap: {
+    marginTop: spacing.sm,
+    maxHeight: 40,
+  },
+  selectedBarContent: {
+    paddingHorizontal: spacing.lg,
+    gap: spacing.xs,
+    alignItems: 'center',
+  },
+  selectedChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: 210,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentMuted,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  selectedChipText: {
+    flexShrink: 1,
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
   listContent: {
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
@@ -983,7 +1203,11 @@ const styles = StyleSheet.create({
   },
   candidateRowSelected: {
     borderColor: colors.accent,
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: colors.accentMuted,
+  },
+  candidateRowWatchlisted: {
+    opacity: 0.62,
+    borderColor: colors.borderSubtle,
   },
   candidateRowPressed: {
     backgroundColor: colors.surfacePressed,
@@ -1002,6 +1226,9 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: colors.textPrimary,
+  },
+  candidateNameMuted: {
+    color: colors.textSecondary,
   },
   candidateMetaRow: {
     flexDirection: 'row',
@@ -1026,6 +1253,52 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '700',
     color: '#67E8F9',
+  },
+  checkbox: {
+    width: 22,
+    height: 22,
+    borderRadius: radius.sm,
+    borderWidth: 1.5,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkboxChecked: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  watchlistedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: colors.pillGreenBg,
+    borderWidth: 1,
+    borderColor: colors.pillGreen,
+  },
+  watchlistedBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#86EFAC',
+  },
+  queuedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentMuted,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  queuedBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: colors.accent,
   },
   emptyWrap: {
     paddingVertical: spacing.xl,
@@ -1076,7 +1349,7 @@ const styles = StyleSheet.create({
   },
   pairShortcutBtn: {
     paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
+    paddingVertical: 4,
     borderRadius: radius.pill,
     backgroundColor: colors.pillCyanBg,
     borderWidth: 1,
@@ -1139,7 +1412,28 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#FCA5A5',
   },
+  footerActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  clearBtn: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 13,
+    borderRadius: radius.md,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  clearBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
   submitBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

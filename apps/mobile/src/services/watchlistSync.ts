@@ -84,6 +84,66 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export interface ResolvedWatchlistCommanderInput {
+  slug: string;
+  displayName: string;
+  primaryOracleId: string | null;
+  partnerOracleId: string | null;
+  colorIdentity: string;
+  filterVariant: CommanderFilterVariant;
+  isActive: boolean;
+  numDecks: number | null;
+  rank: number | null;
+}
+
+export interface StageCommandersResult {
+  added: WatchedCommander[];
+  /** IDs of newly added commanders that should trigger EDHREC sync. */
+  syncIds: number[];
+  /** Slugs skipped because they already existed in the watchlist or earlier in the batch. */
+  skippedSlugs: string[];
+}
+
+export function resolveWatchlistCommanderInput(
+  input: AddWatchlistCommanderInput,
+): ResolvedWatchlistCommanderInput {
+  const primarySlug = (
+    input.primary.slug?.trim() || slugifyEdhrecName(input.primary.displayName)
+  ).toLowerCase();
+  let slug = primarySlug;
+  let displayName = input.primary.displayName.trim();
+  let colorIdentity = mergeColorIdentities(input.primary.colorIdentity);
+  let partnerOracleId: string | null = null;
+
+  if (input.partner) {
+    const partnerSlug = (
+      input.partner.slug?.trim() || slugifyEdhrecName(input.partner.displayName)
+    ).toLowerCase();
+    slug = deriveCommanderPairSlug(
+      { slug: primarySlug, pairRole: input.primary.pairRole ?? 'none' },
+      { slug: partnerSlug, pairRole: input.partner.pairRole ?? 'none' },
+    ).toLowerCase();
+    displayName = `${input.primary.displayName.trim()} // ${input.partner.displayName.trim()}`;
+    colorIdentity = mergeColorIdentities(
+      input.primary.colorIdentity,
+      input.partner.colorIdentity,
+    );
+    partnerOracleId = input.partner.oracleId ?? null;
+  }
+
+  return {
+    slug,
+    displayName,
+    primaryOracleId: input.primary.oracleId ?? null,
+    partnerOracleId,
+    colorIdentity,
+    filterVariant: input.filterVariant ?? 'default',
+    isActive: input.isActive ?? true,
+    numDecks: input.partner ? null : (input.primary.numDecks ?? null),
+    rank: input.partner ? null : (input.primary.rank ?? null),
+  };
+}
+
 export class WatchlistSyncService {
   private readonly userRepo: UserRepository;
   private readonly catalogQueries: CatalogQueries;
@@ -105,42 +165,76 @@ export class WatchlistSyncService {
     this.sleepMs = deps.sleepMs ?? defaultSleep;
   }
 
+  async waitThrottle(ms: number): Promise<void> {
+    if (ms > 0) {
+      await this.sleepMs(ms);
+    }
+  }
+
+  /**
+   * Synchronously stages multiple solo/paired commanders into `user.db` in a
+   * single pass, skipping any commander whose canonical slug (or solo oracleId)
+   * is already present in `user.db` or duplicated earlier in the batch.
+   */
+  stageCommanders(inputs: readonly AddWatchlistCommanderInput[]): StageCommandersResult {
+    const existing = this.userRepo.listWatchlistCommanders();
+    const seenSlugs = new Set<string>();
+    const seenSoloOracleIds = new Set<string>();
+
+    for (const cmdr of existing) {
+      seenSlugs.add(cmdr.slug.trim().toLowerCase());
+      if (cmdr.primaryOracleId && !cmdr.partnerOracleId) {
+        seenSoloOracleIds.add(cmdr.primaryOracleId);
+      }
+    }
+
+    const added: WatchedCommander[] = [];
+    const syncIds: number[] = [];
+    const skippedSlugs: string[] = [];
+
+    for (const input of inputs) {
+      const resolved = resolveWatchlistCommanderInput(input);
+      const isDuplicateSoloOracle =
+        !resolved.partnerOracleId &&
+        resolved.primaryOracleId !== null &&
+        seenSoloOracleIds.has(resolved.primaryOracleId);
+
+      if (seenSlugs.has(resolved.slug) || isDuplicateSoloOracle) {
+        skippedSlugs.push(resolved.slug);
+        continue;
+      }
+
+      seenSlugs.add(resolved.slug);
+      if (!resolved.partnerOracleId && resolved.primaryOracleId) {
+        seenSoloOracleIds.add(resolved.primaryOracleId);
+      }
+
+      const commander = this.userRepo.upsertWatchlistCommander({
+        ...resolved,
+        status: 'pending',
+      });
+      added.push(commander);
+      if (input.syncImmediately !== false) {
+        syncIds.push(commander.id);
+      }
+    }
+
+    if (added.length > 0) {
+      this.ramCache.hydrateFromRepository(this.userRepo);
+    }
+
+    return { added, syncIds, skippedSlugs };
+  }
+
   /**
    * Computes canonical slug & metadata for a solo commander or 2-commander pair
    * (Partner / Choose a Background / Doctor's Companion) and inserts/syncs it.
    */
   async addCommander(input: AddWatchlistCommanderInput): Promise<WatchlistSyncOutcome> {
-    const primarySlug = input.primary.slug?.trim() || slugifyEdhrecName(input.primary.displayName);
-    let slug = primarySlug;
-    let displayName = input.primary.displayName.trim();
-    let colorIdentity = mergeColorIdentities(input.primary.colorIdentity);
-    let partnerOracleId: string | null = null;
-
-    if (input.partner) {
-      const partnerSlug =
-        input.partner.slug?.trim() || slugifyEdhrecName(input.partner.displayName);
-      slug = deriveCommanderPairSlug(
-        { slug: primarySlug, pairRole: input.primary.pairRole ?? 'none' },
-        { slug: partnerSlug, pairRole: input.partner.pairRole ?? 'none' },
-      );
-      displayName = `${input.primary.displayName.trim()} // ${input.partner.displayName.trim()}`;
-      colorIdentity = mergeColorIdentities(
-        input.primary.colorIdentity,
-        input.partner.colorIdentity,
-      );
-      partnerOracleId = input.partner.oracleId ?? null;
-    }
+    const resolved = resolveWatchlistCommanderInput(input);
 
     const commander = this.userRepo.upsertWatchlistCommander({
-      slug,
-      displayName,
-      primaryOracleId: input.primary.oracleId ?? null,
-      partnerOracleId,
-      colorIdentity,
-      filterVariant: input.filterVariant ?? 'default',
-      isActive: input.isActive ?? true,
-      numDecks: input.partner ? null : (input.primary.numDecks ?? null),
-      rank: input.partner ? null : (input.primary.rank ?? null),
+      ...resolved,
       status: 'pending',
     });
 
