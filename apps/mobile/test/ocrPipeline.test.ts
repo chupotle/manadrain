@@ -823,7 +823,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(useScanSessionStore.getState().machine.itemsByKey[nonfoilKey]?.quantity).toBe(2);
 
     // 4. Tap Finish -> splits ONLY 1 copy into Foil ($2.50), re-routes Bulk -> Sell/Trade,
-    //    fires value chime/haptic, and sets clearDedupLatch = true without mutating defaultNextFinish!
+    //    fires value chime (haptics disabled by default), and sets clearDedupLatch = true without mutating defaultNextFinish!
     playedAudio.length = 0;
     playedHaptics.length = 0;
     const splitFoil = useScanSessionStore.getState().cycleFinish(nonfoilKey);
@@ -839,7 +839,7 @@ describe('Stage 1 OCR Pipeline against real SQLite & scanSessionStore', () => {
     expect(storeAfterSplit.machine.clearDedupLatch).toBe(true);
     expect(storeAfterSplit.machine.defaultNextFinish).toBe('nonfoil');
     expect(playedAudio).toContain('value_tier_1');
-    expect(playedHaptics).toContain('heavy');
+    expect(playedHaptics).toEqual([]);
 
     // 5. Immediately scan a fresh non-foil copy of the SAME card without removing card:
     //    pipeline honors clearDedupLatch, resets Stage 0 latch, and increments non-foil stack!

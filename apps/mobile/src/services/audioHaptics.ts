@@ -18,6 +18,7 @@ export interface AudioCuePlayerLike {
 }
 
 export interface AudioBackend {
+  configureAudioMode?(): Promise<void> | void;
   createPlayer(source: number | string): AudioCuePlayerLike | null;
 }
 
@@ -40,12 +41,87 @@ export interface AudioHapticsServiceOptions {
   sleepMs?: (ms: number) => Promise<void>;
 }
 
+/**
+ * Returns the default bundled `.wav` scanner cue sources using static `require()`
+ * calls so Metro bundles all 7 assets into Android/iOS builds, while safely
+ * returning an empty map under Node/Vitest where `.wav` requires are unavailable.
+ */
+export function getDefaultAudioCueSources(): AudioCueSourceMap {
+  const sources: AudioCueSourceMap = {};
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.bulk = require('../../assets/sounds/bulk.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.value_tier_1 = require('../../assets/sounds/value_tier_1.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.value_tier_2 = require('../../assets/sounds/value_tier_2.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.value_tier_3 = require('../../assets/sounds/value_tier_3.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.staple = require('../../assets/sounds/staple.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.commander = require('../../assets/sounds/commander.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    sources.combo = require('../../assets/sounds/combo.wav') as number | string;
+  } catch {
+    // Unavailable outside Metro/React Native bundler
+  }
+  return sources;
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function createDefaultExpoAudioBackend(): AudioBackend {
+  let audioModeConfigured = false;
   return {
+    async configureAudioMode(): Promise<void> {
+      if (audioModeConfigured) {
+        return;
+      }
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const expoAudio = require('expo-audio') as typeof import('expo-audio');
+        if (typeof expoAudio.setAudioModeAsync === 'function') {
+          await expoAudio.setAudioModeAsync({
+            playsInSilentMode: false,
+            interruptionMode: 'mixWithOthers',
+            interruptionModeAndroid: 'duckOthers',
+            allowsRecording: false,
+            shouldPlayInBackground: false,
+            shouldRouteThroughEarpiece: false,
+          });
+          audioModeConfigured = true;
+        }
+      } catch {
+        // Ignore on unsupported platforms / Node tests
+      }
+    },
     createPlayer(source: number | string): AudioCuePlayerLike | null {
       try {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -114,6 +190,11 @@ export class AudioHapticsService {
    */
   preload(sources: AudioCueSourceMap): void {
     this.dispose();
+    try {
+      void Promise.resolve(this.audioBackend.configureAudioMode?.()).catch(() => undefined);
+    } catch {
+      // Non-fatal: continue preloading even if audio mode configuration is unavailable
+    }
     for (const [cue, source] of Object.entries(sources) as Array<
       [AudioCueType, number | string | undefined]
     >) {

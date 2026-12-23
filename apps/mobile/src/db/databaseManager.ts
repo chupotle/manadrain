@@ -25,7 +25,7 @@ export const DEFAULT_USER_SETTINGS: Readonly<Record<string, string>> = {
   active_preset_id: DEFAULT_FLAG_PRESET_ID,
   quick_mode: 'true',
   sound_enabled: 'true',
-  haptics_enabled: 'true',
+  haptics_enabled: 'false',
   exclude_bulk_from_total: 'false',
   bulk_cutoff_cents: '100',
 };
