@@ -1420,8 +1420,10 @@ object ArtHashIndex {
       }
     }
 
-    val visited = BooleanArray(g * g)
+    val compIds = IntArray(g * g)
     val queue = IntArray(g * g)
+    var nextCompId = 0
+    var bestCompId = 0
     var bestCount = 0
     var bestMinX = g
     var bestMaxX = -1
@@ -1432,12 +1434,14 @@ object ArtHashIndex {
       val rowOff = sy * g
       for (sx in 18..46) {
         val seedIdx = rowOff + sx
-        if (!isCard[seedIdx] || visited[seedIdx]) continue
+        if (!isCard[seedIdx] || compIds[seedIdx] != 0) continue
 
+        nextCompId += 1
+        val curCompId = nextCompId
         var head = 0
         var tail = 0
         queue[tail++] = seedIdx
-        visited[seedIdx] = true
+        compIds[seedIdx] = curCompId
 
         var compCount = 0
         var minX = sx
@@ -1457,29 +1461,29 @@ object ArtHashIndex {
 
           if (cx > 1) {
             val nIdx = cur - 1
-            if (isCard[nIdx] && !visited[nIdx]) {
-              visited[nIdx] = true
+            if (isCard[nIdx] && compIds[nIdx] == 0) {
+              compIds[nIdx] = curCompId
               queue[tail++] = nIdx
             }
           }
           if (cx < g - 2) {
             val nIdx = cur + 1
-            if (isCard[nIdx] && !visited[nIdx]) {
-              visited[nIdx] = true
+            if (isCard[nIdx] && compIds[nIdx] == 0) {
+              compIds[nIdx] = curCompId
               queue[tail++] = nIdx
             }
           }
           if (cy > 2) {
             val nIdx = cur - g
-            if (isCard[nIdx] && !visited[nIdx]) {
-              visited[nIdx] = true
+            if (isCard[nIdx] && compIds[nIdx] == 0) {
+              compIds[nIdx] = curCompId
               queue[tail++] = nIdx
             }
           }
           if (cy < g - 3) {
             val nIdx = cur + g
-            if (isCard[nIdx] && !visited[nIdx]) {
-              visited[nIdx] = true
+            if (isCard[nIdx] && compIds[nIdx] == 0) {
+              compIds[nIdx] = curCompId
               queue[tail++] = nIdx
             }
           }
@@ -1487,6 +1491,7 @@ object ArtHashIndex {
 
         if (compCount > bestCount) {
           bestCount = compCount
+          bestCompId = curCompId
           bestMinX = minX
           bestMaxX = maxX
           bestMinY = minY
@@ -1495,7 +1500,45 @@ object ArtHashIndex {
       }
     }
 
-    if (bestCount < 120 || bestMaxX < bestMinX || bestMaxY < bestMinY) return null
+    if (bestCount < 120 || bestCompId == 0 || bestMaxX < bestMinX || bestMaxY < bestMinY) return null
+
+    // Trim outer rows/cols with sparse coverage (<35% of peak span) so a peeking card
+    // underneath in a white chute stack does not inflate the top card's bounding box.
+    val colCounts = IntArray(g)
+    val rowCounts = IntArray(g)
+    var maxColCount = 0
+    var maxRowCount = 0
+    for (gy in bestMinY..bestMaxY) {
+      val rowOff = gy * g
+      var rCount = 0
+      for (gx in bestMinX..bestMaxX) {
+        if (compIds[rowOff + gx] == bestCompId) {
+          colCounts[gx] += 1
+          rCount += 1
+        }
+      }
+      rowCounts[gy] = rCount
+      if (rCount > maxRowCount) maxRowCount = rCount
+    }
+    for (gx in bestMinX..bestMaxX) {
+      if (colCounts[gx] > maxColCount) maxColCount = colCounts[gx]
+    }
+    val colThresh = max(2, (maxColCount * 35) / 100)
+    val rowThresh = max(2, (maxRowCount * 35) / 100)
+    var trimMinX = bestMinX
+    var trimMaxX = bestMaxX
+    var trimMinY = bestMinY
+    var trimMaxY = bestMaxY
+    while (trimMinX < trimMaxX && colCounts[trimMinX] < colThresh) trimMinX += 1
+    while (trimMaxX > trimMinX && colCounts[trimMaxX] < colThresh) trimMaxX -= 1
+    while (trimMinY < trimMaxY && rowCounts[trimMinY] < rowThresh) trimMinY += 1
+    while (trimMaxY > trimMinY && rowCounts[trimMaxY] < rowThresh) trimMaxY -= 1
+    if (trimMaxX - trimMinX >= 10 && trimMaxY - trimMinY >= 10) {
+      bestMinX = trimMinX
+      bestMaxX = trimMaxX
+      bestMinY = trimMinY
+      bestMaxY = trimMaxY
+    }
 
     val x = bestMinX.toDouble() / g
     val y = bestMinY.toDouble() / g

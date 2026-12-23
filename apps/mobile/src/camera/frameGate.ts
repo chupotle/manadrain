@@ -337,9 +337,10 @@ export class CardDedupLatch {
    * Fast physical card-swap detector (~100 ms turnaround) for bulk-stack and chute scanning.
    *
    * Detects `LATCHED -> strong motion spike (>= 0.14) -> settled (< 0.045 for >= 90 ms)`
-   * and clears BOTH the latch and the 3.5 s same-card cooldown so consecutive identical
-   * copies (e.g. 4x basic lands / Sol Rings) scan cleanly without manual taps, while
-   * keeping stationary tremor/shadow noise safely latched.
+   * where the settled ROI signature ALSO diverges from the latched card (`>= removalDeltaThreshold`).
+   * Clears the latch so a DIFFERENT card commits immediately, while preserving the 3.5 s
+   * same-card cooldown (`lastCommittedOracleId`) so hand tremor, shadow flickers, or lens
+   * zoom switches never rescan the same card!
    */
   observeSwapTransition(
     motionDelta: number,
@@ -371,15 +372,23 @@ export class CardDedupLatch {
           return false;
         }
         if (timestampMs - this.swapSettledSinceMs >= 90) {
-          // Physical swap completed -> unlock immediately including same-card cooldown
-          this.latched = null;
-          this.removalStartedAtMs = null;
           this.swapMotionSeenAtMs = null;
           this.swapSettledSinceMs = null;
-          this.lastCommittedOracleId = null;
-          this.lastCommittedAtMs = null;
-          this.lastClearReason = 'card_removed';
-          return true;
+          // Only unlock if the settled scene actually differs from the latched card;
+          // if the same card is still sitting in view, stay latched (zero rescans!).
+          const latchedSig = this.latched.lumaSignature;
+          const divergedFromLatched =
+            currSignature &&
+            currSignature.length > 0 &&
+            latchedSig.length > 0 &&
+            computeSignatureDelta(latchedSig, currSignature) >= this.removalDeltaThreshold;
+          if (divergedFromLatched) {
+            this.latched = null;
+            this.removalStartedAtMs = null;
+            this.lastClearReason = 'card_removed';
+            return true;
+          }
+          return false;
         }
       } else {
         this.swapSettledSinceMs = null;

@@ -342,6 +342,19 @@ export const useScanSessionStore = create<ScanSessionStoreState>((set, get) => (
             null)
           : null;
 
+      // Hard invariant: never combine a printing and oracle from different cards.
+      if (printing && oracle && printing.oracleId !== oracle.oracleId) {
+        const matchedOracle =
+          catalogQueries.findOracleById(printing.oracleId) ??
+          liveOraclesByOracleId.get(printing.oracleId) ??
+          null;
+        if (matchedOracle) {
+          oracle = matchedOracle;
+        } else {
+          printing = null;
+        }
+      }
+
       if (!printing && oracle) {
         // Honor Set Lock, cheapest regular printing preference, and active provider prices
         const allPrintings = catalogQueries.findPrintingsForOracle(oracle.oracleId);

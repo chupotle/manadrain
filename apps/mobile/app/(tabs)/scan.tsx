@@ -204,6 +204,20 @@ export default function ScanScreen() {
       ),
     [activeRearLens?.zoom, activeDevice],
   );
+  const activeZoomRef = useRef<number>(activeZoom);
+  activeZoomRef.current = activeZoom;
+  const zoomReapplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [zoomReapplyNudge, setZoomReapplyNudge] = useState(0);
+  const effectiveZoom = useMemo(() => {
+    if (zoomReapplyNudge === 0) {
+      return activeZoom;
+    }
+    const nudged = clampZoomForDevice(activeZoom + zoomReapplyNudge, activeDevice);
+    if (Math.abs(nudged - activeZoom) < 1e-5) {
+      return clampZoomForDevice(activeZoom - zoomReapplyNudge, activeDevice);
+    }
+    return nudged;
+  }, [activeZoom, activeDevice, zoomReapplyNudge]);
 
   // Prefer 1080p @ 30fps (neutral 0 EV) for ~20-24px collector strip legibility,
   // with automatic safe fallback to 720p/best format on constrained sensors.
@@ -449,6 +463,9 @@ export default function ScanScreen() {
       if (hintTimerRef.current) {
         clearTimeout(hintTimerRef.current);
       }
+      if (zoomReapplyTimerRef.current) {
+        clearTimeout(zoomReapplyTimerRef.current);
+      }
       clearSwitchTimers();
     };
   }, [clearSwitchTimers]);
@@ -618,6 +635,21 @@ export default function ScanScreen() {
       switchOcrUnlockTimerRef.current = null;
     }
     isSwitchingCameraShared.value = false;
+
+    // VisionCamera Android applies `configureSideProps` before `configureIsActive` opens
+    // the Camera2 session, so non-1x persisted zoom can silently reset to 1.0 on mount or
+    // tab return. Nudge zoom by 0.002 once Camera2 is OPEN and restore 80 ms later so
+    // `diff.sidePropsChanged` triggers `cameraControl.setZoomRatio(activeZoom)`.
+    if (Math.abs(activeZoomRef.current - 1) > 0.01) {
+      if (zoomReapplyTimerRef.current) {
+        clearTimeout(zoomReapplyTimerRef.current);
+      }
+      setZoomReapplyNudge(0.002);
+      zoomReapplyTimerRef.current = setTimeout(() => {
+        zoomReapplyTimerRef.current = null;
+        setZoomReapplyNudge(0);
+      }, 80);
+    }
   }, [isSwitchingCameraShared]);
 
   const recoverFromFailedDevice = useCallback(
@@ -737,6 +769,7 @@ export default function ScanScreen() {
 
       // Same physical deviceId (zoom-only preset switch): instant in-place update, zero teardown!
       if (!isPhysicalDeviceSwitch) {
+        pipelineRef.current?.onLensChanged();
         setPreferredCameraId(targetKey);
         showTemporaryHint(hintText, 1400);
         return;
@@ -744,6 +777,7 @@ export default function ScanScreen() {
 
       // Different physical deviceId: serialize shutdown -> rebind -> resume while silencing
       // native FrameProcessor callbacks so CameraX unbind/rebind never races active Image planes.
+      pipelineRef.current?.onLensChanged();
       clearSwitchTimers();
       isSwitchingCameraShared.value = true;
       setIsSwitchingDevice(true);
@@ -966,7 +1000,7 @@ export default function ScanScreen() {
               device={activeDevice}
               format={format}
               fps={targetFps}
-              zoom={activeZoom}
+              zoom={effectiveZoom}
               enableZoomGesture={false}
               isActive={cameraIsActive}
               torch={

@@ -2089,6 +2089,18 @@ export class CardOcrPipeline {
     this.state.voter.reset();
   }
 
+  /**
+   * Called when switching rear camera lenses or zoom presets (`0.5x / 1x / 2x / 3x`).
+   * Resets motion signature & in-flight voting so the abrupt FOV change does not look
+   * like a card swap, while strictly preserving `dedupLatch` and the 3.5 s same-card
+   * cooldown so the card currently under the lens is never rescanned.
+   */
+  onLensChanged(): void {
+    this.state.prevSignature = null;
+    this.state.voter.reset();
+    this.state.pendingPrintingHold = null;
+  }
+
   getPendingCollectorRefineOracleId(): string | null {
     return this.state.pendingCollectorRefine?.oracleId ?? null;
   }
