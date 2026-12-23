@@ -485,6 +485,16 @@ export default function ScanScreen() {
           hintTimerRef.current = null;
         }
         setStatusHint((prev) => (prev === null ? prev : null));
+        logBreadcrumb('OCR', outcome.refined ? 'Refined card printing' : 'Matched card', {
+          cardName: outcome.scannedItem.cardName,
+          matchSource: outcome.matchSource,
+          refined: Boolean(outcome.refined),
+          ocrDurationMs:
+            outcome.ocrDurationMs !== undefined
+              ? Math.round(outcome.ocrDurationMs * 10) / 10
+              : null,
+          pipelineMs: outcome.elapsedMs,
+        });
         triggerBorderFlash(outcome.scannedItem.triageBucket);
         if (outcome.needsDisambiguation && outcome.candidatePrintings.length > 1) {
           setStrictPickerOpen(true);
@@ -533,9 +543,10 @@ export default function ScanScreen() {
       if (!nativeOcrPlugin || isSwitchingCameraShared.value) {
         return;
       }
-      // Lightweight <2 ms non-blocking native frame processor at 8 fps (~125 ms cadence)
-      // picks up completed background ML Kit / Vision OCR passes immediately with near-zero CPU cost.
-      runAtTargetFps(8, () => {
+      // Lightweight <1.5 ms non-blocking native frame processor at 24 fps (~41 ms cadence)
+      // checks luma/motion/sharpness and picks up completed background ML Kit / Vision OCR passes
+      // immediately; native `ocrInFlight` atomic guard ensures ML Kit / Vision never queues up.
+      runAtTargetFps(24, () => {
         'worklet';
         if (isSwitchingCameraShared.value) {
           return;

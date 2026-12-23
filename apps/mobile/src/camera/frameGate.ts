@@ -168,7 +168,7 @@ export function evaluateFrameGate(
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_REMOVAL_DELTA_THRESHOLD = 0.26;
-export const DEFAULT_REMOVAL_DEBOUNCE_MS = 450;
+export const DEFAULT_REMOVAL_DEBOUNCE_MS = 120;
 export const DEFAULT_SAME_CARD_COOLDOWN_MS = 2500;
 export const DEFAULT_WAKE_OCR_DELTA = 0.07;
 
@@ -181,7 +181,7 @@ export type DedupLatchClearReason =
 export interface CardDedupLatchOptions {
   /** Mean abs luma signature diff vs latched card that indicates removal/swap. Default: 0.26. */
   removalDeltaThreshold?: number;
-  /** Debounce window (ms) the ROI must remain changed before auto-clearing latch. Default: 450. */
+  /** Debounce window (ms) the ROI must remain changed before auto-clearing latch. Default: 120. */
   removalDebounceMs?: number;
   /**
    * Cooldown window (ms) preventing the exact same `oracleId` from auto-re-committing
@@ -211,7 +211,7 @@ export function makeDedupLatchKey(
  * Stateful Stage 0 card deduplication latch.
  *
  * Latches `oracleId` after a scan commits and prevents duplicate fires until:
- * 1. ROI luma delta indicates card removal/swap sustained for `~450 ms`
+ * 1. ROI luma delta indicates card removal/swap sustained for `~120 ms`
  *    (with a `2500 ms` same-card cooldown against transient shadow/tilt re-fires),
  * 2. A different card (`oracleId !== latched.oracleId`) enters the frame (commits immediately),
  * 3. The user single-taps the viewfinder to scan a consecutive copy (clears cooldown immediately), OR
@@ -405,7 +405,7 @@ export class CardDedupLatch {
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_LATCH_MOTION_SPIKE_THRESHOLD = 0.055;
-export const DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD = 0.045;
+export const DEFAULT_LATCH_SETTLED_MOTION_THRESHOLD = 0.052;
 export const DEFAULT_MOTION_WAKE_RETRY_PASSES = 3;
 
 export interface MotionWakeEvalInput {
@@ -443,7 +443,7 @@ function signaturesDiffer(
  * Pure-TS mirror of the native Android/iOS `motionWakeRetriesRemaining` state machine.
  *
  * When a card swap spikes frame motion (`>= 0.055`) while latched, arms up to
- * `maxRetries` (default `3`) consecutive steady async OCR passes (`motion < 0.045`),
+ * `maxRetries` (default `3`) consecutive steady async OCR passes (`motion < 0.052`),
  * automatically resetting to `0` as soon as `latchedSignature` changes from a newly
  * committed card — preventing 1 blurry settling frame from leaving the scanner stuck
  * on a previous similar-color card.
