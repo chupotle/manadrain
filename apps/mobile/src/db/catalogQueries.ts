@@ -68,6 +68,11 @@ export interface CommanderCatalogCandidate {
   source: 'edhrec_catalog' | 'oracle_fallback';
 }
 
+export interface ArtIdPrintingMatch {
+  printing: Printing;
+  card: OracleCard;
+}
+
 // Raw SQLite row interfaces
 interface OracleCardRow {
   id: number;
@@ -118,6 +123,7 @@ interface PrintingRow {
   cardmarket_id: number | null;
   image_small: string | null;
   image_normal: string | null;
+  art_id?: number | null;
 }
 
 interface PriceRow {
@@ -204,6 +210,7 @@ function mapPrinting(row: PrintingRow): Printing {
     cardmarketId: row.cardmarket_id,
     imageSmall: row.image_small,
     imageNormal: row.image_normal,
+    ...(row.art_id !== undefined ? { artId: row.art_id } : {}),
   };
 }
 
@@ -826,5 +833,137 @@ export class CatalogQueries {
         });
       },
     };
+  }
+
+  /**
+   * Returns all printings (with their parent `OracleCard`) matching a dense `art_id`
+   * from the native perceptual art-hash index, ordered `released_at DESC`.
+   *
+   * Safely returns `[]` on older pre-art-hash catalogs where `printings.art_id` is absent.
+   */
+  getPrintingsByArtId(artId: number): ArtIdPrintingMatch[] {
+    if (!this.dbManager.hasCatalog() || !Number.isInteger(artId) || artId <= 0) {
+      return [];
+    }
+
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        interface JoinedArtRow extends PrintingRow {
+          oc_id: number;
+          oc_oracle_id: string;
+          oc_canonical_scryfall_id: string;
+          oc_name: string;
+          oc_front_name: string;
+          oc_name_norm: string;
+          oc_layout: string;
+          oc_edhrec_slug: string;
+          oc_edhrec_rank: number | null;
+          oc_global_num_decks: number | null;
+          oc_global_potential_decks: number | null;
+          oc_global_playrate_pct: number | null;
+          oc_salt: number | null;
+          oc_color_identity: string;
+          oc_type_line: string;
+          oc_mana_cost: string | null;
+          oc_is_legal_commander: number;
+          oc_pair_role: string;
+        }
+
+        const rows = driver.queryAll<JoinedArtRow>(
+          `SELECT
+             p.scryfall_id, p.oracle_id, p.set_code, p.set_name,
+             p.collector_number, p.collector_norm, p.released_at, p.rarity,
+             p.finishes_mask, p.border_color, p.frame_effects, p.promo_types,
+             p.tcgplayer_id, p.tcgplayer_etched_id, p.cardmarket_id,
+             p.image_small, p.image_normal, p.art_id,
+             o.id AS oc_id, o.oracle_id AS oc_oracle_id,
+             o.canonical_scryfall_id AS oc_canonical_scryfall_id,
+             o.name AS oc_name, o.front_name AS oc_front_name,
+             o.name_norm AS oc_name_norm, o.layout AS oc_layout,
+             o.edhrec_slug AS oc_edhrec_slug, o.edhrec_rank AS oc_edhrec_rank,
+             o.global_num_decks AS oc_global_num_decks,
+             o.global_potential_decks AS oc_global_potential_decks,
+             o.global_playrate_pct AS oc_global_playrate_pct,
+             o.salt AS oc_salt, o.color_identity AS oc_color_identity,
+             o.type_line AS oc_type_line, o.mana_cost AS oc_mana_cost,
+             o.is_legal_commander AS oc_is_legal_commander,
+             o.pair_role AS oc_pair_role
+           FROM ${CATALOG_ALIAS}.printings p
+           JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = p.oracle_id
+           WHERE p.art_id = ?
+           ORDER BY p.released_at DESC, p.scryfall_id ASC`,
+          [artId],
+        );
+
+        return rows.map((row) => ({
+          printing: mapPrinting(row),
+          card: mapOracleCard({
+            id: row.oc_id,
+            oracle_id: row.oc_oracle_id,
+            canonical_scryfall_id: row.oc_canonical_scryfall_id,
+            name: row.oc_name,
+            front_name: row.oc_front_name,
+            name_norm: row.oc_name_norm,
+            layout: row.oc_layout,
+            edhrec_slug: row.oc_edhrec_slug,
+            edhrec_rank: row.oc_edhrec_rank,
+            global_num_decks: row.oc_global_num_decks,
+            global_potential_decks: row.oc_global_potential_decks,
+            global_playrate_pct: row.oc_global_playrate_pct,
+            salt: row.oc_salt,
+            color_identity: row.oc_color_identity,
+            type_line: row.oc_type_line,
+            mana_cost: row.oc_mana_cost,
+            is_legal_commander: row.oc_is_legal_commander,
+            pair_role: row.oc_pair_role,
+          }),
+        }));
+      } catch {
+        // Pre-art-hash catalogs lack `printings.art_id`; degrade gracefully.
+        return [];
+      }
+    });
+  }
+
+  /**
+   * Returns the number of rows in `catalog.art_hashes`, or `0` if the attached
+   * catalog predates the `art_hashes` table or no catalog is attached.
+   */
+  getArtHashCount(): number {
+    if (!this.dbManager.hasCatalog()) {
+      return 0;
+    }
+
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        const row = driver.queryFirst<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM ${CATALOG_ALIAS}.art_hashes`,
+        );
+        return row?.cnt ?? 0;
+      } catch {
+        return 0;
+      }
+    });
+  }
+
+  /**
+   * Returns `true` if the attached catalog contains at least one perceptual art hash.
+   * Never throws on older pre-art-hash catalogs.
+   */
+  hasArtHashes(): boolean {
+    if (!this.dbManager.hasCatalog()) {
+      return false;
+    }
+
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        const row = driver.queryFirst<{ ok: number }>(
+          `SELECT 1 AS ok FROM ${CATALOG_ALIAS}.art_hashes LIMIT 1`,
+        );
+        return row?.ok === 1;
+      } catch {
+        return false;
+      }
+    });
   }
 }

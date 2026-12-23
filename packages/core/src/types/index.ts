@@ -116,6 +116,8 @@ export interface Printing {
   imageSmall: string | null;
   /** Front-face aware normal image URI (handles DFCs). */
   imageNormal: string | null;
+  /** Dense sequential art-hash ID (`art_hashes.art_id`), or null if unindexed. */
+  artId?: number | null;
 }
 
 export interface CardPrice {
@@ -580,6 +582,7 @@ export interface CatalogManifest {
     prices: number;
     oraclePriceSummaries: number;
     edhrecCommanders: number;
+    artHashes?: number;
   };
   sources: {
     scryfallUpdatedAt: string | null;

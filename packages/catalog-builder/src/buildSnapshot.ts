@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { createGzip } from 'node:zlib';
 import Database from 'better-sqlite3';
 import {
+  ART_HASH_BYTE_LENGTH,
+  ART_HASH_VERSION,
   CATALOG_BUILD_PRAGMAS,
   CATALOG_DDL_STATEMENTS,
   CATALOG_FINALIZE_STATEMENTS,
@@ -19,6 +21,11 @@ import {
   type EdhrecNameInput,
   type Finish,
 } from '@manadrain/core';
+import {
+  buildArtHashes,
+  type ArtHashTarget,
+  type ImageToRgbaDecoder,
+} from './artHashBuilder.js';
 import { fetchCardKingdomPrices } from './fetchers/cardkingdom.js';
 import {
   DEFAULT_EDHREC_COMMANDER_PAGES,
@@ -55,6 +62,8 @@ export interface CatalogSources {
   edhrecTopCards?: Iterable<EdhrecTopCard>;
   edhrecCommanders?: Iterable<EdhrecCommanderEntry>;
   edhrecUpdatedAt?: string | null;
+  /** Optional precomputed 32-byte perceptual art hashes keyed by Scryfall `illustration_id`. */
+  artHashesByIllustrationId?: ReadonlyMap<string, Uint8Array>;
 }
 
 export interface BuildCatalogOptions {
@@ -68,6 +77,20 @@ export interface BuildCatalogOptions {
   /** Run `verifySnapshot` before gzipping and fail on integrity errors (default: true). */
   verify?: boolean;
   verifyOptions?: VerifySnapshotOptions;
+  /** Path to incremental `art-hashes-cache.sqlite` for computing/loading perceptual art hashes. */
+  artHashCachePath?: string;
+  /** When true, skip perceptual art-hash indexing completely. */
+  skipArtHashes?: boolean;
+  /** Concurrent `art_crop` HTTP downloads when filling missing cache entries (default: 10). */
+  artHashConcurrency?: number;
+  /** Optional cap on newly fetched `art_crop` images during this build. */
+  maxNewArtHashes?: number;
+  /** Injectable fetch function for art-hash builder (used by live build & tests). */
+  artHashFetchFn?: typeof fetch;
+  /** Injectable image decoder for art-hash builder tests. */
+  artHashDecodeImageToRgba?: ImageToRgbaDecoder;
+  /** Logger callback for art-hash builder progress. */
+  artHashLogger?: (message: string) => void;
 }
 
 export interface BuildCatalogResult {
@@ -213,6 +236,7 @@ export async function buildCatalogFromSources(
     prices: 0,
     oraclePriceSummaries: 0,
     edhrecCommanders: 0,
+    artHashes: 0,
   };
 
   try {
@@ -318,6 +342,10 @@ export async function buildCatalogFromSources(
 
     const canonicalByOracle = new Map<string, CanonicalTracker>();
     const knownScryfallIds = new Set<string>();
+    const illustrationMap = new Map<
+      string,
+      { artCropUrl: string | null; oracleId: string; scryfallIds: string[] }
+    >();
     const scryfallPriceTimestamp = sources.scryfallUpdatedAt ?? builtAt;
     let nextOracleRowId = 1;
 
@@ -433,6 +461,21 @@ export async function buildCatalogFromSources(
           card.imageNormal,
         );
         knownScryfallIds.add(card.scryfallId);
+        if (card.illustrationId) {
+          const illu = illustrationMap.get(card.illustrationId);
+          if (!illu) {
+            illustrationMap.set(card.illustrationId, {
+              artCropUrl: card.artCropUrl,
+              oracleId: card.oracleId,
+              scryfallIds: [card.scryfallId],
+            });
+          } else {
+            illu.scryfallIds.push(card.scryfallId);
+            if (!illu.artCropUrl && card.artCropUrl) {
+              illu.artCropUrl = card.artCropUrl;
+            }
+          }
+        }
 
         // Insert Scryfall fallback prices (MTGJSON + live overlays will override where present)
         const fallbacks: Array<{ provider: 'tcgplayer' | 'cardmarket'; finish: Finish; currency: 'USD' | 'EUR'; cents: number | null }> = [
@@ -467,6 +510,79 @@ export async function buildCatalogFromSources(
     if (batch.length > 0) {
       flushScryfallBatch(batch);
       batch = [];
+    }
+
+    // Pass 1.5: Populate perceptual art_hashes table and printings.art_id
+    let artHashCount = 0;
+    if (!options.skipArtHashes && illustrationMap.size > 0) {
+      let resolvedHashes: ReadonlyMap<string, Uint8Array> | null = null;
+
+      if (sources.artHashesByIllustrationId) {
+        resolvedHashes = sources.artHashesByIllustrationId;
+      } else if (options.artHashCachePath) {
+        const targets: ArtHashTarget[] = [];
+        for (const [illustrationId, meta] of illustrationMap) {
+          if (meta.artCropUrl) {
+            targets.push({ illustrationId, artCropUrl: meta.artCropUrl });
+          }
+        }
+        const artHashResult = await buildArtHashes(targets, {
+          cacheDbPath: options.artHashCachePath,
+          concurrency: options.artHashConcurrency,
+          maxNewHashes: options.maxNewArtHashes,
+          fetchFn: options.artHashFetchFn,
+          decodeImageToRgba: options.artHashDecodeImageToRgba,
+          logger: options.artHashLogger,
+        });
+        resolvedHashes = artHashResult.hashesByIllustrationId;
+      }
+
+      if (resolvedHashes && resolvedHashes.size > 0) {
+        const hashedIllustrationIds: string[] = [];
+        for (const illustrationId of illustrationMap.keys()) {
+          const hash = resolvedHashes.get(illustrationId);
+          if (hash && hash.byteLength === ART_HASH_BYTE_LENGTH) {
+            hashedIllustrationIds.push(illustrationId);
+          }
+        }
+        // Deterministic ordering so dense art_id (1..N) is stable across builds
+        hashedIllustrationIds.sort();
+
+        const insertArtHashStmt = db.prepare(
+          'INSERT INTO art_hashes (art_id, oracle_row_id, hash) VALUES (?, ?, ?)',
+        );
+        const updatePrintingArtIdStmt = db.prepare(
+          'UPDATE printings SET art_id = ? WHERE scryfall_id = ?',
+        );
+
+        const applyArtHashes = db.transaction((ids: string[]) => {
+          let nextArtId = 1;
+          for (const illustrationId of ids) {
+            const meta = illustrationMap.get(illustrationId);
+            const hash = resolvedHashes!.get(illustrationId);
+            if (!meta || !hash) {
+              continue;
+            }
+            const oracleTracker = canonicalByOracle.get(meta.oracleId);
+            if (!oracleTracker) {
+              continue;
+            }
+            const artId = nextArtId;
+            nextArtId += 1;
+            insertArtHashStmt.run(
+              artId,
+              oracleTracker.rowId,
+              Buffer.from(hash.buffer, hash.byteOffset, hash.byteLength),
+            );
+            for (const scryfallId of meta.scryfallIds) {
+              updatePrintingArtIdStmt.run(artId, scryfallId);
+            }
+          }
+          return nextArtId - 1;
+        });
+
+        artHashCount = applyArtHashes(hashedIllustrationIds);
+      }
     }
 
     // Pass 2: Pricing precedence — MTGJSON primary -> Card Kingdom overlay -> Mana Pool overlay
@@ -688,6 +804,8 @@ export async function buildCatalogFromSources(
         ['ck_updated_at', sources.cardkingdomUpdatedAt ?? ''],
         ['manapool_updated_at', sources.manapoolUpdatedAt ?? ''],
         ['edhrec_updated_at', sources.edhrecUpdatedAt ?? ''],
+        ['art_hash_version', artHashCount > 0 ? String(ART_HASH_VERSION) : ''],
+        ['art_hash_count', String(artHashCount)],
       ];
       for (const [k, v] of entries) {
         insertMetaStmt.run(k, v);
@@ -711,6 +829,7 @@ export async function buildCatalogFromSources(
       edhrecCommanders: (
         db.prepare('SELECT COUNT(*) AS cnt FROM edhrec_commanders_catalog').get() as { cnt: number }
       ).cnt,
+      artHashes: (db.prepare('SELECT COUNT(*) AS cnt FROM art_hashes').get() as { cnt: number }).cnt,
     };
 
     // Pass 8: Verify snapshot integrity before closing & gzipping
@@ -853,7 +972,11 @@ export async function buildCatalogLive(
       edhrecCommanders: edhrec?.commanders,
       edhrecUpdatedAt: edhrec?.updatedAt ?? null,
     },
-    options,
+    {
+      ...options,
+      artHashFetchFn: options.artHashFetchFn ?? options.fetchFn,
+      artHashLogger: options.artHashLogger ?? log,
+    },
   );
 
   log(

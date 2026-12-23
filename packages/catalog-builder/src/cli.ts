@@ -15,6 +15,10 @@ export interface CatalogCliArgs {
   edhrecMinIntervalMs: number;
   skipOverlays: boolean;
   skipEdhrec: boolean;
+  artHashCachePath?: string;
+  skipArtHashes: boolean;
+  artHashConcurrency?: number;
+  maxNewArtHashes?: number;
   downloadUrlBase?: string;
   productionChecks: boolean;
   keepUncompressedDb: boolean;
@@ -40,6 +44,7 @@ export function parseCliArgs(argv: readonly string[]): CatalogCliArgs {
     edhrecMinIntervalMs: DEFAULT_EDHREC_MIN_INTERVAL_MS,
     skipOverlays: false,
     skipEdhrec: false,
+    skipArtHashes: false,
     productionChecks: false,
     keepUncompressedDb: true,
     help: false,
@@ -83,6 +88,28 @@ export function parseCliArgs(argv: readonly string[]): CatalogCliArgs {
       args.downloadUrlBase = next;
     } else if (token.startsWith('--download-url-base=')) {
       args.downloadUrlBase = token.slice('--download-url-base='.length);
+    } else if (token === '--art-hash-cache') {
+      const next = argv[++i];
+      if (!next) throw new Error('Missing value for --art-hash-cache');
+      args.artHashCachePath = path.resolve(next);
+    } else if (token.startsWith('--art-hash-cache=')) {
+      args.artHashCachePath = path.resolve(token.slice('--art-hash-cache='.length));
+    } else if (token === '--art-hash-concurrency') {
+      args.artHashConcurrency = parseIntArg('--art-hash-concurrency', argv[++i]);
+    } else if (token.startsWith('--art-hash-concurrency=')) {
+      args.artHashConcurrency = parseIntArg(
+        '--art-hash-concurrency',
+        token.slice('--art-hash-concurrency='.length),
+      );
+    } else if (token === '--max-new-art-hashes') {
+      args.maxNewArtHashes = parseIntArg('--max-new-art-hashes', argv[++i]);
+    } else if (token.startsWith('--max-new-art-hashes=')) {
+      args.maxNewArtHashes = parseIntArg(
+        '--max-new-art-hashes',
+        token.slice('--max-new-art-hashes='.length),
+      );
+    } else if (token === '--skip-art-hashes') {
+      args.skipArtHashes = true;
     } else if (token === '--skip-overlays') {
       args.skipOverlays = true;
     } else if (token === '--skip-edhrec') {
@@ -105,17 +132,21 @@ Usage:
   pnpm build:catalog -- [options]
 
 Options:
-  --out-dir <path>             Output directory for catalog-v{N}.db, .sqlite.gz, manifest.json
-  --catalog-version <number>   Explicit integer catalog version (default: YYYYMMDD)
-  --top-pages <number>         EDHREC top/year-past2years pages after page 0 (default: 50)
-  --commander-pages <number>   EDHREC commanders/year-past2years pages after page 0 (default: 15)
-  --edhrec-delay-ms <number>   Delay between EDHREC requests in ms (default: 334, ~3 req/s)
-  --skip-overlays              Skip Card Kingdom and Mana Pool live overlays
-  --skip-edhrec                Skip EDHREC top cards and commanders sync
-  --download-url-base <url>    Base URL prefix for manifest.json downloadUrl
-  --production-checks          Enable strict production row-count sanity thresholds
-  --remove-uncompressed-db     Delete uncompressed .db after gzipping
-  -h, --help                   Show this help message
+  --out-dir <path>                Output directory for catalog-v{N}.db, .sqlite.gz, manifest.json
+  --catalog-version <number>      Explicit integer catalog version (default: YYYYMMDD)
+  --top-pages <number>            EDHREC top/year-past2years pages after page 0 (default: 50)
+  --commander-pages <number>      EDHREC commanders/year-past2years pages after page 0 (default: 15)
+  --edhrec-delay-ms <number>      Delay between EDHREC requests in ms (default: 334, ~3 req/s)
+  --art-hash-cache <path>         Path to incremental art-hashes-cache.sqlite
+  --art-hash-concurrency <num>    Concurrent art_crop downloads (default: 10)
+  --max-new-art-hashes <num>      Optional cap on newly fetched art hashes per build
+  --skip-art-hashes               Skip perceptual art-hash computation/indexing
+  --skip-overlays                 Skip Card Kingdom and Mana Pool live overlays
+  --skip-edhrec                   Skip EDHREC top cards and commanders sync
+  --download-url-base <url>       Base URL prefix for manifest.json downloadUrl
+  --production-checks             Enable strict production row-count sanity thresholds
+  --remove-uncompressed-db        Delete uncompressed .db after gzipping
+  -h, --help                      Show this help message
 `;
 
 export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<BuildCatalogResult | null> {
@@ -133,6 +164,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     edhrecMinIntervalMs: parsed.edhrecMinIntervalMs,
     skipOverlays: parsed.skipOverlays,
     skipEdhrec: parsed.skipEdhrec,
+    artHashCachePath: parsed.artHashCachePath,
+    skipArtHashes: parsed.skipArtHashes,
+    artHashConcurrency: parsed.artHashConcurrency,
+    maxNewArtHashes: parsed.maxNewArtHashes,
     downloadUrlBase: parsed.downloadUrlBase,
     keepUncompressedDb: parsed.keepUncompressedDb,
     verify: true,

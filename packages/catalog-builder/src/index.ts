@@ -16,5 +16,7 @@ export * from './utils.js';
 export * from './normalize.js';
 export * from './fetchers/index.js';
 export * from './verifySnapshot.js';
+export * from './artHashBuilder.js';
+export * from './seedArtHashes.js';
 export * from './buildSnapshot.js';
 export * from './cli.js';

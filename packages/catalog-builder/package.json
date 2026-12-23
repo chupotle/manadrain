@@ -9,11 +9,13 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "build:catalog": "tsx src/buildSnapshot.ts"
+    "build:catalog": "tsx src/buildSnapshot.ts",
+    "seed:art-hashes": "tsx src/seedArtHashes.ts"
   },
   "dependencies": {
     "@manadrain/core": "workspace:*",
-    "better-sqlite3": "^11.10.0"
+    "better-sqlite3": "^11.10.0",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

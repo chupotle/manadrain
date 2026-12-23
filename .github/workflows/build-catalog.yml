@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      skip_art_hashes:
+        description: 'Skip perceptual art-hash computation/indexing'
+        required: false
+        default: false
+        type: boolean
       publish_release:
         description: 'Publish catalog-v{N}.sqlite.gz + manifest.json to GitHub Releases'
         required: false
@@ -38,7 +43,7 @@ jobs:
   build-catalog:
     name: Build, Verify & Publish Catalog Snapshot
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -66,14 +71,36 @@ jobs:
           echo "catalog_version=${CATALOG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "release_tag=catalog-v${CATALOG_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Download incremental art-hash cache from catalog-latest (if present)
+        if: ${{ inputs.skip_art_hashes != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CACHE_DIR="${{ github.workspace }}/art-hash-cache"
+          mkdir -p "${CACHE_DIR}"
+          if gh release download "catalog-latest" \
+            -p "art-hashes-cache.sqlite.gz" \
+            -D "${CACHE_DIR}" --clobber 2>/dev/null; then
+            gunzip -f "${CACHE_DIR}/art-hashes-cache.sqlite.gz"
+            echo "Restored art-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/art-hashes-cache.sqlite") bytes)"
+          else
+            echo "No existing art-hashes-cache.sqlite.gz on catalog-latest (first run); starting fresh cache."
+          fi
+
       - name: Build & verify catalog snapshot
         run: |
           OUT_DIR="${{ github.workspace }}/catalog-out"
+          CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
           TOP_PAGES="${{ inputs.top_pages || '50' }}"
           CMDR_PAGES="${{ inputs.commander_pages || '15' }}"
           EXTRA_ARGS=""
           if [ "${{ inputs.skip_overlays }}" = "true" ]; then
-            EXTRA_ARGS="--skip-overlays"
+            EXTRA_ARGS="${EXTRA_ARGS} --skip-overlays"
+          fi
+          if [ "${{ inputs.skip_art_hashes }}" = "true" ]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --skip-art-hashes"
+          else
+            EXTRA_ARGS="${EXTRA_ARGS} --art-hash-cache ${CACHE_FILE}"
           fi
 
           pnpm build:catalog -- \
@@ -110,6 +137,14 @@ jobs:
           GZ_FILE="${{ github.workspace }}/catalog-out/catalog-v${{ steps.version.outputs.catalog_version }}.sqlite.gz"
           GZ_NAME="$(basename "${GZ_FILE}")"
           MANIFEST_FILE="${{ github.workspace }}/catalog-out/manifest.json"
+          CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
+          CACHE_GZ="${{ github.workspace }}/catalog-out/art-hashes-cache.sqlite.gz"
+
+          LATEST_ASSETS=("${MANIFEST_FILE}" "${GZ_FILE}")
+          if [ -f "${CACHE_FILE}" ]; then
+            gzip -9 -c "${CACHE_FILE}" > "${CACHE_GZ}"
+            LATEST_ASSETS+=("${CACHE_GZ}")
+          fi
 
           # Publish immutable versioned snapshot tag (do not displace app v* Latest release)
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -126,7 +161,7 @@ jobs:
           # always resolves to the newest daily snapshot.
           LATEST_NOTES="Rolling latest ManaDrain catalog snapshot (currently \`${TAG}\`)."
           if gh release view "catalog-latest" >/dev/null 2>&1; then
-            gh release upload "catalog-latest" "${MANIFEST_FILE}" "${GZ_FILE}" --clobber
+            gh release upload "catalog-latest" "${LATEST_ASSETS[@]}" --clobber
             gh release edit "catalog-latest" \
               --latest=false \
               --title "Catalog Snapshot (Latest)" \
@@ -139,7 +174,7 @@ jobs:
               fi
             done
           else
-            gh release create "catalog-latest" "${MANIFEST_FILE}" "${GZ_FILE}" \
+            gh release create "catalog-latest" "${LATEST_ASSETS[@]}" \
               --latest=false \
               --title "Catalog Snapshot (Latest)" \
               --notes "${LATEST_NOTES}"

@@ -1,0 +1,96 @@
+name: Seed Perceptual Art-Hash Cache
+
+on:
+  workflow_dispatch:
+    inputs:
+      concurrency:
+        description: 'Concurrent Scryfall art_crop downloads (default: 16)'
+        required: false
+        default: '16'
+        type: string
+      max_new:
+        description: 'Optional cap on newly hashed illustrations in this run (leave blank for all)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: seed-art-hashes
+  cancel-in-progress: false
+
+jobs:
+  seed-art-hashes:
+    name: Seed & Publish art-hashes-cache.sqlite.gz
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace packages
+        run: pnpm build
+
+      - name: Download existing art-hashes-cache.sqlite.gz from catalog-latest (if present)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CACHE_DIR="${{ github.workspace }}/art-hash-cache"
+          mkdir -p "${CACHE_DIR}"
+          if gh release download "catalog-latest" \
+            -p "art-hashes-cache.sqlite.gz" \
+            -D "${CACHE_DIR}" --clobber 2>/dev/null; then
+            gunzip -f "${CACHE_DIR}/art-hashes-cache.sqlite.gz"
+            echo "Restored existing art-hashes-cache.sqlite ($(stat -c%s "${CACHE_DIR}/art-hashes-cache.sqlite") bytes)"
+          else
+            echo "No existing art-hashes-cache.sqlite.gz on catalog-latest; creating new cache."
+          fi
+
+      - name: Run resumable Scryfall art-hash seeder
+        run: |
+          CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
+          CONCURRENCY="${{ inputs.concurrency || '16' }}"
+          EXTRA_ARGS=""
+          if [ -n "${{ inputs.max_new }}" ]; then
+            EXTRA_ARGS="--max-new ${{ inputs.max_new }}"
+          fi
+
+          pnpm --filter @manadrain/catalog-builder seed:art-hashes -- \
+            --cache "${CACHE_FILE}" \
+            --concurrency "${CONCURRENCY}" \
+            ${EXTRA_ARGS}
+
+      - name: Compress and publish art-hashes-cache.sqlite.gz to catalog-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CACHE_FILE="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite"
+          CACHE_GZ="${{ github.workspace }}/art-hash-cache/art-hashes-cache.sqlite.gz"
+          gzip -9 -c "${CACHE_FILE}" > "${CACHE_GZ}"
+          BYTES=$(stat -c%s "${CACHE_GZ}")
+          MB=$(awk "BEGIN { printf \"%.2f\", ${BYTES} / 1048576 }")
+          echo "Compressed art-hashes-cache.sqlite.gz: ${MB} MB (${BYTES} bytes)"
+
+          if gh release view "catalog-latest" >/dev/null 2>&1; then
+            gh release upload "catalog-latest" "${CACHE_GZ}" --clobber
+          else
+            gh release create "catalog-latest" "${CACHE_GZ}" \
+              --latest=false \
+              --title "Catalog Snapshot (Latest)" \
+              --notes "Rolling latest ManaDrain catalog snapshot and perceptual art-hash cache."
+          fi
