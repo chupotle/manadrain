@@ -270,5 +270,26 @@ describe('scanSessionStore & collectionStore end-to-end', () => {
       .exportContainerCsv(tradeBinder.id, 'moxfield');
     expect(moxfieldExport).toContain('Rhystic Study');
     expect(moxfieldExport).toContain('Ingenious Infiltrator');
+
+    // Verify scan session exportable items and TCGplayer CSV bucket export
+    const session = useScanSessionStore.getState().startSession();
+    expect(session.id).toBeGreaterThan(0);
+    useScanSessionStore.getState().scanCard({ scryfallId: 'sf-rhystic-wot', finish: 'foil' });
+    const sellItems = useScanSessionStore.getState().getExportableSessionItems('sell');
+    expect(sellItems).toHaveLength(1);
+    expect(sellItems[0]).toMatchObject({
+      name: 'Rhystic Study',
+      finish: 'foil',
+      tags: ['sell'],
+    });
+    const allSessionItems = useScanSessionStore.getState().getExportableSessionItems();
+    expect(allSessionItems).toHaveLength(1);
+    const tcgBucketCsv = useScanSessionStore.getState().exportBucketCsv('sell', 'tcgplayer');
+    expect(tcgBucketCsv).toContain(
+      'Quantity,Name,Simple Name,Set,Card Number,Set Code,Printing,Condition,Language,Rarity,Product ID',
+    );
+    expect(tcgBucketCsv).toContain('Rhystic Study');
+    expect(tcgBucketCsv).toContain('WOT');
+    expect(tcgBucketCsv).toContain('Foil');
   });
 });

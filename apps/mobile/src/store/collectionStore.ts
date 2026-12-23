@@ -9,6 +9,7 @@ import {
   evaluateCardFlags,
   exportManaBoxCsv,
   exportMoxfieldCsv,
+  exportTcgplayerCsv,
   importCsvContent,
   type CollectionEntry,
   type Container,
@@ -23,12 +24,14 @@ import {
   type MoxfieldExportRow,
   type ResolvedImportEntry,
   type ScanStateItem,
+  type TcgplayerExportRow,
 } from '@manadrain/core';
 import { create } from 'zustand';
 import type {
   CreateCollectionEntryInput,
   UpdateCollectionEntryPatch,
 } from '../db/userRepository';
+import type { ExportableCardItem } from '../utils/listExport';
 import { getAppServices, hasAppServices } from './serviceRegistry';
 import { useSettingsStore } from './settingsStore';
 
@@ -75,7 +78,8 @@ export interface CollectionState {
   deleteEntry: (entryId: number) => boolean;
   getEntriesForContainer: (containerId: number) => CollectionEntry[];
   importCsv: (content: string, options?: ImportCsvOptions) => CollectionCsvImportSummary;
-  exportContainerCsv: (containerId: number, format: 'manabox' | 'moxfield') => string;
+  getExportableContainerItems: (containerId: number) => ExportableCardItem[];
+  exportContainerCsv: (containerId: number, format: 'manabox' | 'moxfield' | 'tcgplayer') => string;
   commitScanItemsToContainer: (
     items: readonly ScanStateItem[],
     containerId: number,
@@ -347,52 +351,94 @@ export const useCollectionStore = create<CollectionState>((set, get) => ({
     return summary;
   },
 
-  exportContainerCsv: (containerId, format) => {
+  getExportableContainerItems: (containerId) => {
     const { userRepo, catalogQueries } = getAppServices();
     const container = userRepo.getContainerById(containerId);
     const entries = userRepo.listCollectionEntries(containerId);
 
-    if (format === 'moxfield') {
-      const rows: MoxfieldExportRow[] = entries.map((entry) => {
-        const printing = catalogQueries.findPrintingByScryfallId(entry.scryfallId);
-        const oracle = catalogQueries.findOracleById(entry.oracleId);
-        return {
-          quantity: entry.quantity,
-          name: oracle?.name ?? entry.oracleId,
-          setCode: printing?.setCode ?? null,
-          condition: entry.condition,
-          language: entry.language,
-          finish: entry.finish,
-          collectorNumber: printing?.collectorNumber ?? null,
-          isAltered: entry.isAltered,
-          purchasePriceCents: entry.purchasePriceCents,
-        };
-      });
-      return exportMoxfieldCsv(rows);
-    }
-
-    const rows: ManaBoxExportRow[] = entries.map((entry) => {
+    return entries.map((entry) => {
       const printing = catalogQueries.findPrintingByScryfallId(entry.scryfallId);
       const oracle = catalogQueries.findOracleById(entry.oracleId);
       return {
-        containerName: container?.name ?? 'Main Binder',
-        containerType: container?.type ?? 'binder',
+        quantity: entry.quantity,
         name: oracle?.name ?? entry.oracleId,
+        frontName: oracle?.frontName ?? null,
+        layout: oracle?.layout ?? null,
         setCode: printing?.setCode ?? null,
         setName: printing?.setName ?? null,
         collectorNumber: printing?.collectorNumber ?? null,
         finish: entry.finish,
-        rarity: printing?.rarity ?? null,
-        quantity: entry.quantity,
-        scryfallId: entry.scryfallId,
-        purchasePriceCents: entry.purchasePriceCents,
-        isMisprint: entry.isMisprint,
-        isAltered: entry.isAltered,
         condition: entry.condition,
         language: entry.language,
+        rarity: printing?.rarity ?? null,
+        scryfallId: entry.scryfallId,
+        tcgplayerId: printing?.tcgplayerId ?? null,
+        tcgplayerEtchedId: printing?.tcgplayerEtchedId ?? null,
+        purchasePriceCents: entry.purchasePriceCents,
         purchaseCurrency: entry.purchaseCurrency,
+        isMisprint: entry.isMisprint,
+        isAltered: entry.isAltered,
+        containerName: container?.name ?? 'Main Binder',
+        containerType: container?.type ?? 'binder',
       };
     });
+  },
+
+  exportContainerCsv: (containerId, format) => {
+    const exportItems = get().getExportableContainerItems(containerId);
+
+    if (format === 'moxfield') {
+      const rows: MoxfieldExportRow[] = exportItems.map((item) => ({
+        quantity: item.quantity,
+        name: item.name,
+        setCode: item.setCode,
+        condition: item.condition,
+        language: item.language,
+        finish: item.finish,
+        collectorNumber: item.collectorNumber,
+        isAltered: item.isAltered,
+        purchasePriceCents: item.purchasePriceCents,
+      }));
+      return exportMoxfieldCsv(rows);
+    }
+
+    if (format === 'tcgplayer') {
+      const rows: TcgplayerExportRow[] = exportItems.map((item) => ({
+        quantity: item.quantity,
+        name: item.name,
+        frontName: item.frontName,
+        layout: item.layout,
+        setCode: item.setCode,
+        setName: item.setName,
+        collectorNumber: item.collectorNumber,
+        finish: item.finish,
+        condition: item.condition,
+        language: item.language,
+        rarity: item.rarity,
+        tcgplayerId: item.tcgplayerId,
+        tcgplayerEtchedId: item.tcgplayerEtchedId,
+      }));
+      return exportTcgplayerCsv(rows);
+    }
+
+    const rows: ManaBoxExportRow[] = exportItems.map((item) => ({
+      containerName: item.containerName ?? 'Main Binder',
+      containerType: item.containerType ?? 'binder',
+      name: item.name,
+      setCode: item.setCode,
+      setName: item.setName,
+      collectorNumber: item.collectorNumber,
+      finish: item.finish,
+      rarity: item.rarity,
+      quantity: item.quantity,
+      scryfallId: item.scryfallId,
+      purchasePriceCents: item.purchasePriceCents,
+      isMisprint: item.isMisprint,
+      isAltered: item.isAltered,
+      condition: item.condition,
+      language: item.language,
+      purchaseCurrency: item.purchaseCurrency,
+    }));
     return exportManaBoxCsv(rows);
   },
 

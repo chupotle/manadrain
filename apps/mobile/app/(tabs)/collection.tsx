@@ -18,7 +18,6 @@ import {
 } from '@manadrain/core';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert,
   FlatList,
   Pressable,
   ScrollView,
@@ -33,6 +32,7 @@ import {
   type ContainerValuationSummary,
 } from '../../src/components/collection/ContainerList';
 import { CsvTriageModal } from '../../src/components/collection/CsvTriageModal';
+import { ExportListSheet } from '../../src/components/common/ExportListSheet';
 import type { UpdateCollectionEntryPatch } from '../../src/db/userRepository';
 import { useCollectionStore } from '../../src/store/collectionStore';
 import { getAppServices, hasAppServices } from '../../src/store/serviceRegistry';
@@ -43,9 +43,9 @@ import {
   PROVIDER_DISPLAY_NAMES,
   PROVIDER_SHORT_LABELS,
   formatPriceCents,
-  sanitizeFilenameSegment,
+  type ExportableCardItem,
+  type ListExportFormatId,
 } from '../../src/utils';
-import { shareCsvFile } from '../../src/utils/shareCsv';
 
 type FinishFilter = 'all' | Finish;
 type BucketFilter = 'all' | TriageBucket;
@@ -65,18 +65,6 @@ interface EnrichedCollectionEntry {
 
 const PRICE_FLOOR_OPTIONS: readonly PriceFloorCents[] = [0, 100, 500, 2000];
 
-async function shareContainerCsv(
-  containerName: string,
-  format: 'manabox' | 'moxfield',
-  csvContent: string,
-): Promise<void> {
-  await shareCsvFile({
-    filename: `manadrain-${sanitizeFilenameSegment(containerName)}-${format}.csv`,
-    csvContent,
-    dialogTitle: `Export ${containerName} (${format === 'manabox' ? 'ManaBox' : 'Moxfield'} CSV)`,
-  });
-}
-
 export default function CollectionScreen() {
   const { scheme, tokens } = useTheme();
   const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
@@ -89,7 +77,6 @@ export default function CollectionScreen() {
   const deleteContainer = useCollectionStore((s) => s.deleteContainer);
   const updateEntry = useCollectionStore((s) => s.updateEntry);
   const deleteEntry = useCollectionStore((s) => s.deleteEntry);
-  const exportContainerCsv = useCollectionStore((s) => s.exportContainerCsv);
 
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const priceMetric = useSettingsStore((s) => s.priceMetric);
@@ -102,6 +89,9 @@ export default function CollectionScreen() {
   const [activeSegment, setActiveSegment] = useState<ContainerType>('binder');
   const [openedContainerId, setOpenedContainerId] = useState<number | null>(null);
   const [csvModalVisible, setCsvModalVisible] = useState(false);
+  const [exportSheetState, setExportSheetState] = useState<{
+    defaultFormat: ListExportFormatId;
+  } | null>(null);
   const [editingEntry, setEditingEntry] = useState<EnrichedCollectionEntry | null>(null);
 
   // Drill-down filters
@@ -340,19 +330,60 @@ export default function CollectionScreen() {
     [deleteContainer, openedContainerId],
   );
 
-  const handleExportCurrentContainer = useCallback(
-    async (format: 'manabox' | 'moxfield') => {
-      if (!openedContainer) return;
-      try {
-        const csv = exportContainerCsv(openedContainer.id, format);
-        await shareContainerCsv(openedContainer.name, format, csv);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        Alert.alert('Export Failed', message);
-      }
-    },
-    [openedContainer, exportContainerCsv],
-  );
+  const fullExportItems = useMemo<ExportableCardItem[]>(() => {
+    if (!openedContainer) return [];
+    return enrichedEntries.map((item) => ({
+      quantity: item.entry.quantity,
+      name: item.cardName,
+      frontName: item.oracle?.frontName ?? null,
+      layout: item.oracle?.layout ?? null,
+      setCode: item.printing?.setCode ?? null,
+      setName: item.printing?.setName ?? null,
+      collectorNumber: item.printing?.collectorNumber ?? null,
+      finish: item.entry.finish,
+      condition: item.entry.condition,
+      language: item.entry.language,
+      rarity: item.printing?.rarity ?? null,
+      scryfallId: item.entry.scryfallId,
+      tcgplayerId: item.printing?.tcgplayerId ?? null,
+      tcgplayerEtchedId: item.printing?.tcgplayerEtchedId ?? null,
+      purchasePriceCents: item.entry.purchasePriceCents,
+      purchaseCurrency: item.entry.purchaseCurrency,
+      isMisprint: item.entry.isMisprint,
+      isAltered: item.entry.isAltered,
+      containerName: openedContainer.name,
+      containerType: openedContainer.type,
+    }));
+  }, [openedContainer, enrichedEntries]);
+
+  const filteredExportItems = useMemo<ExportableCardItem[]>(() => {
+    if (!openedContainer) return [];
+    if (filteredEntries.length === enrichedEntries.length) {
+      return fullExportItems;
+    }
+    return filteredEntries.map((item) => ({
+      quantity: item.entry.quantity,
+      name: item.cardName,
+      frontName: item.oracle?.frontName ?? null,
+      layout: item.oracle?.layout ?? null,
+      setCode: item.printing?.setCode ?? null,
+      setName: item.printing?.setName ?? null,
+      collectorNumber: item.printing?.collectorNumber ?? null,
+      finish: item.entry.finish,
+      condition: item.entry.condition,
+      language: item.entry.language,
+      rarity: item.printing?.rarity ?? null,
+      scryfallId: item.entry.scryfallId,
+      tcgplayerId: item.printing?.tcgplayerId ?? null,
+      tcgplayerEtchedId: item.printing?.tcgplayerEtchedId ?? null,
+      purchasePriceCents: item.entry.purchasePriceCents,
+      purchaseCurrency: item.entry.purchaseCurrency,
+      isMisprint: item.entry.isMisprint,
+      isAltered: item.entry.isAltered,
+      containerName: openedContainer.name,
+      containerType: openedContainer.type,
+    }));
+  }, [openedContainer, filteredEntries, enrichedEntries.length, fullExportItems]);
 
   const resolvePriceForFinish = useCallback(
     (scryfallId: string, finish: Finish): { cents: number | null; currency: Currency } => {
@@ -599,22 +630,46 @@ export default function CollectionScreen() {
               </View>
             </View>
 
-            {/* 1-Tap ManaBox & Moxfield CSV Export Buttons */}
+            {/* 1-Tap Moxfield, TCGplayer & ManaBox Export Actions */}
             <View style={styles.exportBtnRow}>
               <Pressable
-                onPress={() => handleExportCurrentContainer('manabox')}
+                onPress={() =>
+                  setExportSheetState({
+                    defaultFormat:
+                      openedContainer.type === 'deck' ? 'moxfield_text' : 'moxfield_csv',
+                  })
+                }
+                android_ripple={{ color: scheme.ripple, borderless: false }}
                 style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
               >
                 <Ionicons name="share-outline" size={14} color={scheme.onPrimaryContainer} />
-                <Text style={styles.exportBtnText}>Export ManaBox CSV</Text>
+                <Text style={styles.exportBtnText} numberOfLines={1}>
+                  Moxfield
+                </Text>
               </Pressable>
 
               <Pressable
-                onPress={() => handleExportCurrentContainer('moxfield')}
+                onPress={() =>
+                  setExportSheetState({ defaultFormat: 'tcgplayer_mass_entry' })
+                }
+                android_ripple={{ color: scheme.ripple, borderless: false }}
                 style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
               >
-                <Ionicons name="share-outline" size={14} color={scheme.onPrimaryContainer} />
-                <Text style={styles.exportBtnText}>Export Moxfield CSV</Text>
+                <Ionicons name="cart-outline" size={14} color={scheme.onPrimaryContainer} />
+                <Text style={styles.exportBtnText} numberOfLines={1}>
+                  TCGplayer
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setExportSheetState({ defaultFormat: 'manabox_csv' })}
+                android_ripple={{ color: scheme.ripple, borderless: false }}
+                style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
+              >
+                <Ionicons name="ellipsis-horizontal" size={14} color={scheme.onPrimaryContainer} />
+                <Text style={styles.exportBtnText} numberOfLines={1}>
+                  More / CSV
+                </Text>
               </Pressable>
             </View>
           </View>
@@ -768,6 +823,20 @@ export default function CollectionScreen() {
         onSave={handleSaveEntry}
         onDelete={handleDeleteEntry}
       />
+
+      {/* Unified Export Bottom Sheet */}
+      <ExportListSheet
+        visible={exportSheetState !== null && openedContainer !== null}
+        title={openedContainer?.name ?? 'Collection'}
+        items={fullExportItems}
+        filteredItems={
+          filteredExportItems.length !== fullExportItems.length
+            ? filteredExportItems
+            : undefined
+        }
+        defaultFormat={exportSheetState?.defaultFormat ?? 'moxfield_csv'}
+        onClose={() => setExportSheetState(null)}
+      />
     </View>
   );
 }
@@ -906,6 +975,7 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       minHeight: 38,
       borderRadius: tokens.corner.full,
       backgroundColor: scheme.primaryContainer,
+      overflow: 'hidden',
     },
     exportBtnText: {
       ...tokens.typeScale.labelMedium,

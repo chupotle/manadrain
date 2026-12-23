@@ -22,7 +22,6 @@ import {
 } from '@manadrain/core';
 import { useMemo, useState } from 'react';
 import {
-  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -34,8 +33,13 @@ import { useCollectionStore } from '../../store/collectionStore';
 import { useScanSessionStore } from '../../store/scanSessionStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
-import { BUCKET_ORDER, formatPriceCents } from '../../utils';
-import { shareCsvFile } from '../../utils/shareCsv';
+import {
+  BUCKET_ORDER,
+  formatPriceCents,
+  type ExportableCardItem,
+  type ListExportFormatId,
+} from '../../utils';
+import { ExportListSheet } from '../common/ExportListSheet';
 
 export interface ScanBucketSheetProps {
   visible: boolean;
@@ -49,6 +53,18 @@ function subtotalCents(items: readonly ScanStateItem[]): number {
 
 function copyCount(items: readonly ScanStateItem[]): number {
   return items.reduce((sum, item) => sum + item.quantity, 0);
+}
+
+function defaultFormatForBucket(bucket: TriageBucket): ListExportFormatId {
+  switch (bucket) {
+    case 'sell':
+      return 'tcgplayer_mass_entry';
+    case 'commander':
+    case 'staple':
+      return 'moxfield_text';
+    case 'bulk':
+      return 'manabox_csv';
+  }
 }
 
 function groupCommanderPulls(
@@ -80,13 +96,18 @@ export function ScanBucketSheet({
 
   const [committingBucket, setCommittingBucket] = useState<TriageBucket | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
+  const [exportState, setExportState] = useState<{
+    title: string;
+    items: ExportableCardItem[];
+    defaultFormat: ListExportFormatId;
+  } | null>(null);
 
   const machine = useScanSessionStore((s) => s.machine);
   const sessionTotal = useScanSessionStore((s) => s.sessionTotal);
   const committedBuckets = useScanSessionStore((s) => s.committedBuckets);
   const commitBucketToContainer = useScanSessionStore((s) => s.commitBucketToContainer);
   const discardBucket = useScanSessionStore((s) => s.discardBucket);
-  const exportBucketCsv = useScanSessionStore((s) => s.exportBucketCsv);
+  const getExportableSessionItems = useScanSessionStore((s) => s.getExportableSessionItems);
   const selectItem = useScanSessionStore((s) => s.selectItem);
   const incrementQuantity = useScanSessionStore((s) => s.incrementQuantity);
   const decrementQuantity = useScanSessionStore((s) => s.decrementQuantity);
@@ -115,24 +136,24 @@ export function ScanBucketSheet({
     setCommittingBucket(bucket);
   };
 
-  const handleExportBucket = async (bucket: TriageBucket) => {
-    const csv = exportBucketCsv(bucket, 'manabox');
-    if (!csv.trim()) return;
-    const label = scheme.buckets[bucket].label;
+  const handleOpenBucketExport = (bucket: TriageBucket) => {
+    const items = getExportableSessionItems(bucket);
+    if (items.length === 0) return;
+    setExportState({
+      title: scheme.buckets[bucket].label,
+      items,
+      defaultFormat: defaultFormatForBucket(bucket),
+    });
+  };
 
-    try {
-      const result = await shareCsvFile({
-        filename: `manadrain-${bucket}-${Date.now()}.csv`,
-        csvContent: csv,
-        dialogTitle: `Export ${label} CSV`,
-        plainShareTitle: `ManaDrain ${label} CSV`,
-      });
-      setFeedbackBanner(
-        result === 'shared_text' ? `Shared ${label} CSV` : `Exported ${label} CSV`,
-      );
-    } catch (err) {
-      Alert.alert('Export failed', err instanceof Error ? err.message : String(err));
-    }
+  const handleOpenSessionExport = () => {
+    const items = getExportableSessionItems();
+    if (items.length === 0) return;
+    setExportState({
+      title: 'Scan Session',
+      items,
+      defaultFormat: 'moxfield_text',
+    });
   };
 
   const handleDiscardBulk = () => {
@@ -209,6 +230,16 @@ export function ScanBucketSheet({
                 {formatPriceCents(sessionTotal.totalCents, currency)}
               </Text>
             </View>
+            {totalCopies > 0 ? (
+              <Pressable
+                onPress={handleOpenSessionExport}
+                style={styles.newSessionBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Export All"
+              >
+                <Text style={styles.newSessionText}>Export All</Text>
+              </Pressable>
+            ) : null}
             {onStartNewSession ? (
               <Pressable
                 onPress={() => {
@@ -297,11 +328,11 @@ export function ScanBucketSheet({
                         </Pressable>
 
                         <Pressable
-                          onPress={() => void handleExportBucket(bucket)}
+                          onPress={() => handleOpenBucketExport(bucket)}
                           style={styles.actionBtn}
                         >
                           <Ionicons name="share-outline" size={14} color={scheme.onSurface} />
-                          <Text style={styles.actionBtnText}>Export CSV</Text>
+                          <Text style={styles.actionBtnText}>Export</Text>
                         </Pressable>
 
                         {bucket === 'bulk' ? (
@@ -361,6 +392,14 @@ export function ScanBucketSheet({
             )}
           </ScrollView>
         </View>
+        <ExportListSheet
+          visible={exportState !== null}
+          asOverlay
+          title={exportState?.title ?? 'Scan Session'}
+          items={exportState?.items ?? []}
+          defaultFormat={exportState?.defaultFormat}
+          onClose={() => setExportState(null)}
+        />
       </View>
     </Modal>
   );

@@ -3,8 +3,6 @@ import {
   applyImportMode,
   detectCsvFormat,
   evaluateCardFlags,
-  exportManaBoxCsv,
-  exportMoxfieldCsv,
   formatErrorRowsCsv,
   importCsvContent,
   type CardPrice,
@@ -12,8 +10,6 @@ import {
   type CsvImportMode,
   type Currency,
   type FlagSignals,
-  type ManaBoxExportRow,
-  type MoxfieldExportRow,
   type OracleCard,
   type TriageBucket,
 } from '@manadrain/core';
@@ -29,8 +25,13 @@ import {
 import { getAppServices, hasAppServices } from '../../store/serviceRegistry';
 import { useSettingsStore } from '../../store/settingsStore';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
-import { BUCKET_ORDER } from '../../utils';
+import {
+  BUCKET_ORDER,
+  type ExportableCardItem,
+  type ListExportFormatId,
+} from '../../utils';
 import { shareCsvFile } from '../../utils/shareCsv';
+import { ExportListSheet } from '../common/ExportListSheet';
 import {
   FORMAT_LABELS,
   groupByBucket,
@@ -40,6 +41,18 @@ import {
 } from './csvTriageHelpers';
 import { CsvTriageInputPhase } from './CsvTriageInputPhase';
 import { CsvTriageResultsPhase } from './CsvTriageResultsPhase';
+
+function defaultFormatForBucket(bucket: TriageBucket): ListExportFormatId {
+  switch (bucket) {
+    case 'sell':
+      return 'tcgplayer_mass_entry';
+    case 'commander':
+    case 'staple':
+      return 'moxfield_text';
+    case 'bulk':
+      return 'manabox_csv';
+  }
+}
 
 export interface CsvTriageModalProps {
   visible: boolean;
@@ -74,6 +87,7 @@ export function CsvTriageModal({
   const [activeBucket, setActiveBucket] = useState<TriageBucket>('sell');
   const [commitTargetId, setCommitTargetId] = useState<number | null>(null);
   const [showErrorsDetail, setShowErrorsDetail] = useState(false);
+  const [exportingBucket, setExportingBucket] = useState<TriageBucket | null>(null);
 
   const defaultCurrency: Currency = pricingProvider === 'cardmarket' ? 'EUR' : 'USD';
 
@@ -361,71 +375,41 @@ export function CsvTriageModal({
     );
   };
 
-  const handleExportBucketCsv = async (
-    bucket: TriageBucket,
-    format: 'manabox' | 'moxfield',
-  ) => {
-    if (!triage || !hasAppServices()) return;
-    const items = triage.itemsByBucket[bucket];
-    if (items.length === 0) return;
+  const exportItems = useMemo<ExportableCardItem[]>(() => {
+    if (!triage || !exportingBucket) return [];
+    const items = triage.itemsByBucket[exportingBucket];
+    if (items.length === 0) return [];
+    const catalogQueries = hasAppServices() ? getAppServices().catalogQueries : null;
+    const bucketLabel = scheme.buckets[exportingBucket].label;
 
-    const { catalogQueries } = getAppServices();
-    const bucketLabel = scheme.buckets[bucket].label;
-    let csvContent: string;
-
-    if (format === 'moxfield') {
-      const rows: MoxfieldExportRow[] = items.map((item) => {
-        const printing = catalogQueries.findPrintingByScryfallId(item.entry.scryfallId);
-        return {
-          quantity: item.entry.quantity,
-          name: item.signals.cardName,
-          setCode: printing?.setCode ?? item.entry.card.setCode,
-          condition: item.entry.condition,
-          language: item.entry.language,
-          finish: item.entry.finish,
-          collectorNumber: printing?.collectorNumber ?? item.entry.card.collectorNumber,
-          isAltered: item.entry.isAltered,
-          purchasePriceCents: item.entry.purchasePriceCents,
-          tags: [bucket],
-        };
-      });
-      csvContent = exportMoxfieldCsv(rows);
-    } else {
-      const rows: ManaBoxExportRow[] = items.map((item) => {
-        const printing = catalogQueries.findPrintingByScryfallId(item.entry.scryfallId);
-        return {
-          containerName: bucketLabel,
-          containerType: 'binder',
-          name: item.signals.cardName,
-          setCode: printing?.setCode ?? item.entry.card.setCode,
-          setName: printing?.setName ?? null,
-          collectorNumber: printing?.collectorNumber ?? item.entry.card.collectorNumber,
-          finish: item.entry.finish,
-          rarity: printing?.rarity ?? null,
-          quantity: item.entry.quantity,
-          scryfallId: item.entry.scryfallId,
-          purchasePriceCents: item.entry.purchasePriceCents,
-          isMisprint: item.entry.isMisprint,
-          isAltered: item.entry.isAltered,
-          condition: item.entry.condition,
-          language: item.entry.language,
-          purchaseCurrency: item.entry.purchaseCurrency ?? defaultCurrency,
-        };
-      });
-      csvContent = exportManaBoxCsv(rows);
-    }
-
-    try {
-      await shareCsvFile({
-        filename: `manadrain-${bucket}-${format}.csv`,
-        csvContent,
-        dialogTitle: `Export ${bucketLabel} (${format === 'manabox' ? 'ManaBox' : 'Moxfield'} CSV)`,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      Alert.alert('Export Failed', message);
-    }
-  };
+    return items.map((item) => {
+      const printing = catalogQueries?.findPrintingByScryfallId(item.entry.scryfallId) ?? null;
+      const oracle = catalogQueries?.findOracleById(item.entry.oracleId) ?? null;
+      return {
+        quantity: item.entry.quantity,
+        name: oracle?.name ?? item.signals.cardName,
+        frontName: oracle?.frontName ?? null,
+        layout: oracle?.layout ?? null,
+        setCode: printing?.setCode ?? item.entry.card.setCode,
+        setName: printing?.setName ?? null,
+        collectorNumber: printing?.collectorNumber ?? item.entry.card.collectorNumber,
+        finish: item.entry.finish,
+        condition: item.entry.condition,
+        language: item.entry.language,
+        rarity: printing?.rarity ?? null,
+        scryfallId: item.entry.scryfallId,
+        tcgplayerId: printing?.tcgplayerId ?? null,
+        tcgplayerEtchedId: printing?.tcgplayerEtchedId ?? null,
+        purchasePriceCents: item.entry.purchasePriceCents,
+        purchaseCurrency: item.entry.purchaseCurrency ?? defaultCurrency,
+        isMisprint: item.entry.isMisprint,
+        isAltered: item.entry.isAltered,
+        containerName: bucketLabel,
+        containerType: 'binder',
+        tags: [exportingBucket],
+      };
+    });
+  }, [triage, exportingBucket, scheme.buckets, defaultCurrency]);
 
   const handleDiscardBulk = () => {
     if (!triage) return;
@@ -467,6 +451,7 @@ export function CsvTriageModal({
   const handleResetAndClose = () => {
     setTriage(null);
     setShowErrorsDetail(false);
+    setExportingBucket(null);
     onClose();
   };
 
@@ -543,9 +528,18 @@ export function CsvTriageModal({
             onExportErrorRowsCsv={() => void handleExportErrorRowsCsv()}
             onDiscardBulk={handleDiscardBulk}
             onCommitBucket={handleCommitBucket}
-            onExportBucketCsv={(bucket, format) => void handleExportBucketCsv(bucket, format)}
+            onExportBucket={(bucket) => setExportingBucket(bucket)}
           />
         )}
+
+        <ExportListSheet
+          visible={exportingBucket !== null}
+          asOverlay
+          title={exportingBucket ? scheme.buckets[exportingBucket].label : 'Triage Bucket'}
+          items={exportItems}
+          defaultFormat={exportingBucket ? defaultFormatForBucket(exportingBucket) : 'moxfield_text'}
+          onClose={() => setExportingBucket(null)}
+        />
       </View>
     </Modal>
   );
