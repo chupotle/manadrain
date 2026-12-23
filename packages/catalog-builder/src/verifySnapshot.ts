@@ -147,6 +147,11 @@ export function verifySnapshot(
     }
 
     // 5. Row-count sanity checks
+    const hasArtHashesTable =
+      getCount(db, "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type='table' AND name='art_hashes'") > 0;
+    const hasFullCardHashesTable =
+      getCount(db, "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type='table' AND name='full_card_hashes'") > 0;
+
     const counts: VerifySnapshotCounts = {
       oracleCards: getCount(db, 'SELECT COUNT(*) AS cnt FROM oracle_cards'),
       printings: getCount(db, 'SELECT COUNT(*) AS cnt FROM printings'),
@@ -160,6 +165,25 @@ export function verifySnapshot(
             OR (tcgplayer_id IS NULL AND tcgplayer_etched_id IS NOT NULL)`,
       ),
     };
+
+    if (hasArtHashesTable) {
+      const invalidArtBlobs = getCount(
+        db,
+        'SELECT COUNT(*) AS cnt FROM art_hashes WHERE length(hash) != 32',
+      );
+      if (invalidArtBlobs > 0) {
+        errors.push(`Found ${invalidArtBlobs} art_hashes rows with invalid BLOB length != 32`);
+      }
+    }
+    if (hasFullCardHashesTable) {
+      const invalidFullBlobs = getCount(
+        db,
+        'SELECT COUNT(*) AS cnt FROM full_card_hashes WHERE length(hash) != 32',
+      );
+      if (invalidFullBlobs > 0) {
+        errors.push(`Found ${invalidFullBlobs} full_card_hashes rows with invalid BLOB length != 32`);
+      }
+    }
 
     const minOracleCards = options?.minOracleCards ?? (options?.production ? 25_000 : 1);
     const minPrintings = options?.minPrintings ?? (options?.production ? 80_000 : 1);

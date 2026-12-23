@@ -179,6 +179,9 @@ export interface ParsedScryfallCard {
   smallImageUrl?: string | null;
   illustrationId: string | null;
   artCropUrl: string | null;
+  /** Optional back-face illustration metadata for double-faced cards (DFC). */
+  backFaceIllustrationId?: string | null;
+  backFaceArtCropUrl?: string | null;
   fallbackPrices: ScryfallFallbackPrices;
 }
 
@@ -366,6 +369,10 @@ export function parseScryfallCard(
     smallImageUrl: raw.image_uris?.small ?? raw.card_faces?.[0]?.image_uris?.small ?? null,
     illustrationId,
     artCropUrl,
+    backFaceIllustrationId:
+      DFC_IMAGE_LAYOUTS.has(layout) ? (raw.card_faces?.[1]?.illustration_id ?? null) : null,
+    backFaceArtCropUrl:
+      DFC_IMAGE_LAYOUTS.has(layout) ? (raw.card_faces?.[1]?.image_uris?.art_crop ?? null) : null,
     fallbackPrices,
   };
 }

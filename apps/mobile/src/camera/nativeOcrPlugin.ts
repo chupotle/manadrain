@@ -125,10 +125,14 @@ export interface NativeOcrCallOptions {
   pendingRefine?: boolean;
   /** Keep native OCR awake while MultiFrameVoter is mid-vote or refining so Frame 2 always arrives. */
   forceWakeOcr?: boolean;
+  /** Comma-separated active Set Lock codes (primitive string — worklet safe). */
+  setLockCodesCsv?: string;
+  /** Enable multi-card simultaneous quad detection (binder/table mode). */
+  multiCardMode?: boolean;
 }
 
-export type NativeArtHashMatchKind = 'full_card' | 'art_crop';
-export type NativeCardBoundsSource = 'light_bg' | 'edge_quad' | 'guide';
+export type NativeArtHashMatchKind = 'full_card' | 'art_crop' | 'neural_embedding';
+export type NativeCardBoundsSource = 'light_bg' | 'edge_quad' | 'homography_quad' | 'guide';
 
 export interface NativeArtHashMatch {
   artId: number;
@@ -140,6 +144,12 @@ export interface NativeArtHashMatch {
   hashDurationMs: number;
   matchKind?: NativeArtHashMatchKind;
   printingRowId?: number;
+  /** Runner-up Hamming distance among OTHER printings of the SAME oracle card. */
+  sameOracleMargin?: number;
+  /** True when another printing of the same oracle card is within 10 bits (needs collector/symbol confirmation). */
+  printingAmbiguous?: boolean;
+  /** Specular glare fraction (0..1) inside the art box on the rectified card. */
+  artGlareRatio?: number;
 }
 
 export interface NativeArtHashDebug {
@@ -150,6 +160,13 @@ export interface NativeArtHashDebug {
   bestDist: number;
   margin: number;
   rect?: NormalizedCardRect;
+  /** Per-stage native profiling spans (ms). */
+  pyramidMs?: number;
+  boundsMs?: number;
+  rectifyMs?: number;
+  hashMs?: number;
+  searchMs?: number;
+  glareRatio?: number;
 }
 
 export interface NativeOcrFrameResult {
@@ -168,11 +185,15 @@ export interface NativeOcrFrameResult {
   timestampMs?: number;
   /** Top-to-bottom plausible title candidate lines across the upright frame (up to 8). */
   candidateLines?: string[];
-  /** Tight card rectangle detected on a light background (e.g. white chute), when available. */
+  /** Tight card rectangle detected on a light background or edge quad, when available. */
   detectedCardRect?: NormalizedCardRect;
+  /** Multiple card rectangles detected in binder/table multi-card mode. */
+  multiCardRects?: NormalizedCardRect[];
+  /** Multiple visual matches detected simultaneously in binder/table multi-card mode. */
+  multiCardMatches?: NativeArtHashMatch[];
   /** True when delivered asynchronously from a completed background ML Kit / Vision pass. */
   asyncResult?: boolean;
-  /** Native Stage 0.5 sub-2ms 256-bit YCbCr perceptual art-hash match, when hit. */
+  /** Native Stage 0.5 sub-ms 256-bit YCbCr perceptual art-hash match, when hit. */
   artMatch?: NativeArtHashMatch;
   /** Lightweight Art-Hash diagnostic telemetry when Stage 0.5 ran and fell back to OCR. */
   artHashDebug?: NativeArtHashDebug;
@@ -350,10 +371,14 @@ export function coerceNativeOcrResult(
         ? 'full_card'
         : a.matchKind === 'art_crop'
           ? 'art_crop'
-          : undefined;
+          : a.matchKind === 'neural_embedding'
+            ? 'neural_embedding'
+            : undefined;
     const printingRowId = Number(a.printingRowId);
     const hasValidId =
-      (matchKind === 'full_card' && Number.isFinite(printingRowId) && printingRowId > 0) ||
+      ((matchKind === 'full_card' || matchKind === 'neural_embedding') &&
+        Number.isFinite(printingRowId) &&
+        printingRowId > 0) ||
       (Number.isFinite(artId) && artId > 0);
     if (
       hasValidId &&
@@ -376,6 +401,17 @@ export function coerceNativeOcrResult(
       }
       if (Number.isFinite(printingRowId) && printingRowId > 0) {
         coercedMatch.printingRowId = Math.trunc(printingRowId);
+      }
+      const sameOracleMargin = Number(a.sameOracleMargin);
+      if (a.sameOracleMargin !== undefined && Number.isFinite(sameOracleMargin)) {
+        coercedMatch.sameOracleMargin = Math.trunc(sameOracleMargin);
+      }
+      if (a.printingAmbiguous === true) {
+        coercedMatch.printingAmbiguous = true;
+      }
+      const artGlareRatio = Number(a.artGlareRatio);
+      if (a.artGlareRatio !== undefined && Number.isFinite(artGlareRatio) && artGlareRatio >= 0) {
+        coercedMatch.artGlareRatio = artGlareRatio;
       }
       result.artMatch = coercedMatch;
     }
@@ -405,9 +441,34 @@ export function coerceNativeOcrResult(
       if (
         d.boundsSource === 'light_bg' ||
         d.boundsSource === 'edge_quad' ||
+        d.boundsSource === 'homography_quad' ||
         d.boundsSource === 'guide'
       ) {
         debugInfo.boundsSource = d.boundsSource;
+      }
+      const pyramidMs = Number(d.pyramidMs);
+      if (d.pyramidMs !== undefined && Number.isFinite(pyramidMs) && pyramidMs >= 0) {
+        debugInfo.pyramidMs = Math.round(pyramidMs * 100) / 100;
+      }
+      const boundsMs = Number(d.boundsMs);
+      if (d.boundsMs !== undefined && Number.isFinite(boundsMs) && boundsMs >= 0) {
+        debugInfo.boundsMs = Math.round(boundsMs * 100) / 100;
+      }
+      const rectifyMs = Number(d.rectifyMs);
+      if (d.rectifyMs !== undefined && Number.isFinite(rectifyMs) && rectifyMs >= 0) {
+        debugInfo.rectifyMs = Math.round(rectifyMs * 100) / 100;
+      }
+      const hashMs = Number(d.hashMs);
+      if (d.hashMs !== undefined && Number.isFinite(hashMs) && hashMs >= 0) {
+        debugInfo.hashMs = Math.round(hashMs * 100) / 100;
+      }
+      const searchMs = Number(d.searchMs);
+      if (d.searchMs !== undefined && Number.isFinite(searchMs) && searchMs >= 0) {
+        debugInfo.searchMs = Math.round(searchMs * 100) / 100;
+      }
+      const glareRatio = Number(d.glareRatio);
+      if (d.glareRatio !== undefined && Number.isFinite(glareRatio) && glareRatio >= 0) {
+        debugInfo.glareRatio = Math.round(glareRatio * 1000) / 1000;
       }
       const rawDebugRect = d.rect;
       if (rawDebugRect && typeof rawDebugRect === 'object') {
@@ -483,6 +544,7 @@ export function parseLumaSignatureCsv(csv: string | null | undefined): number[] 
 
 /**
  * Invokes the native `"scanCardRois"` plugin inside a VisionCamera Frame Processor worklet.
+ * Passes only actively-consumed primitive parameters to minimize per-frame JSI marshaling overhead.
  */
 export function callNativeScanCardRois(
   plugin: FrameProcessorPlugin | null,
@@ -493,25 +555,10 @@ export function callNativeScanCardRois(
   if (!plugin) {
     return null;
   }
-  const rect = options.cardRect ?? DEFAULT_CARD_GUIDE_RECT;
   const callArgs: Record<
     string,
-    string | number | boolean | undefined | Record<string, number>
+    string | number | boolean | undefined
   > = {
-    cardRect: {
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
-    },
-    titleYStart: options.titleYStart ?? DEFAULT_OCR_ROI_BANDS.titleYStart,
-    titleYEnd: options.titleYEnd ?? DEFAULT_OCR_ROI_BANDS.titleYEnd,
-    titleXStart: options.titleXStart ?? DEFAULT_OCR_ROI_BANDS.titleXStart,
-    titleXEnd: options.titleXEnd ?? DEFAULT_OCR_ROI_BANDS.titleXEnd,
-    bottomYStart: options.bottomYStart ?? DEFAULT_OCR_ROI_BANDS.bottomYStart,
-    bottomYEnd: options.bottomYEnd ?? DEFAULT_OCR_ROI_BANDS.bottomYEnd,
-    bottomXStart: options.bottomXStart ?? DEFAULT_OCR_ROI_BANDS.bottomXStart,
-    bottomXEnd: options.bottomXEnd ?? DEFAULT_OCR_ROI_BANDS.bottomXEnd,
     minSharpness: options.minSharpness ?? 10.0,
     maxGlareRatio: options.maxGlareRatio ?? 0.45,
     minMeanLuma: options.minMeanLuma ?? 12.0,
@@ -520,12 +567,18 @@ export function callNativeScanCardRois(
     skipOcrIfGated: options.skipOcrIfGated ?? true,
     enhanceContrast: options.enhanceContrast ?? true,
     recognitionLevel: options.recognitionLevel ?? 'fast',
-    ocrTimeoutMs: options.ocrTimeoutMs ?? 220,
     isLatched: Boolean(options.isLatched),
     wakeOcrDelta: options.wakeOcrDelta ?? 0.07,
     pendingRefine: Boolean(options.pendingRefine),
     forceWakeOcr: Boolean(options.forceWakeOcr),
   };
+
+  if (typeof options.setLockCodesCsv === 'string' && options.setLockCodesCsv.length > 0) {
+    callArgs.setLockCodesCsv = options.setLockCodesCsv;
+  }
+  if (options.multiCardMode === true) {
+    callArgs.multiCardMode = true;
+  }
 
   // Pass primitive CSV string directly to native Kotlin/Swift — zero array iteration
   // or JsiArrayWrapper access on the VisionCamera worklet thread.

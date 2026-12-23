@@ -305,3 +305,24 @@ export function buildFtsPrefixQuery(rawInput: string): string {
     .map((token, idx) => (idx === tokens.length - 1 ? `"${token}"*` : `"${token}"`))
     .join(' ');
 }
+
+/**
+ * Builds an OR-semantics FTS5 prefix query for typo-tolerant OCR fallback when
+ * one word in a multi-word title is corrupted (e.g. `"rhystlc"* OR "study"*`).
+ * Tokens shorter than 3 chars are skipped when longer tokens exist to keep recall focused.
+ */
+export function buildFtsOrQuery(rawInput: string): string {
+  const normalized = rawInput
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const tokens = normalized.match(/[\p{L}\p{N}]+/gu);
+  if (!tokens || tokens.length === 0) {
+    return '';
+  }
+
+  const longTokens = tokens.filter((t) => t.length >= 3);
+  const effective = longTokens.length > 0 ? longTokens : tokens;
+  return effective.map((token) => `"${token}"*`).join(' OR ');
+}

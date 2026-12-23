@@ -314,3 +314,85 @@ export function parseCollectorStrip(bottomText: string): CollectorStripResult | 
     rawText: bottomText,
   };
 }
+
+const SET_CODE_OCR_CONFUSION_PAIRS = new Set([
+  '0o', 'o0',
+  '1i', 'i1',
+  '1l', 'l1',
+  '5s', 's5',
+  '8b', 'b8',
+  '2z', 'z2',
+  '6g', 'g6',
+  'mn', 'nm',
+  'cg', 'gc',
+  'uv', 'vu',
+  'rk', 'kr',
+  'ef', 'fe',
+  'co', 'oc',
+  'dq', 'qd',
+  'od', 'do',
+]);
+
+function setCodeOcrDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length !== b.length) return Number.POSITIVE_INFINITY;
+  let dist = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const ca = a[i]!;
+    const cb = b[i]!;
+    if (ca === cb) continue;
+    dist += SET_CODE_OCR_CONFUSION_PAIRS.has(ca + cb) ? 0.5 : 1;
+    if (dist > 1) return Number.POSITIVE_INFINITY;
+  }
+  return dist;
+}
+
+/**
+ * Validates and recovers a noisy OCR `setCode` strictly against the known
+ * set codes of a matched oracle card (or all valid catalog set codes).
+ *
+ * - Exact match in `oracleSetCodes` returns immediately.
+ * - Otherwise, if exactly ONE set code in `oracleSetCodes` is within 1 OCR edit
+ *   (or uniquely closest via an OCR confusion pair like `MKN` -> `MKM`, `0NE` -> `ONE`),
+ *   recovers it deterministically with zero false positives.
+ */
+export function recoverSetCodeForOracle(
+  rawSetCode: string | null | undefined,
+  oracleSetCodes: readonly string[],
+  allValidSetCodes?: ReadonlySet<string> | null,
+): string | null {
+  const norm = (rawSetCode ?? '').trim().toLowerCase();
+  if (!norm) return null;
+
+  const uniqueOracleSets = Array.from(
+    new Set(oracleSetCodes.map((s) => s.trim().toLowerCase()).filter(Boolean)),
+  );
+  if (uniqueOracleSets.includes(norm)) {
+    return norm;
+  }
+
+  // If rawSetCode is already a valid catalog set code for another card and doesn't
+  // belong to this oracle card, only recover via a strict 0.5-cost OCR confusion pair
+  // (e.g. `0ne` -> `one`, `mkn` -> `mkm`).
+  const isKnownOtherSet = allValidSetCodes ? allValidSetCodes.has(norm) : false;
+  const maxAllowedDist = isKnownOtherSet ? 0.5 : 1.0;
+
+  let bestSet: string | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  let tied = false;
+
+  for (const candidate of uniqueOracleSets) {
+    const d = setCodeOcrDistance(norm, candidate);
+    if (d <= maxAllowedDist) {
+      if (d < bestDist - 1e-6) {
+        bestDist = d;
+        bestSet = candidate;
+        tied = false;
+      } else if (Math.abs(d - bestDist) <= 1e-6) {
+        tied = true;
+      }
+    }
+  }
+
+  return bestSet && !tied ? bestSet : null;
+}

@@ -225,6 +225,8 @@ export class CardDedupLatch {
 
   private latched: LatchedCardSnapshot | null = null;
   private removalStartedAtMs: number | null = null;
+  private swapMotionSeenAtMs: number | null = null;
+  private swapSettledSinceMs: number | null = null;
   private lastClearReason: DedupLatchClearReason | null = null;
   private lastCommittedOracleId: string | null = null;
   private lastCommittedAtMs: number | null = null;
@@ -273,6 +275,8 @@ export class CardDedupLatch {
     };
     this.latched = snapshot;
     this.removalStartedAtMs = null;
+    this.swapMotionSeenAtMs = null;
+    this.swapSettledSinceMs = null;
     this.lastCommittedOracleId = oracleId;
     this.lastCommittedAtMs = timestampMs;
     return snapshot;
@@ -330,6 +334,71 @@ export class CardDedupLatch {
   }
 
   /**
+   * Fast physical card-swap detector (~100 ms turnaround) for bulk-stack and chute scanning.
+   *
+   * Detects `LATCHED -> strong motion spike (>= 0.14) -> settled (< 0.045 for >= 90 ms)`
+   * where the settled ROI signature ALSO diverges from the latched card (`>= removalDeltaThreshold`).
+   * Clears the latch so a DIFFERENT card commits immediately, while preserving the 3.5 s
+   * same-card cooldown (`lastCommittedOracleId`) so hand tremor, shadow flickers, or lens
+   * zoom switches never rescan the same card!
+   */
+  observeSwapTransition(
+    motionDelta: number,
+    currSignature: readonly number[] | null | undefined,
+    timestampMs: number,
+  ): boolean {
+    if (!this.latched) {
+      this.swapMotionSeenAtMs = null;
+      this.swapSettledSinceMs = null;
+      return false;
+    }
+
+    if (motionDelta >= 0.14) {
+      this.swapMotionSeenAtMs = timestampMs;
+      this.swapSettledSinceMs = null;
+      return false;
+    }
+
+    if (this.swapMotionSeenAtMs !== null) {
+      // Expire stale swap motion after 1.5s
+      if (timestampMs - this.swapMotionSeenAtMs > 1500) {
+        this.swapMotionSeenAtMs = null;
+        this.swapSettledSinceMs = null;
+        return false;
+      }
+      if (motionDelta < 0.045) {
+        if (this.swapSettledSinceMs === null) {
+          this.swapSettledSinceMs = timestampMs;
+          return false;
+        }
+        if (timestampMs - this.swapSettledSinceMs >= 90) {
+          this.swapMotionSeenAtMs = null;
+          this.swapSettledSinceMs = null;
+          // Only unlock if the settled scene actually differs from the latched card;
+          // if the same card is still sitting in view, stay latched (zero rescans!).
+          const latchedSig = this.latched.lumaSignature;
+          const divergedFromLatched =
+            currSignature &&
+            currSignature.length > 0 &&
+            latchedSig.length > 0 &&
+            computeSignatureDelta(latchedSig, currSignature) >= this.removalDeltaThreshold;
+          if (divergedFromLatched) {
+            this.latched = null;
+            this.removalStartedAtMs = null;
+            this.lastClearReason = 'card_removed';
+            return true;
+          }
+          return false;
+        }
+      } else {
+        this.swapSettledSinceMs = null;
+      }
+    }
+
+    return this.updatePresence(currSignature, timestampMs);
+  }
+
+  /**
    * Evaluates ROI luma delta against the latched card's signature.
    * Returns `true` when sustained card removal/swap (`>= removalDebounceMs`) clears the latch.
    */
@@ -371,6 +440,8 @@ export class CardDedupLatch {
   clear(reason: DedupLatchClearReason): void {
     this.latched = null;
     this.removalStartedAtMs = null;
+    this.swapMotionSeenAtMs = null;
+    this.swapSettledSinceMs = null;
     this.lastClearReason = reason;
 
     if (

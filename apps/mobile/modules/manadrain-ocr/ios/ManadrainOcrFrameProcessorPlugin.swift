@@ -369,38 +369,36 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
     let collectorOnlyPass =
       pendingRefine && !wakeFromMotionSettled && !wakeFromSigDelta
 
-    // 2.5 Stage 0.5: Sub-2ms synchronous 256-bit YCbCr perceptual art-hash matcher
+    // 2.5 Stage 0.5: Sub-ms 256-bit YCbCr perceptual matcher (decoupled from `ocrInFlight`!)
     var frameArtHashDebug: ArtHashDebugInfo? = nil
     if ArtHashIndex.shared.isLoaded() && runOcr && !latchedIdle && gatesPass && !collectorOnlyPass {
-      stateLock.lock()
-      let isBusy = ocrInFlight
-      stateLock.unlock()
-
-      if !isBusy {
-        if let artMatch = ArtHashIndex.shared.computeAndMatchFromPixelBuffer(
-          pixelBuffer,
-          rotationDegrees: rotationDegrees,
-          uprightWidth: uprightWidth,
-          uprightHeight: uprightHeight
-        ) {
-          if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
-            motionWakeRetriesRemaining -= 1
-          }
-          return buildResult(
-            titleText: "",
-            bottomText: "",
-            titleConfidence: 0.0,
-            bottomConfidence: 0.0,
-            candidateLines: [],
-            stats: stats,
-            ocrSkipped: false,
-            asyncResult: false,
-            startTime: startTime,
-            artMatch: artMatch
-          )
-        } else {
-          frameArtHashDebug = ArtHashIndex.shared.getLastDebugInfo()
+      let artMatch = ArtHashIndex.shared.computeAndMatchFromPixelBuffer(
+        pixelBuffer,
+        rotationDegrees: rotationDegrees,
+        uprightWidth: uprightWidth,
+        uprightHeight: uprightHeight
+      )
+      frameArtHashDebug = ArtHashIndex.shared.getLastDebugInfo()
+      if let artMatch = artMatch {
+        stateLock.lock()
+        completedOcr = nil
+        stateLock.unlock()
+        if wakeFromMotionSettled && motionWakeRetriesRemaining > 0 {
+          motionWakeRetriesRemaining -= 1
         }
+        return buildResult(
+          titleText: "",
+          bottomText: "",
+          titleConfidence: 0.0,
+          bottomConfidence: 0.0,
+          candidateLines: [],
+          stats: stats,
+          ocrSkipped: false,
+          asyncResult: false,
+          startTime: startTime,
+          artMatch: artMatch,
+          artHashDebug: frameArtHashDebug
+        )
       }
     }
 
@@ -1685,7 +1683,7 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
       dict["asyncResult"] = true
     }
     if let match = artMatch {
-      dict["artMatch"] = [
+      var artDict: [String: Any] = [
         "artId": match.artId,
         "oracleRowId": match.oracleRowId,
         "distance": match.distance,
@@ -1696,6 +1694,13 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         "matchKind": match.matchKind,
         "printingRowId": match.printingRowId,
       ]
+      if match.sameOracleMargin >= 0 {
+        artDict["sameOracleMargin"] = match.sameOracleMargin
+      }
+      if match.printingAmbiguous {
+        artDict["printingAmbiguous"] = true
+      }
+      dict["artMatch"] = artDict
     }
     if let dbg = artHashDebug {
       var debugDict: [String: Any] = [
@@ -1707,12 +1712,14 @@ public class ManadrainOcrFrameProcessorPlugin: FrameProcessorPlugin {
         "margin": dbg.margin,
       ]
       if let r = dbg.rect {
-        debugDict["rect"] = [
+        let rectDict: [String: Double] = [
           "x": (Double(r.origin.x) * 1000.0).rounded() / 1000.0,
           "y": (Double(r.origin.y) * 1000.0).rounded() / 1000.0,
           "width": (Double(r.size.width) * 1000.0).rounded() / 1000.0,
           "height": (Double(r.size.height) * 1000.0).rounded() / 1000.0,
         ]
+        debugDict["rect"] = rectDict
+        dict["detectedCardRect"] = rectDict
       }
       dict["artHashDebug"] = debugDict
     }

@@ -149,8 +149,7 @@ export class ExpoSqliteDriver implements SqlDriver {
 
   execute(sql: string, params: readonly SqlParam[] = []): SqlRunResult {
     this.assertOpen();
-    const bindParams = params as SQLiteBindValue[];
-    const res = this.db.runSync(sql, bindParams);
+    const res = this.db.runSync(sql, params as SQLiteBindValue[]);
     return {
       changes: res.changes,
       lastInsertRowId: res.lastInsertRowId,
@@ -159,8 +158,7 @@ export class ExpoSqliteDriver implements SqlDriver {
 
   queryAll<T = Record<string, unknown>>(sql: string, params: readonly SqlParam[] = []): T[] {
     this.assertOpen();
-    const bindParams = params as SQLiteBindValue[];
-    return this.db.getAllSync<T>(sql, bindParams);
+    return this.db.getAllSync<T>(sql, params as SQLiteBindValue[]);
   }
 
   queryFirst<T = Record<string, unknown>>(
@@ -168,8 +166,7 @@ export class ExpoSqliteDriver implements SqlDriver {
     params: readonly SqlParam[] = [],
   ): T | null {
     this.assertOpen();
-    const bindParams = params as SQLiteBindValue[];
-    return this.db.getFirstSync<T>(sql, bindParams);
+    return this.db.getFirstSync<T>(sql, params as SQLiteBindValue[]);
   }
 
   transaction<T>(fn: () => T): T {

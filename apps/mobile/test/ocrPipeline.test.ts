@@ -2109,14 +2109,8 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(capturedDefaults[0]?.wakeOcrDelta).toBe(0.07);
     expect(capturedDefaults[0]?.minSharpness).toBe(10.0);
     expect(capturedDefaults[0]?.maxGlareRatio).toBe(0.45);
-    expect(capturedDefaults[0]?.titleYStart).toBe(0.02);
-    expect(capturedDefaults[0]?.titleYEnd).toBe(0.15);
-    expect(capturedDefaults[0]?.titleXStart).toBe(0.03);
-    expect(capturedDefaults[0]?.titleXEnd).toBe(0.8);
-    expect(capturedDefaults[0]?.bottomYStart).toBe(0.85);
-    expect(capturedDefaults[0]?.bottomYEnd).toBe(0.97);
-    expect(capturedDefaults[0]?.bottomXStart).toBe(0.02);
-    expect(capturedDefaults[0]?.bottomXEnd).toBe(0.65);
+    expect(capturedDefaults[0]?.titleYStart).toBeUndefined();
+    expect(capturedDefaults[0]?.cardRect).toBeUndefined();
     expect(res?.candidateLines).toEqual(['Coastal Piracy', 'Draw a card']);
     expect(res?.detectedCardRect).toEqual({ x: 0.17, y: 0.19, width: 0.65, height: 0.54 });
     expect(res?.asyncResult).toBe(true);
