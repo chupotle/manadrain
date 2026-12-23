@@ -33,9 +33,11 @@ import {
   hasCardRectChangedSignificantly,
   insetCardRect,
   isScannerCameraDevice,
+  parseLumaSignatureCsv,
   resetNativeOcrPluginCache,
   resolveSelectedCameraDevice,
   resolveSelectedRearLens,
+  serializeLumaSignatureCsv,
   sortCameraDevicesForSelection,
   type CameraDeviceLike,
   type NativeOcrFrameResult,
@@ -1827,12 +1829,15 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     };
 
     const sig = [0.4, 0.42, 0.41];
+    const sigCsv = serializeLumaSignatureCsv(sig);
+    expect(sigCsv).toBe('0.4000,0.4200,0.4100');
+
     const nativeRes = callNativeScanCardRois(
       mockPlugin as never,
       {} as never,
       {
         isLatched: true,
-        latchedSignature: sig,
+        latchedSignatureCsv: sigCsv,
         wakeOcrDelta: 0.14,
         maxMotionDelta: 0.11,
         forceWakeOcr: true,
@@ -1844,9 +1849,22 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
     expect(capturedCalls[0]?.wakeOcrDelta).toBe(0.14);
     expect(capturedCalls[0]?.maxMotionDelta).toBe(0.11);
     expect(capturedCalls[0]?.forceWakeOcr).toBe(true);
-    expect(Array.isArray(capturedCalls[0]?.latchedSignature)).toBe(true);
-    expect(capturedCalls[0]?.latchedSignature).toEqual(sig);
-    expect(capturedCalls[0]?.latchedSignature).not.toBe(sig);
+    expect(typeof capturedCalls[0]?.latchedSignatureCsv).toBe('string');
+    expect(capturedCalls[0]?.latchedSignatureCsv).toBe('0.4000,0.4200,0.4100');
+    expect(capturedCalls[0]?.latchedSignature).toBeUndefined();
+
+    // Legacy array fallback also serializes to primitive latchedSignatureCsv
+    callNativeScanCardRois(
+      mockPlugin as never,
+      {} as never,
+      {
+        isLatched: true,
+        latchedSignature: sig,
+      },
+    );
+    expect(capturedCalls).toHaveLength(2);
+    expect(capturedCalls[1]?.latchedSignatureCsv).toBe('0.4000,0.4200,0.4100');
+    expect(capturedCalls[1]?.latchedSignature).toBeUndefined();
 
     expect(coerceNativeOcrResult(null)).toBeNull();
     const coerced = coerceNativeOcrResult(
@@ -1877,6 +1895,79 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
       nativeMs: 41.3,
       timestampMs: 12345,
     });
+  });
+
+  it('round-trips luma signatures via serializeLumaSignatureCsv / parseLumaSignatureCsv and passes primitive string without touching SharedValue arrays', () => {
+    // Empty / null / undefined handling
+    expect(serializeLumaSignatureCsv(null)).toBe('');
+    expect(serializeLumaSignatureCsv(undefined)).toBe('');
+    expect(serializeLumaSignatureCsv([])).toBe('');
+    expect(parseLumaSignatureCsv(null)).toEqual([]);
+    expect(parseLumaSignatureCsv(undefined)).toEqual([]);
+    expect(parseLumaSignatureCsv('')).toEqual([]);
+    expect(parseLumaSignatureCsv('  , , ')).toEqual([]);
+
+    // Round-trip 16-element & 64-element signed z-scored signatures within 1e-4 precision
+    const zScored = Array.from({ length: 64 }, (_, i) => ((i - 32) / 17) * 1.12345);
+    const csv = serializeLumaSignatureCsv(zScored);
+    expect(typeof csv).toBe('string');
+    expect(csv.split(',')).toHaveLength(64);
+    const parsed = parseLumaSignatureCsv(csv);
+    expect(parsed).toHaveLength(64);
+    for (let i = 0; i < zScored.length; i++) {
+      expect(Math.abs(parsed[i]! - zScored[i]!)).toBeLessThanOrEqual(1e-4);
+    }
+
+    // Non-finite numbers serialize safely to 0.0000; malformed CSV tokens are skipped
+    expect(serializeLumaSignatureCsv([1.25, Number.NaN, Number.POSITIVE_INFINITY, -0.5])).toBe(
+      '1.2500,0.0000,0.0000,-0.5000',
+    );
+    expect(parseLumaSignatureCsv(' 0.2500 , bad , , -1.5000 , NaN , Infinity ')).toEqual([
+      0.25, -1.5,
+    ]);
+
+    // callNativeScanCardRois passes latchedSignatureCsv directly without touching latchedSignature array
+    const capturedCalls: Array<Record<string, unknown>> = [];
+    const mockPlugin = {
+      call: (_frame: unknown, options?: Record<string, unknown>) => {
+        if (options) capturedCalls.push(options);
+        return {
+          titleText: '',
+          bottomText: '',
+          titleConfidence: 0,
+          bottomConfidence: 0,
+          meanLuma: 120,
+          sharpness: 40,
+          glareRatio: 0,
+          lumaSignature: [],
+          ocrSkipped: true,
+          nativeMs: 0.4,
+        };
+      },
+    };
+
+    const throwingArrayProxy = new Proxy([] as number[], {
+      get() {
+        throw new Error('Worklet must never read SharedValue array when latchedSignatureCsv is set');
+      },
+    });
+
+    callNativeScanCardRois(mockPlugin as never, {} as never, {
+      isLatched: true,
+      latchedSignatureCsv: csv,
+      latchedSignature: throwingArrayProxy,
+    });
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0]?.latchedSignatureCsv).toBe(csv);
+    expect(capturedCalls[0]?.latchedSignature).toBeUndefined();
+
+    // Empty CSV omits latchedSignatureCsv cleanly (unlatched state)
+    callNativeScanCardRois(mockPlugin as never, {} as never, {
+      isLatched: false,
+      latchedSignatureCsv: '',
+    });
+    expect(capturedCalls).toHaveLength(2);
+    expect(capturedCalls[1]?.latchedSignatureCsv).toBeUndefined();
   });
 
   it('idempotently injects ML Kit dependency and Kotlin package registration via withManadrainOcr.js', () => {

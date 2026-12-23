@@ -150,7 +150,7 @@ export function ScannerHUD({
     : focusLocked
       ? 'FOCUS LOCKED · DOUBLE-TAP TO UNLOCK'
       : isLatched
-        ? 'CARD LATCHED · TAP TO RESCAN'
+        ? 'SCANNED · SWAP OR TAP'
         : null;
 
   const buckets = groupScanItemsByBucket(machine);
