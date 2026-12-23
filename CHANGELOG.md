@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/chupotle/manadrain/compare/v0.4.0...v0.5.0) (2026-12-23)
+
+
+### Features
+
+* background-agnostic card edge bounds + full-card 256-bit YCbCr perceptual hash ([#29](https://github.com/chupotle/manadrain/issues/29)) ([d64ac63](https://github.com/chupotle/manadrain/commit/d64ac6336561356ff7f3acfc7037e96fddfccc15))
+* **mobile:** Material Design 3 theme system, Dark/Light/System/Material You modes, and UI overhaul ([#26](https://github.com/chupotle/manadrain/issues/26)) ([455eb23](https://github.com/chupotle/manadrain/commit/455eb231727e94c541c309684ff96d3c6d88c30b))
+
 ## [0.4.0](https://github.com/chupotle/manadrain/compare/v0.3.0...v0.4.0) (2026-12-23)
 
 
