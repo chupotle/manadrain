@@ -93,6 +93,7 @@ export class CatalogQueries {
   private cachedCatalogKey: string | null = null;
   private trigramIndex: InMemoryTrigramIndex | null = null;
   private validSetCodes: Set<string> | null = null;
+  private hasCardAliasesTable: boolean | null = null;
 
   constructor(dbManager: DatabaseManager, userRepo?: UserRepository) {
     this.dbManager = dbManager;
@@ -105,13 +106,43 @@ export class CatalogQueries {
       this.cachedCatalogKey = activeKey;
       this.trigramIndex = null;
       this.validSetCodes = null;
+      this.hasCardAliasesTable = null;
     }
   }
 
   /**
-   * Instant `<16 ms` typeahead search across `oracle_cards_fts` joined directly
-   * to `oracle_price_summary` (1 row per oracle card — zero printing fanout).
-   * Ordered exact prefix (`name_norm LIKE ?`) -> `edhrec_rank ASC NULLS LAST`.
+   * Returns `true` if the attached catalog includes the `card_aliases` & `card_aliases_fts`
+   * tables (false gracefully on older pre-alias catalog snapshots).
+   */
+  hasCardAliases(): boolean {
+    if (!this.dbManager.hasCatalog()) {
+      return false;
+    }
+    this.ensureCacheFresh();
+    if (this.hasCardAliasesTable !== null) {
+      return this.hasCardAliasesTable;
+    }
+    const found = this.dbManager.withCatalogRead((driver) => {
+      try {
+        const row = driver.queryFirst<{ ok: number }>(
+          `SELECT 1 AS ok
+           FROM ${CATALOG_ALIAS}.sqlite_master
+           WHERE type = 'table' AND name = 'card_aliases'
+           LIMIT 1`,
+        );
+        return row?.ok === 1;
+      } catch {
+        return false;
+      }
+    });
+    this.hasCardAliasesTable = found;
+    return found;
+  }
+
+  /**
+   * Instant `<16 ms` typeahead search across `oracle_cards_fts` (plus `card_aliases_fts`
+   * when present) joined directly to `oracle_price_summary` (1 row per oracle card — zero
+   * printing fanout). Ordered exact prefix (`name_norm LIKE ?`) -> `edhrec_rank ASC NULLS LAST`.
    */
   searchCardsTypeahead(
     query: string,
@@ -127,8 +158,10 @@ export class CatalogQueries {
       return [];
     }
 
-    const normPrefix = `${normalizeCardName(query)}%`;
+    const normQuery = normalizeCardName(query);
+    const normPrefix = `${normQuery}%`;
     const fallbackCurrency = defaultCurrencyForProvider(provider);
+    const includeAliases = this.hasCardAliases();
 
     return this.dbManager.withCatalogRead((driver) => {
       const rows = driver.queryAll<TypeaheadRow>(
@@ -159,8 +192,8 @@ export class CatalogQueries {
         [ftsQuery, provider, normPrefix, limit],
       );
 
-      return rows.map((row) => ({
-        card: mapOracleCard(row),
+      const mapTypeaheadRow = (row: TypeaheadRow, aliasNames?: string[]): CardSearchResult => ({
+        card: aliasNames && aliasNames.length > 0 ? { ...mapOracleCard(row), aliasNames } : mapOracleCard(row),
         canonicalSetCode: row.canonical_set_code,
         canonicalCollectorNumber: row.canonical_collector_number,
         canonicalImageSmall: row.canonical_image_small,
@@ -168,7 +201,101 @@ export class CatalogQueries {
         priceCurrency: (row.price_currency as Currency | null) ?? fallbackCurrency,
         minCents: row.price_min_cents,
         canonicalCents: row.price_canonical_cents,
-      }));
+      });
+
+      const primaryResults = rows.map((row) => mapTypeaheadRow(row));
+      if (!includeAliases) {
+        return primaryResults;
+      }
+
+      try {
+        interface AliasTypeaheadRow extends TypeaheadRow {
+          matched_alias_name: string;
+          matched_alias_norm: string;
+        }
+        const aliasRows = driver.queryAll<AliasTypeaheadRow>(
+          `SELECT
+             o.id, o.oracle_id, o.canonical_scryfall_id, o.name, o.front_name,
+             o.name_norm, o.layout, o.edhrec_slug, o.edhrec_rank,
+             o.global_num_decks, o.global_potential_decks, o.global_playrate_pct,
+             o.salt, o.color_identity, o.type_line, o.mana_cost,
+             o.is_legal_commander, o.pair_role,
+             p.set_code AS canonical_set_code,
+             p.collector_number AS canonical_collector_number,
+             p.image_small AS canonical_image_small,
+             p.finishes_mask AS canonical_finishes_mask,
+             ops.currency AS price_currency,
+             ops.min_cents AS price_min_cents,
+             ops.canonical_cents AS price_canonical_cents,
+             ca.alias_name AS matched_alias_name,
+             ca.alias_norm AS matched_alias_norm
+           FROM ${CATALOG_ALIAS}.card_aliases_fts(?) f
+           JOIN ${CATALOG_ALIAS}.card_aliases ca ON ca.id = f.rowid
+           JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = ca.oracle_id
+           LEFT JOIN ${CATALOG_ALIAS}.printings p ON p.scryfall_id = ca.scryfall_id
+           LEFT JOIN ${CATALOG_ALIAS}.oracle_price_summary ops
+             ON ops.oracle_id = o.oracle_id AND ops.provider = ?
+           ORDER BY
+             CASE WHEN ca.alias_norm LIKE ? THEN 0 ELSE 1 END ASC,
+             CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+             o.edhrec_rank ASC,
+             o.name ASC
+           LIMIT ?`,
+          [ftsQuery, provider, normPrefix, limit],
+        );
+
+        if (aliasRows.length === 0) {
+          return primaryResults;
+        }
+
+        const seenOracles = new Map<
+          string,
+          { result: CardSearchResult; isPrefix: boolean; isCanonical: boolean }
+        >();
+        for (const res of primaryResults) {
+          seenOracles.set(res.card.oracleId, {
+            result: res,
+            isPrefix: normQuery.length > 0 && res.card.nameNorm.startsWith(normQuery),
+            isCanonical: true,
+          });
+        }
+
+        for (const row of aliasRows) {
+          const existing = seenOracles.get(row.oracle_id);
+          const isAliasPrefix = normQuery.length > 0 && row.matched_alias_norm.startsWith(normQuery);
+          if (existing) {
+            const aliases = new Set(existing.result.card.aliasNames ?? []);
+            aliases.add(row.matched_alias_name);
+            existing.result.card = {
+              ...existing.result.card,
+              aliasNames: Array.from(aliases),
+            };
+            if (isAliasPrefix) {
+              existing.isPrefix = true;
+            }
+          } else {
+            seenOracles.set(row.oracle_id, {
+              result: mapTypeaheadRow(row, [row.matched_alias_name]),
+              isPrefix: isAliasPrefix,
+              isCanonical: false,
+            });
+          }
+        }
+
+        const merged = Array.from(seenOracles.values());
+        merged.sort((a, b) => {
+          if (a.isPrefix !== b.isPrefix) return a.isPrefix ? -1 : 1;
+          if (a.isCanonical !== b.isCanonical) return a.isCanonical ? -1 : 1;
+          const rankA = a.result.card.edhrecRank ?? Number.POSITIVE_INFINITY;
+          const rankB = b.result.card.edhrecRank ?? Number.POSITIVE_INFINITY;
+          if (rankA !== rankB) return rankA - rankB;
+          return a.result.card.name.localeCompare(b.result.card.name);
+        });
+
+        return merged.slice(0, limit).map((entry) => entry.result);
+      } catch {
+        return primaryResults;
+      }
     });
   }
 
@@ -291,6 +418,131 @@ export class CatalogQueries {
   }
 
   /**
+   * Resolves exact normalized alternate / Universes Beyond flavor names
+   * (e.g. `"galactic menagerie"` -> `Mutavault`). Gracefully returns `[]` on
+   * legacy catalog snapshots without `card_aliases`.
+   */
+  findByAliasNorm(aliasNorm: string): OracleCard[] {
+    const normalized = normalizeCardName(aliasNorm);
+    if (!this.dbManager.hasCatalog() || !normalized || !this.hasCardAliases()) {
+      return [];
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        interface JoinedAliasRow extends OracleCardRow {
+          alias_name: string;
+        }
+        const rows = driver.queryAll<JoinedAliasRow>(
+          `SELECT ${ORACLE_CARD_COLS}, ca.alias_name
+           FROM ${CATALOG_ALIAS}.card_aliases ca
+           JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = ca.oracle_id
+           WHERE ca.alias_norm = ?
+           ORDER BY
+             CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+             o.edhrec_rank ASC
+           LIMIT 15`,
+          [normalized],
+        );
+        return this.groupAliasRowsToOracleCards(rows);
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /**
+   * Returns FTS5 candidate `OracleCard` records whose alternate / flavor names
+   * match `rawTitle` (attaching matched `aliasNames` for `rankTitleCandidates`).
+   * Gracefully returns `[]` on legacy catalog snapshots without `card_aliases_fts`.
+   */
+  findOracleCandidatesByAliasFts(rawTitle: string, limit = 15): OracleCard[] {
+    if (!this.dbManager.hasCatalog() || !this.hasCardAliases()) {
+      return [];
+    }
+    const ftsQuery = buildFtsPrefixQuery(rawTitle);
+    if (!ftsQuery) {
+      return [];
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        interface JoinedAliasRow extends OracleCardRow {
+          alias_name: string;
+        }
+        const runFts = (queryExpr: string): JoinedAliasRow[] =>
+          driver.queryAll<JoinedAliasRow>(
+            `SELECT ${ORACLE_CARD_COLS}, ca.alias_name
+             FROM ${CATALOG_ALIAS}.card_aliases_fts(?) f
+             JOIN ${CATALOG_ALIAS}.card_aliases ca ON ca.id = f.rowid
+             JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = ca.oracle_id
+             ORDER BY
+               f.rank ASC,
+               CASE WHEN o.edhrec_rank IS NULL THEN 1 ELSE 0 END ASC,
+               o.edhrec_rank ASC
+             LIMIT ?`,
+            [queryExpr, limit * 2],
+          );
+
+        let rows = runFts(ftsQuery);
+        if (rows.length === 0) {
+          const orQuery = buildFtsOrQuery(rawTitle);
+          if (orQuery && orQuery !== ftsQuery) {
+            rows = runFts(orQuery);
+          }
+        }
+        return this.groupAliasRowsToOracleCards(rows).slice(0, limit);
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /**
+   * Returns the specific `scryfall_id` printings for `oracleId` that carry the
+   * matched alternate / flavor name (so scanning `"Galactic Menagerie"` narrows
+   * printing selection to Star Trek `TRC` printings of `Mutavault`).
+   */
+  findPrintingScryfallIdsByAlias(oracleId: string, aliasNameOrNorm: string): string[] {
+    const aliasNorm = normalizeCardName(aliasNameOrNorm);
+    if (!this.dbManager.hasCatalog() || !oracleId || !aliasNorm || !this.hasCardAliases()) {
+      return [];
+    }
+    return this.dbManager.withCatalogRead((driver) => {
+      try {
+        const rows = driver.queryAll<{ scryfall_id: string }>(
+          `SELECT DISTINCT scryfall_id
+           FROM ${CATALOG_ALIAS}.card_aliases
+           WHERE oracle_id = ? AND alias_norm = ?`,
+          [oracleId, aliasNorm],
+        );
+        return rows.map((r) => r.scryfall_id);
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  private groupAliasRowsToOracleCards(
+    rows: ReadonlyArray<OracleCardRow & { alias_name: string }>,
+  ): OracleCard[] {
+    const byOracle = new Map<string, { card: OracleCard; aliases: Set<string> }>();
+    for (const row of rows) {
+      const existing = byOracle.get(row.oracle_id);
+      if (!existing) {
+        byOracle.set(row.oracle_id, {
+          card: mapOracleCard(row),
+          aliases: new Set([row.alias_name]),
+        });
+      } else {
+        existing.aliases.add(row.alias_name);
+      }
+    }
+    return Array.from(byOracle.values()).map(({ card, aliases }) => ({
+      ...card,
+      aliasNames: Array.from(aliases),
+    }));
+  }
+
+  /**
    * Returns top FTS5 oracle card candidates for OCR fuzzy ranking (used by M2 scanner).
    * Orders by `bm25()` relevance first (preventing popular cards from crowding out obscure
    * exact matches at `LIMIT 15`), then `edhrec_rank ASC NULLS LAST`.
@@ -351,17 +603,18 @@ export class CatalogQueries {
 
   /**
    * Sub-millisecond typo-tolerant recall using a lazily-hydrated in-memory
-   * character trigram index (~1.5 MB RAM). Recovers titles even when the first
-   * letter of every word is corrupted (where FTS5 prefix queries return 0 rows).
+   * character trigram index (~1.5 MB RAM). Recovers titles (and alt/flavor names)
+   * even when the first letter of every word is corrupted (where FTS5 prefix queries return 0 rows).
    */
   findOracleCandidatesByTrigram(rawTitle: string, limit = 15): OracleCard[] {
     if (!this.dbManager.hasCatalog() || !rawTitle.trim()) {
       return [];
     }
     this.ensureCacheFresh();
+    const includeAliases = this.hasCardAliases();
     if (!this.trigramIndex) {
-      const rows = this.dbManager.withCatalogRead((driver) =>
-        driver.queryAll<{
+      const { oracleRows, aliasRows } = this.dbManager.withCatalogRead((driver) => {
+        const oracles = driver.queryAll<{
           oracle_id: string;
           name_norm: string;
           front_name: string;
@@ -369,14 +622,42 @@ export class CatalogQueries {
         }>(
           `SELECT oracle_id, name_norm, front_name, edhrec_rank
            FROM ${CATALOG_ALIAS}.oracle_cards`,
-        ),
-      );
+        );
+        let aliases: Array<{
+          oracle_id: string;
+          alias_norm: string;
+          edhrec_rank: number | null;
+        }> = [];
+        if (includeAliases) {
+          try {
+            aliases = driver.queryAll<{
+              oracle_id: string;
+              alias_norm: string;
+              edhrec_rank: number | null;
+            }>(
+              `SELECT DISTINCT ca.oracle_id, ca.alias_norm, o.edhrec_rank
+               FROM ${CATALOG_ALIAS}.card_aliases ca
+               JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = ca.oracle_id`,
+            );
+          } catch {
+            aliases = [];
+          }
+        }
+        return { oracleRows: oracles, aliasRows: aliases };
+      });
       const idx = new InMemoryTrigramIndex();
-      for (const row of rows) {
+      for (const row of oracleRows) {
         idx.add({
           oracleId: row.oracle_id,
           nameNorm: row.name_norm,
           frontNameNorm: row.front_name,
+          edhrecRank: row.edhrec_rank,
+        });
+      }
+      for (const row of aliasRows) {
+        idx.add({
+          oracleId: row.oracle_id,
+          nameNorm: row.alias_norm,
           edhrecRank: row.edhrec_rank,
         });
       }
@@ -387,8 +668,36 @@ export class CatalogQueries {
     if (hits.length === 0) {
       return [];
     }
-    const cards = this.findOraclesByIds(hits.map((h) => h.oracleId));
-    const byId = new Map(cards.map((c) => [c.oracleId, c]));
+    const oracleIds = hits.map((h) => h.oracleId);
+    const cards = this.findOraclesByIds(oracleIds);
+    const aliasesByOracle = new Map<string, string[]>();
+    if (includeAliases && oracleIds.length > 0) {
+      this.dbManager.withCatalogRead((driver) => {
+        try {
+          const unique = Array.from(new Set(oracleIds));
+          const placeholders = unique.map(() => '?').join(', ');
+          const rows = driver.queryAll<{ oracle_id: string; alias_name: string }>(
+            `SELECT DISTINCT oracle_id, alias_name
+             FROM ${CATALOG_ALIAS}.card_aliases
+             WHERE oracle_id IN (${placeholders})`,
+            unique,
+          );
+          for (const row of rows) {
+            const list = aliasesByOracle.get(row.oracle_id);
+            if (list) list.push(row.alias_name);
+            else aliasesByOracle.set(row.oracle_id, [row.alias_name]);
+          }
+        } catch {
+          // Graceful degradation if card_aliases unavailable
+        }
+      });
+    }
+    const byId = new Map(
+      cards.map((c) => {
+        const aliases = aliasesByOracle.get(c.oracleId);
+        return [c.oracleId, aliases && aliases.length > 0 ? { ...c, aliasNames: aliases } : c];
+      }),
+    );
     const ordered: OracleCard[] = [];
     for (const hit of hits) {
       const c = byId.get(hit.oracleId);
@@ -782,8 +1091,9 @@ export class CatalogQueries {
 
       findByName: (nameNorm: string): ResolvedCardRecord | null => {
         if (!this.dbManager.hasCatalog()) return null;
+        const includeAliases = this.hasCardAliases();
         return this.dbManager.withCatalogRead((driver) => {
-          const row = driver.queryFirst<ResolvedLookupRow>(
+          let row = driver.queryFirst<ResolvedLookupRow>(
             `SELECT p.scryfall_id, p.oracle_id, o.name, p.set_code, p.collector_number, p.finishes_mask
              FROM ${CATALOG_ALIAS}.oracle_cards o
              JOIN ${CATALOG_ALIAS}.printings p ON p.scryfall_id = o.canonical_scryfall_id
@@ -791,6 +1101,22 @@ export class CatalogQueries {
              LIMIT 1`,
             [nameNorm],
           );
+          if (!row && includeAliases) {
+            try {
+              row = driver.queryFirst<ResolvedLookupRow>(
+                `SELECT p.scryfall_id, p.oracle_id, o.name, p.set_code, p.collector_number, p.finishes_mask
+                 FROM ${CATALOG_ALIAS}.card_aliases ca
+                 JOIN ${CATALOG_ALIAS}.oracle_cards o ON o.oracle_id = ca.oracle_id
+                 JOIN ${CATALOG_ALIAS}.printings p ON p.scryfall_id = ca.scryfall_id
+                 WHERE ca.alias_norm = ?
+                 ORDER BY p.released_at DESC
+                 LIMIT 1`,
+                [nameNorm],
+              );
+            } catch {
+              row = null;
+            }
+          }
           if (!row) return null;
           return {
             scryfallId: row.scryfall_id,

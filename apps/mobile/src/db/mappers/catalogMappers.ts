@@ -63,6 +63,7 @@ export interface PrintingRow {
   image_small: string | null;
   image_normal: string | null;
   art_id?: number | null;
+  flavor_name?: string | null;
 }
 
 export interface PriceRow {
@@ -153,6 +154,7 @@ export function mapPrinting(row: PrintingRow): Printing {
     imageSmall: row.image_small,
     imageNormal: row.image_normal,
     ...(row.art_id !== undefined ? { artId: row.art_id } : {}),
+    ...(row.flavor_name !== undefined ? { flavorName: row.flavor_name } : {}),
   };
 }
 

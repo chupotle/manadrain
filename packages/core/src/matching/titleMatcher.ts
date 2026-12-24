@@ -272,6 +272,7 @@ export function rankTitleCandidates(
 
     let score = 0;
     let matchKind: OcrMatchCandidate['matchKind'] = 'fuzzy';
+    let matchedAlias: string | undefined;
 
     if (
       normQuery === dbNorm ||
@@ -300,6 +301,36 @@ export function rankTitleCandidates(
       ) {
         matchKind = 'prefix';
       }
+
+      if (card.aliasNames && card.aliasNames.length > 0) {
+        for (const alias of card.aliasNames) {
+          const aliasNorm = normalizeTitleForMatch(alias);
+          if (!aliasNorm) continue;
+
+          if (normQuery === aliasNorm) {
+            score = 1;
+            matchKind = 'exact';
+            matchedAlias = alias;
+            break;
+          }
+
+          const aliasScore = computeTitleSimilarity(normQuery, aliasNorm);
+          if (aliasScore > score + 1e-6) {
+            score = aliasScore;
+            matchedAlias = alias;
+            matchKind =
+              normQuery.length >= 3 && aliasNorm.startsWith(normQuery) ? 'prefix' : 'fuzzy';
+          } else if (
+            Math.abs(aliasScore - score) <= 1e-6 &&
+            matchKind === 'fuzzy' &&
+            normQuery.length >= 3 &&
+            aliasNorm.startsWith(normQuery)
+          ) {
+            matchKind = 'prefix';
+            matchedAlias = alias;
+          }
+        }
+      }
     }
 
     if (score >= minScore) {
@@ -312,6 +343,7 @@ export function rankTitleCandidates(
         edhrecRank: card.edhrecRank,
         score,
         matchKind,
+        ...(matchedAlias ? { matchedAlias } : {}),
       });
     }
   }

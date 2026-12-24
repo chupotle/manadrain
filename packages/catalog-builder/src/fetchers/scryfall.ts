@@ -81,6 +81,7 @@ export interface RawScryfallImageUris {
 
 export interface RawScryfallCardFace {
   name?: string;
+  flavor_name?: string;
   mana_cost?: string;
   type_line?: string;
   oracle_text?: string;
@@ -103,6 +104,7 @@ export interface RawScryfallCard {
   oracle_id?: string;
   illustration_id?: string;
   name: string;
+  flavor_name?: string;
   lang?: string;
   released_at?: string;
   layout?: string;
@@ -151,6 +153,10 @@ export interface ParsedScryfallCard {
   name: string;
   frontName: string;
   nameNorm: string;
+  /** Alternate printed flavor name (e.g. Godzilla / Universes Beyond reskin title). */
+  flavorName?: string | null;
+  /** Deduplicated alternate printed names (card-level + DFC face-level) to index in `card_aliases`. */
+  aliasNames?: string[];
   layout: string;
   lang: string;
   isDigital: boolean;
@@ -304,6 +310,35 @@ export function parseScryfallCard(
   const deriveSlug = options?.deriveSlug ?? deriveEdhrecSlug;
   const frontName = extractFrontName(raw.name, raw.card_faces);
   const nameNorm = normalizeCardName(raw.name);
+  const frontNameNorm = normalizeCardName(frontName);
+
+  const rawTopFlavor = raw.flavor_name?.trim() || null;
+  const faceFlavorNames = (raw.card_faces ?? [])
+    .map((face) => face.flavor_name?.trim() || '')
+    .filter((fn) => fn.length > 0);
+  const flavorName =
+    rawTopFlavor ?? (faceFlavorNames.length > 0 ? faceFlavorNames.join(' // ') : null);
+
+  const aliasNames: string[] = [];
+  const seenAliasNorms = new Set<string>([nameNorm, frontNameNorm].filter(Boolean));
+  const addAlias = (candidate: string | null | undefined) => {
+    const trimmed = candidate?.trim();
+    if (!trimmed) return;
+    const norm = normalizeCardName(trimmed);
+    if (!norm || seenAliasNorms.has(norm)) return;
+    seenAliasNorms.add(norm);
+    aliasNames.push(trimmed);
+  };
+  addAlias(rawTopFlavor);
+  for (const faceFlavor of faceFlavorNames) {
+    addAlias(faceFlavor);
+  }
+  if (rawTopFlavor && rawTopFlavor.includes(' // ')) {
+    for (const part of rawTopFlavor.split(' // ')) {
+      addAlias(part);
+    }
+  }
+
   const { imageSmall, imageNormal, artCropUrl } = extractFrontAwareImageUris(raw);
   const illustrationId = raw.illustration_id ?? raw.card_faces?.[0]?.illustration_id ?? null;
 
@@ -341,6 +376,8 @@ export function parseScryfallCard(
     name: raw.name,
     frontName,
     nameNorm,
+    flavorName,
+    aliasNames,
     layout,
     lang: (raw.lang ?? 'en').toLowerCase(),
     isDigital: Boolean(raw.digital),

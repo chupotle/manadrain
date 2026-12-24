@@ -94,6 +94,9 @@ export interface OcrPipelineDeps {
     Partial<
       Pick<
         CatalogQueries,
+        | 'findByAliasNorm'
+        | 'findOracleCandidatesByAliasFts'
+        | 'findPrintingScryfallIdsByAlias'
         | 'getPrintingPricesForOracle'
         | 'getPrintingsByArtId'
         | 'getPrintingByRowId'
@@ -150,6 +153,13 @@ export type OcrFrameOutcomeStatus =
   | 'deduped'
   | 'matched';
 
+export interface ArtMatchMeta {
+  matchKind: 'art_crop' | 'full_card';
+  distance: number;
+  margin: number;
+  tier: 'A' | 'B';
+}
+
 export interface OcrFrameOutcome {
   status: OcrFrameOutcomeStatus;
   gate: FrameGateResult;
@@ -171,6 +181,8 @@ export interface OcrFrameOutcome {
   hashDurationMs?: number;
   /** Lightweight Art-Hash diagnostic telemetry when Stage 0.5 fell back to OCR. */
   artHashDebug?: NativeArtHashDebug | null;
+  /** Stage 0.5 perceptual match metadata when a frame matched via `art_hash`. */
+  artMatchMeta?: ArtMatchMeta | null;
   /** True when a canonical_fallback or shared-art scan was refined in place via a collector strip read. */
   refined?: boolean;
   /** Optional error message when a Live Scryfall lookup fails or is rate-limited. */

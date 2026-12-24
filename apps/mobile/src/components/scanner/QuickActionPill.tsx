@@ -37,6 +37,8 @@ export interface QuickActionPillProps {
   onAfterFinishCycle?: (updatedItem: ScanStateItem | null) => void;
   /** Called after Printing changes so camera can trigger border flash. */
   onAfterPrintingChange?: (updatedItem: ScanStateItem | null) => void;
+  /** Called after Decrement (`-`) removes or reduces the focused card quantity. */
+  onAfterDecrement?: (previousItem: ScanStateItem, removed: boolean) => void;
   /** When true (e.g. Strict Mode ambiguity), automatically opens the inline printing switcher. */
   forceOpenPrintingPicker?: boolean;
   onClosePrintingPicker?: () => void;
@@ -49,6 +51,7 @@ const LANGUAGES = ['en', 'jp', 'de', 'fr', 'es', 'it', 'pt', 'ko', 'ru'] as cons
 export function QuickActionPill({
   onAfterFinishCycle,
   onAfterPrintingChange,
+  onAfterDecrement,
   forceOpenPrintingPicker = false,
   onClosePrintingPicker,
   bottomOffset = 14,
@@ -114,6 +117,12 @@ export function QuickActionPill({
     onAfterFinishCycle?.(updated);
   };
 
+  const handleDecrement = () => {
+    const removed = focusedItem.quantity <= 1;
+    decrementQuantity(focusedItem.key, 1);
+    onAfterDecrement?.(focusedItem, removed);
+  };
+
   const handleSelectPrinting = (scryfallId: string, language?: string) => {
     const updated = changePrinting(
       scryfallId,
@@ -171,7 +180,7 @@ export function QuickActionPill({
 
           {/* 2. Decrement (-) */}
           <Pressable
-            onPress={() => decrementQuantity(focusedItem.key, 1)}
+            onPress={handleDecrement}
             style={({ pressed }) => [styles.qtyBtn, pressed && styles.btnPressed]}
             accessibilityLabel="Decrease quantity"
           >

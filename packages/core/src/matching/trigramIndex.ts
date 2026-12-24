@@ -142,22 +142,26 @@ export class InMemoryTrigramIndex {
     const minHits = Math.max(1, Math.floor(queryTrigrams.length * minOverlapRatio));
     const qLen = norm.length;
     const qTriCount = queryTrigrams.length;
-    const scored: TrigramHit[] = [];
+    const bestByOracle = new Map<string, TrigramHit>();
 
     for (const [cardIdx, overlap] of hitCounts) {
       if (overlap < minHits) continue;
       const meta = this.cards[cardIdx]!;
       const dice = (2 * overlap) / (qTriCount + meta.trigramCount);
       const lenRatio = Math.min(qLen, meta.primaryNorm.length) / Math.max(qLen, meta.primaryNorm.length);
-      const score = dice * 0.8 + lenRatio * 0.2;
-      scored.push({
-        oracleId: meta.oracleId,
-        score: Math.round(score * 10000) / 10000,
-        overlapCount: overlap,
-        edhrecRank: meta.edhrecRank,
-      });
+      const score = Math.round((dice * 0.8 + lenRatio * 0.2) * 10000) / 10000;
+      const prev = bestByOracle.get(meta.oracleId);
+      if (!prev || score > prev.score || (score === prev.score && overlap > prev.overlapCount)) {
+        bestByOracle.set(meta.oracleId, {
+          oracleId: meta.oracleId,
+          score,
+          overlapCount: overlap,
+          edhrecRank: meta.edhrecRank,
+        });
+      }
     }
 
+    const scored = Array.from(bestByOracle.values());
     scored.sort((a, b) => {
       if (Math.abs(b.score - a.score) > 1e-6) return b.score - a.score;
       const rA = a.edhrecRank ?? Number.POSITIVE_INFINITY;

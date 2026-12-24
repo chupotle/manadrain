@@ -86,6 +86,8 @@ export function verifySnapshot(
 
   try {
     // 1. Core SQLite & FTS5 integrity verification statements
+    let sawFtsCheck = false;
+    let ftsFailed = false;
     for (const stmt of CATALOG_VERIFY_STATEMENTS) {
       if (stmt.startsWith('PRAGMA integrity_check')) {
         const rows = db.prepare(stmt).all() as Array<{ integrity_check: string }>;
@@ -100,17 +102,18 @@ export function verifySnapshot(
           errors.push(`PRAGMA foreign_key_check found ${violations.length} violation(s)`);
         }
       } else if (stmt.includes("'integrity-check'")) {
+        sawFtsCheck = true;
         try {
           db.exec(stmt);
-          checks.ftsIntegrityCheck = true;
         } catch (err) {
-          checks.ftsIntegrityCheck = false;
+          ftsFailed = true;
           errors.push(`FTS5 integrity-check failed: ${(err as Error).message}`);
         }
       } else {
         db.exec(stmt);
       }
     }
+    checks.ftsIntegrityCheck = sawFtsCheck && !ftsFailed;
 
     // 2. Quick check (same check executed on mobile before versioned swap)
     const quickRows = db.prepare(CATALOG_QUICK_CHECK_SQL).all() as Array<{ quick_check: string }>;

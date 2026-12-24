@@ -87,6 +87,8 @@ export interface OracleCard {
   manaCost: string | null;
   isLegalCommander: boolean;
   pairRole: PairRole;
+  /** Optional alternate / Universes Beyond flavor names attached for OCR/search scoring. */
+  aliasNames?: string[];
 }
 
 export interface Printing {
@@ -117,6 +119,8 @@ export interface Printing {
   imageNormal: string | null;
   /** Dense sequential art-hash ID (`art_hashes.art_id`), or null if unindexed. */
   artId?: number | null;
+  /** Alternate printed flavor name (e.g. Universes Beyond / Godzilla reskin title). */
+  flavorName?: string | null;
 }
 
 export interface CardPrice {
@@ -470,6 +474,8 @@ export interface OcrMatchCandidate {
   /** Similarity score on 0.0 - 1.0 scale. */
   score: number;
   matchKind: 'exact' | 'prefix' | 'fuzzy';
+  /** When the winning match came from an alt/flavor name alias (e.g. Universes Beyond reskin). */
+  matchedAlias?: string | null;
 }
 
 export interface ResolvedScanMatch {
@@ -583,6 +589,7 @@ export interface CatalogManifest {
     edhrecCommanders: number;
     artHashes?: number;
     fullCardHashes?: number;
+    cardAliases?: number;
   };
   sources: {
     scryfallUpdatedAt: string | null;

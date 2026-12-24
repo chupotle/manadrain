@@ -934,4 +934,132 @@ describe('DatabaseManager auto-loads native art-hash index on attach and hot-swa
 
     manager.close();
   });
+
+  it('defers art_crop match to Stage 1 OCR when an art_id is shared across multiple distinct oracle_ids', () => {
+    const darkConfidant: OracleCard = {
+      id: 101,
+      oracleId: 'orc-dark-confidant',
+      canonicalScryfallId: 'sf-bob-rav',
+      name: 'Dark Confidant',
+      frontName: 'Dark Confidant',
+      nameNorm: 'dark confidant',
+      layout: 'normal',
+      edhrecSlug: 'dark-confidant',
+      edhrecRank: 450,
+      globalNumDecks: null,
+      globalPotentialDecks: null,
+      globalPlayratePct: null,
+      salt: null,
+      colorIdentity: 'B',
+      typeLine: 'Creature — Human Wizard',
+      manaCost: '{1}{B}',
+      isLegalCommander: false,
+      pairRole: 'none',
+    };
+    const nefariousFront: OracleCard = {
+      ...darkConfidant,
+      id: 102,
+      oracleId: 'orc-nefarious-fj25',
+      canonicalScryfallId: 'sf-nefarious-fj25',
+      name: 'Nefarious',
+      frontName: 'Nefarious',
+      nameNorm: 'nefarious',
+      edhrecSlug: 'nefarious',
+      edhrecRank: null,
+    };
+    const bobPrinting: Printing = {
+      scryfallId: 'sf-bob-rav',
+      oracleId: 'orc-dark-confidant',
+      setCode: 'rav',
+      setName: 'Ravnica',
+      collectorNumber: '81',
+      collectorNorm: '81',
+      releasedAt: '2005-10-07',
+      rarity: 'rare',
+      finishesMask: FINISH_MASK_NONFOIL | FINISH_MASK_FOIL,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+      tcgplayerId: null,
+      tcgplayerEtchedId: null,
+      cardmarketId: null,
+      imageSmall: null,
+      imageNormal: null,
+      artId: 9001,
+    };
+    const nefariousPrinting: Printing = {
+      ...bobPrinting,
+      scryfallId: 'sf-nefarious-fj25',
+      oracleId: 'orc-nefarious-fj25',
+      setCode: 'fj25',
+      setName: 'Foundations Jumpstart Front Cards',
+      collectorNumber: '12',
+      collectorNorm: '12',
+      releasedAt: '2024-11-15', // Newer than RAV, so artMatches[0] would be Nefarious!
+    };
+
+    const scanned: Array<{ scryfallId: string; oracleId: string }> = [];
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: {
+        findByNameNorm: (norm) => (norm === 'dark confidant' ? darkConfidant : null),
+        findOracleCandidatesByFts: () => [darkConfidant],
+        findPrintingsForOracle: (id) => (id === 'orc-dark-confidant' ? [bobPrinting] : [nefariousPrinting]),
+        findPrintingBySetAndCollector: () => null,
+        findOracleById: (id) => (id === 'orc-dark-confidant' ? darkConfidant : nefariousFront),
+        getPrintingsByArtId: (artId) =>
+          artId === 9001
+            ? [
+                { printing: nefariousPrinting, card: nefariousFront },
+                { printing: bobPrinting, card: darkConfidant },
+              ]
+            : [],
+      },
+      scanCard: (input) => {
+        scanned.push({ scryfallId: input.scryfallId, oracleId: input.oracleId });
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          cardName: darkConfidant.name,
+          setCode: 'rav',
+          collectorNumber: '81',
+          finish: 'nonfoil',
+          language: 'en',
+          quantity: 1,
+          priceCents: 1800,
+          currency: 'USD',
+          triageBucket: 'sell',
+          winningRuleId: null,
+          signals: [],
+          scannedAt: input.scannedAt ?? new Date().toISOString(),
+        } as unknown as ScanStateItem;
+      },
+    });
+
+    // Shared art_id (9001) must NOT commit Nefarious; it falls through to Stage 1 OCR -> Dark Confidant!
+    const outcome = pipeline.processFrame(
+      makeFrame({
+        timestampMs: 1000,
+        titleText: 'Dark Confidant',
+        titleConfidence: 0.96,
+        ocrSkipped: false,
+        artMatch: {
+          artId: 9001,
+          oracleRowId: 102,
+          distance: 10,
+          margin: 28,
+          tier: 'A',
+          orientation: 0,
+          hashDurationMs: 0.9,
+          matchKind: 'art_crop',
+        },
+      }),
+    );
+
+    expect(outcome.status).toBe('matched');
+    expect(outcome.oracleId).toBe('orc-dark-confidant');
+    expect(outcome.scryfallId).toBe('sf-bob-rav');
+    expect(outcome.matchSource).not.toBe('art_hash');
+    expect(scanned).toEqual([{ scryfallId: 'sf-bob-rav', oracleId: 'orc-dark-confidant' }]);
+  });
 });

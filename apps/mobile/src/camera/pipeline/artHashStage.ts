@@ -202,6 +202,12 @@ export function tryResolveArtHashFrame(
         candidatePrintings: [printing],
         scannedItem,
         hashDurationMs,
+        artMatchMeta: {
+          matchKind: 'full_card',
+          distance: fullMatch.distance,
+          margin: fullMatch.margin,
+          tier: fullMatch.tier,
+        },
       });
     }
   }
@@ -215,6 +221,12 @@ export function tryResolveArtHashFrame(
     const artMatches = deps.catalogQueries.getPrintingsByArtId(artMatch.artId);
     if (artMatches.length > 0) {
       const card = artMatches[0]!.card;
+      // Guard against illustrations shared across distinct cards (e.g. Jumpstart front cards,
+      // Alchemy rebalances, or mislinked basics): defer to Stage 1 OCR so the actual title wins.
+      const hasMultipleOracles = artMatches.some((m) => m.card.oracleId !== card.oracleId);
+      if (hasMultipleOracles) {
+        return null;
+      }
       const artPrintings = artMatches.map((m) => m.printing);
       const artNormTitle = normalizeOcrTitle(card.name);
       const hashDurationMs = artMatch.hashDurationMs;
@@ -338,6 +350,12 @@ export function tryResolveArtHashFrame(
         candidatePrintings,
         scannedItem,
         hashDurationMs,
+        artMatchMeta: {
+          matchKind: 'art_crop',
+          distance: artMatch.distance,
+          margin: artMatch.margin,
+          tier: artMatch.tier,
+        },
       });
     }
   }
