@@ -625,6 +625,39 @@ export class UserRepository {
     return res.changes > 0;
   }
 
+  moveCollectionEntries(entryIds: readonly number[], targetContainerId: number): number {
+    const uniqueIds = Array.from(new Set(entryIds));
+    if (uniqueIds.length === 0 || !this.getContainerById(targetContainerId)) {
+      return 0;
+    }
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const now = this.nowIso();
+    return this.driver.transaction(() => {
+      const res = this.driver.execute(
+        `UPDATE collection_entries
+         SET container_id = ?, updated_at = ?
+         WHERE id IN (${placeholders})`,
+        [targetContainerId, now, ...uniqueIds],
+      );
+      return res.changes;
+    });
+  }
+
+  deleteCollectionEntries(entryIds: readonly number[]): number {
+    const uniqueIds = Array.from(new Set(entryIds));
+    if (uniqueIds.length === 0) {
+      return 0;
+    }
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    return this.driver.transaction(() => {
+      const res = this.driver.execute(
+        `DELETE FROM collection_entries WHERE id IN (${placeholders})`,
+        uniqueIds,
+      );
+      return res.changes;
+    });
+  }
+
   clearContainerEntries(containerId: number): number {
     const res = this.driver.execute(
       `DELETE FROM collection_entries WHERE container_id = ?`,

@@ -1,24 +1,39 @@
+/**
+ * CollectionScreen — Option B+ Refined Portfolio Hub & Native M3 Drill-Down.
+ *
+ * - Single safe-area Top App Bar that swaps cleanly between Hub (`Collection`)
+ *   and Drill-Down (`← Main Binder ▾ [Grid] [Export ↗] [⋮]`).
+ * - Hub displays an interactive Owned Portfolio card with clickable 4-segment
+ *   triage breakdown bar plus unified Owned Binders, Wishlists, and Decks.
+ * - Drill-Down supports both Containers and cross-binder Smart Triage Piles,
+ *   deterministic sorting, grouped filter sheet, Deck "Missing only" filter,
+ *   inline quantity stepping, 3-column Binder Grid view, long-press batch
+ *   multi-select (`Move to…` / `Export` / `Delete`), and Inspect-first
+ *   CardDetailSheet <-> CollectionEntryEditor cross-linking.
+ */
+
 import { Ionicons } from '@expo/vector-icons';
 import {
   evaluateCardFlags,
   resolvePriceMetricCents,
   resolveSignalPriceCents,
   type CardPrice,
-  type CollectionEntry,
   type CommanderHit,
   type Container,
-  type ContainerType,
   type Currency,
   type Finish,
-  type FlagEvaluationResult,
   type FlagSignals,
   type OracleCard,
   type Printing,
   type TriageBucket,
 } from '@manadrain/core';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
+  BackHandler,
   FlatList,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -26,12 +41,36 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { CardDetailSheet } from '../../src/components/cards/CardDetailSheet';
 import { CollectionEntryEditor } from '../../src/components/collection/CollectionEntryEditor';
 import {
-  ContainerList,
-  type ContainerValuationSummary,
-} from '../../src/components/collection/ContainerList';
+  CollectionEntryGridTile,
+  CollectionEntryRow,
+} from '../../src/components/collection/CollectionEntryViews';
+import { CollectionFilterSheet } from '../../src/components/collection/CollectionFilterSheet';
+import { CollectionGlobalSearch } from '../../src/components/collection/CollectionGlobalSearch';
+import { CollectionQuickSwitcher } from '../../src/components/collection/CollectionQuickSwitcher';
+import { ContainerList } from '../../src/components/collection/ContainerList';
 import { CsvTriageModal } from '../../src/components/collection/CsvTriageModal';
+import {
+  SORT_LABELS,
+  computeContainerValuations,
+  computePortfolioBreakdown,
+  countActiveFilters,
+  filterAndSortCollectionEntries,
+  formatCardCount,
+  formatUniqueCount,
+  nextCollectionSort,
+  toExportableCardItems,
+  type CollectionBucketFilter,
+  type CollectionDisplayMode,
+  type CollectionDrillTarget,
+  type CollectionFinishFilter,
+  type CollectionPriceFloorCents,
+  type CollectionSortKey,
+  type EnrichedCollectionEntry,
+} from '../../src/components/collection/collectionHelpers';
 import { ExportListSheet } from '../../src/components/common/ExportListSheet';
 import type { UpdateCollectionEntryPatch } from '../../src/db/userRepository';
 import { useCollectionStore } from '../../src/store/collectionStore';
@@ -40,6 +79,7 @@ import { useSettingsStore } from '../../src/store/settingsStore';
 import { useWatchlistStore } from '../../src/store/watchlistStore';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../src/theme';
 import {
+  PRICE_METRIC_LABELS,
   PROVIDER_DISPLAY_NAMES,
   PROVIDER_SHORT_LABELS,
   formatPriceCents,
@@ -47,26 +87,12 @@ import {
   type ListExportFormatId,
 } from '../../src/utils';
 
-type FinishFilter = 'all' | Finish;
-type BucketFilter = 'all' | TriageBucket;
-type PriceFloorCents = 0 | 100 | 500 | 2000;
-
-interface EnrichedCollectionEntry {
-  entry: CollectionEntry;
-  cardName: string;
-  oracle: OracleCard | null;
-  printing: Printing | null;
-  unitPriceCents: number | null;
-  linePriceCents: number | null;
-  currency: Currency;
-  commanderHits: CommanderHit[];
-  evaluation: FlagEvaluationResult;
-}
-
-const PRICE_FLOOR_OPTIONS: readonly PriceFloorCents[] = [0, 100, 500, 2000];
+const MODAL_SWAP_DELAY_MS = 120;
 
 export default function CollectionScreen() {
   const { scheme, tokens } = useTheme();
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
   const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
 
   const containers = useCollectionStore((s) => s.containers);
@@ -77,6 +103,8 @@ export default function CollectionScreen() {
   const deleteContainer = useCollectionStore((s) => s.deleteContainer);
   const updateEntry = useCollectionStore((s) => s.updateEntry);
   const deleteEntry = useCollectionStore((s) => s.deleteEntry);
+  const moveEntries = useCollectionStore((s) => s.moveEntries);
+  const deleteEntries = useCollectionStore((s) => s.deleteEntries);
 
   const pricingProvider = useSettingsStore((s) => s.pricingProvider);
   const priceMetric = useSettingsStore((s) => s.priceMetric);
@@ -86,19 +114,46 @@ export default function CollectionScreen() {
 
   const ramStats = useWatchlistStore((s) => s.ramStats);
 
-  const [activeSegment, setActiveSegment] = useState<ContainerType>('binder');
-  const [openedContainerId, setOpenedContainerId] = useState<number | null>(null);
+  // Navigation & overlays
+  const [drillTarget, setDrillTarget] = useState<CollectionDrillTarget | null>(null);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [hubMenuOpen, setHubMenuOpen] = useState(false);
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [csvModalVisible, setCsvModalVisible] = useState(false);
-  const [exportSheetState, setExportSheetState] = useState<{
+  const [csvDefaultContainerId, setCsvDefaultContainerId] = useState<number | null>(null);
+  const [createRequestKey, setCreateRequestKey] = useState(0);
+  const [renamingContainer, setRenamingContainer] = useState<Container | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  // Export sheet (container, pile, or batch selection)
+  const [exportState, setExportState] = useState<{
+    title: string;
+    items: ExportableCardItem[];
+    filteredItems?: ExportableCardItem[];
     defaultFormat: ListExportFormatId;
   } | null>(null);
-  const [editingEntry, setEditingEntry] = useState<EnrichedCollectionEntry | null>(null);
 
-  // Drill-down filters
+  // Card inspect <-> edit sheets (ID-based so live edits always reflect immediately)
+  const [inspectEntryId, setInspectEntryId] = useState<number | null>(null);
+  const [editingEntryId, setEditingEntryId] = useState<number | null>(null);
+  const modalSwapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Drill-down controls
   const [searchQuery, setSearchQuery] = useState('');
-  const [finishFilter, setFinishFilter] = useState<FinishFilter>('all');
-  const [bucketFilter, setBucketFilter] = useState<BucketFilter>('all');
-  const [priceFloorCents, setPriceFloorCents] = useState<PriceFloorCents>(0);
+  const [finishFilter, setFinishFilter] = useState<CollectionFinishFilter>('all');
+  const [bucketFilter, setBucketFilter] = useState<CollectionBucketFilter>('all');
+  const [priceFloorCents, setPriceFloorCents] = useState<CollectionPriceFloorCents>(0);
+  const [missingOnly, setMissingOnly] = useState(false);
+  const [sortKey, setSortKey] = useState<CollectionSortKey>('value_desc');
+  const [displayMode, setDisplayMode] = useState<CollectionDisplayMode>('list');
+  const [expandedQtyId, setExpandedQtyId] = useState<number | null>(null);
+
+  // Batch multi-select
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [batchMoveOpen, setBatchMoveOpen] = useState(false);
 
   const defaultCurrency: Currency = pricingProvider === 'cardmarket' ? 'EUR' : 'USD';
   const currencySymbol = defaultCurrency === 'EUR' ? '€' : '$';
@@ -109,169 +164,178 @@ export default function CollectionScreen() {
     }
   }, [hydrateCollection]);
 
+  useEffect(() => {
+    return () => {
+      if (modalSwapTimerRef.current) {
+        clearTimeout(modalSwapTimerRef.current);
+      }
+    };
+  }, []);
+
+  const resetDrillState = useCallback(() => {
+    setSearchQuery('');
+    setFinishFilter('all');
+    setBucketFilter('all');
+    setPriceFloorCents(0);
+    setMissingOnly(false);
+    setExpandedQtyId(null);
+    setSelectMode(false);
+    setSelectedIds([]);
+  }, []);
+
+  // Android hardware/gesture Back returns cleanly from overlays/selection/drill-down to Hub
+  useFocusEffect(
+    useCallback(() => {
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (globalSearchOpen) {
+          setGlobalSearchOpen(false);
+          return true;
+        }
+        if (selectMode) {
+          setSelectMode(false);
+          setSelectedIds([]);
+          return true;
+        }
+        if (drillTarget !== null) {
+          setDrillTarget(null);
+          resetDrillState();
+          return true;
+        }
+        return false;
+      });
+      return () => subscription.remove();
+    }, [globalSearchOpen, selectMode, drillTarget, resetDrillState]),
+  );
+
   const activePreset = useMemo(
     () => presets.find((p) => p.id === activePresetId) ?? presets[0]!,
     [presets, activePresetId],
   );
 
-  const openedContainer: Container | null = useMemo(
-    () => containers.find((c) => c.id === openedContainerId) ?? null,
-    [containers, openedContainerId],
-  );
-
-  // Compute valuations for all containers in the active pricing marketplace
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query SQLite prices when catalogVersion changes
-  const valuationsByContainerId = useMemo<Record<number, ContainerValuationSummary>>(() => {
-    const result: Record<number, ContainerValuationSummary> = {};
-    const servicesReady = hasAppServices();
-    const catalogQueries = servicesReady ? getAppServices().catalogQueries : null;
-    const priceCache = new Map<string, CardPrice | null>();
-
-    for (const container of containers) {
-      const entries = entriesByContainer[container.id] ?? [];
-      let totalCards = 0;
-      let totalValueCents = 0;
-      let pricedEntries = 0;
-      let currency: Currency = defaultCurrency;
-
-      for (const entry of entries) {
-        totalCards += entry.quantity;
-        if (!catalogQueries) continue;
-
-        const key = `${entry.scryfallId}::${entry.finish}`;
-        let price = priceCache.get(key);
-        if (price === undefined) {
-          price = catalogQueries.getPriceForPrinting(
-            entry.scryfallId,
-            pricingProvider,
-            entry.finish,
-          );
-          priceCache.set(key, price);
-        }
-        const unitCents = resolvePriceMetricCents(price, priceMetric);
-        if (unitCents !== null) {
-          totalValueCents += unitCents * entry.quantity;
-          pricedEntries += 1;
-          if (price) {
-            currency = price.currency;
-          }
-        }
-      }
-
-      result[container.id] = {
-        totalCards,
-        uniqueEntries: entries.length,
-        totalValueCents,
-        currency,
-        pricedEntries,
-      };
-    }
-
-    return result;
-  }, [
-    containers,
-    entriesByContainer,
-    pricingProvider,
-    priceMetric,
-    defaultCurrency,
-    catalogVersion,
-  ]);
-
-  // Enrich entries of the currently opened container with catalog metadata, marketplace price,
-  // global EDHREC stats, watchlist commander hits, and live multi-signal evaluation.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query SQLite and watchlist cache when ramStats or catalogVersion change
-  const enrichedEntries = useMemo<EnrichedCollectionEntry[]>(() => {
-    if (!openedContainer) return [];
-    const rawEntries = entriesByContainer[openedContainer.id] ?? [];
-    if (rawEntries.length === 0) return [];
+  // Enrich all collection entries once with SQLite catalog metadata, live price,
+  // EDHREC stats, watchlist hits, and batch ownership counts.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-query SQLite/watchlist when ramStats or catalogVersion change
+  const { enrichedByContainer, allEnrichedEntries } = useMemo<{
+    enrichedByContainer: Record<number, EnrichedCollectionEntry[]>;
+    allEnrichedEntries: EnrichedCollectionEntry[];
+  }>(() => {
+    const byContainer: Record<number, EnrichedCollectionEntry[]> = {};
+    const flat: EnrichedCollectionEntry[] = [];
 
     const servicesReady = hasAppServices();
     const services = servicesReady ? getAppServices() : null;
     const oracleCache = new Map<string, OracleCard | null>();
     const printingCache = new Map<string, Printing | null>();
     const priceCache = new Map<string, CardPrice | null>();
-    const ownershipMap = services
-      ? services.userRepo.getOwnershipSummaryBatch(rawEntries.map((e) => e.oracleId))
-      : {};
 
-    return rawEntries.map((entry) => {
-      let oracle: OracleCard | null = null;
-      let printing: Printing | null = null;
-      let price: CardPrice | null = null;
-      let commanderHits: CommanderHit[] = [];
+    const allOracleIds: string[] = [];
+    for (const container of containers) {
+      const rawList = entriesByContainer[container.id] ?? [];
+      for (const entry of rawList) {
+        allOracleIds.push(entry.oracleId);
+      }
+    }
 
-      if (services) {
-        oracle = oracleCache.get(entry.oracleId) ?? null;
-        if (!oracleCache.has(entry.oracleId)) {
-          oracle = services.catalogQueries.findOracleById(entry.oracleId);
-          oracleCache.set(entry.oracleId, oracle);
+    const ownershipMap =
+      services && allOracleIds.length > 0
+        ? services.userRepo.getOwnershipSummaryBatch(allOracleIds)
+        : {};
+
+    for (const container of containers) {
+      const rawList = entriesByContainer[container.id] ?? [];
+      const enrichedList: EnrichedCollectionEntry[] = [];
+
+      for (const entry of rawList) {
+        let oracle: OracleCard | null = null;
+        let printing: Printing | null = null;
+        let price: CardPrice | null = null;
+        let commanderHits: CommanderHit[] = [];
+
+        if (services) {
+          if (oracleCache.has(entry.oracleId)) {
+            oracle = oracleCache.get(entry.oracleId) ?? null;
+          } else {
+            oracle = services.catalogQueries.findOracleById(entry.oracleId);
+            oracleCache.set(entry.oracleId, oracle);
+          }
+
+          if (printingCache.has(entry.scryfallId)) {
+            printing = printingCache.get(entry.scryfallId) ?? null;
+          } else {
+            printing = services.catalogQueries.findPrintingByScryfallId(entry.scryfallId);
+            printingCache.set(entry.scryfallId, printing);
+          }
+
+          const priceKey = `${entry.scryfallId}::${entry.finish}`;
+          if (priceCache.has(priceKey)) {
+            price = priceCache.get(priceKey) ?? null;
+          } else {
+            price = services.catalogQueries.getPriceForPrinting(
+              entry.scryfallId,
+              pricingProvider,
+              entry.finish,
+            );
+            priceCache.set(priceKey, price);
+          }
+
+          commanderHits = services.ramCache.lookup(entry.oracleId, oracle?.edhrecSlug);
         }
 
-        printing = printingCache.get(entry.scryfallId) ?? null;
-        if (!printingCache.has(entry.scryfallId)) {
-          printing = services.catalogQueries.findPrintingByScryfallId(entry.scryfallId);
-          printingCache.set(entry.scryfallId, printing);
-        }
+        const ownership = ownershipMap[entry.oracleId] ?? {
+          ownedQty: 0,
+          wishlistQty: 0,
+          deckCount: 0,
+        };
 
-        const priceKey = `${entry.scryfallId}::${entry.finish}`;
-        price = priceCache.get(priceKey) ?? null;
-        if (!priceCache.has(priceKey)) {
-          price = services.catalogQueries.getPriceForPrinting(
-            entry.scryfallId,
-            pricingProvider,
-            entry.finish,
-          );
-          priceCache.set(priceKey, price);
-        }
+        const cardName = oracle?.name ?? entry.oracleId;
+        const currency = price?.currency ?? defaultCurrency;
+        const signals: FlagSignals = {
+          oracleId: entry.oracleId,
+          scryfallId: entry.scryfallId,
+          cardName,
+          finish: entry.finish,
+          provider: pricingProvider,
+          currency,
+          marketCents: price?.marketCents ?? null,
+          lowCents: price?.lowCents ?? null,
+          buylistCents: price?.buylistCents ?? null,
+          buylistQty: price?.buylistQty ?? null,
+          edhrecRank: oracle?.edhrecRank ?? null,
+          globalPlayratePct: oracle?.globalPlayratePct ?? null,
+          commanderHits,
+          ownedQty: ownership.ownedQty,
+          wishlistQty: ownership.wishlistQty,
+        };
 
-        commanderHits = services.ramCache.lookup(entry.oracleId, oracle?.edhrecSlug);
+        const evaluation = evaluateCardFlags(signals, activePreset, { priceMetric });
+        const unitPriceCents =
+          resolveSignalPriceCents(signals, priceMetric) ?? evaluation.evaluatedPriceCents;
+        const linePriceCents = unitPriceCents !== null ? unitPriceCents * entry.quantity : null;
+
+        const enriched: EnrichedCollectionEntry = {
+          entry,
+          containerName: container.name,
+          containerType: container.type,
+          cardName,
+          oracle,
+          printing,
+          unitPriceCents,
+          linePriceCents,
+          currency,
+          commanderHits,
+          evaluation,
+          ownedQty: ownership.ownedQty,
+        };
+        enrichedList.push(enriched);
+        flat.push(enriched);
       }
 
-      const ownership = ownershipMap[entry.oracleId] ?? {
-        ownedQty: 0,
-        wishlistQty: 0,
-        deckCount: 0,
-      };
+      byContainer[container.id] = enrichedList;
+    }
 
-      const cardName = oracle?.name ?? entry.oracleId;
-      const currency = price?.currency ?? defaultCurrency;
-      const signals: FlagSignals = {
-        oracleId: entry.oracleId,
-        scryfallId: entry.scryfallId,
-        cardName,
-        finish: entry.finish,
-        provider: pricingProvider,
-        currency,
-        marketCents: price?.marketCents ?? null,
-        lowCents: price?.lowCents ?? null,
-        buylistCents: price?.buylistCents ?? null,
-        buylistQty: price?.buylistQty ?? null,
-        edhrecRank: oracle?.edhrecRank ?? null,
-        globalPlayratePct: oracle?.globalPlayratePct ?? null,
-        commanderHits,
-        ownedQty: ownership.ownedQty,
-        wishlistQty: ownership.wishlistQty,
-      };
-
-      const evaluation = evaluateCardFlags(signals, activePreset, { priceMetric });
-      const unitPriceCents =
-        resolveSignalPriceCents(signals, priceMetric) ?? evaluation.evaluatedPriceCents;
-      const linePriceCents = unitPriceCents !== null ? unitPriceCents * entry.quantity : null;
-
-      return {
-        entry,
-        cardName,
-        oracle,
-        printing,
-        unitPriceCents,
-        linePriceCents,
-        currency,
-        commanderHits,
-        evaluation,
-      };
-    });
+    return { enrichedByContainer: byContainer, allEnrichedEntries: flat };
   }, [
-    openedContainer,
+    containers,
     entriesByContainer,
     pricingProvider,
     priceMetric,
@@ -281,109 +345,295 @@ export default function CollectionScreen() {
     catalogVersion,
   ]);
 
-  const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return enrichedEntries.filter((item) => {
-      if (finishFilter !== 'all' && item.entry.finish !== finishFilter) {
-        return false;
-      }
-      if (bucketFilter !== 'all' && item.evaluation.bucket !== bucketFilter) {
-        return false;
-      }
-      if (priceFloorCents > 0 && (item.unitPriceCents ?? 0) < priceFloorCents) {
-        return false;
-      }
-      if (q.length > 0) {
-        const hay = [
-          item.cardName,
-          item.printing?.setCode ?? '',
-          item.printing?.setName ?? '',
-          item.printing?.collectorNumber ?? '',
-          item.entry.notes ?? '',
-          ...item.commanderHits.map((h) => h.commanderName),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [enrichedEntries, searchQuery, finishFilter, bucketFilter, priceFloorCents]);
+  const enrichedById = useMemo(() => {
+    const map = new Map<number, EnrichedCollectionEntry>();
+    for (const item of allEnrichedEntries) {
+      map.set(item.entry.id, item);
+    }
+    return map;
+  }, [allEnrichedEntries]);
 
-  const handleOpenContainer = useCallback((container: Container) => {
-    setOpenedContainerId(container.id);
-    setSearchQuery('');
-    setFinishFilter('all');
-    setBucketFilter('all');
-    setPriceFloorCents(0);
+  const valuationsByContainerId = useMemo(
+    () => computeContainerValuations(containers, enrichedByContainer, defaultCurrency),
+    [containers, enrichedByContainer, defaultCurrency],
+  );
+
+  const ownedEntries = useMemo(
+    () => allEnrichedEntries.filter((item) => item.containerType === 'binder'),
+    [allEnrichedEntries],
+  );
+
+  const binderCount = useMemo(
+    () => containers.filter((c) => c.type === 'binder').length,
+    [containers],
+  );
+
+  const portfolioBreakdown = useMemo(
+    () => computePortfolioBreakdown(binderCount, ownedEntries, defaultCurrency),
+    [binderCount, ownedEntries, defaultCurrency],
+  );
+
+  const openedContainer: Container | null = useMemo(() => {
+    if (drillTarget?.kind !== 'container') return null;
+    return containers.find((c) => c.id === drillTarget.containerId) ?? null;
+  }, [drillTarget, containers]);
+
+  const isPileView = drillTarget?.kind === 'pile';
+  const openedPileBucket: TriageBucket | null =
+    drillTarget?.kind === 'pile' ? drillTarget.bucket : null;
+  const isDeckView = openedContainer?.type === 'deck';
+
+  // If the currently open container was deleted, return smoothly to Hub
+  useEffect(() => {
+    if (drillTarget?.kind === 'container' && !openedContainer) {
+      setDrillTarget(null);
+      resetDrillState();
+    }
+  }, [drillTarget, openedContainer, resetDrillState]);
+
+  const rawDrillEntries = useMemo<EnrichedCollectionEntry[]>(() => {
+    if (!drillTarget) return [];
+    if (drillTarget.kind === 'pile') {
+      return ownedEntries.filter((item) => item.evaluation.bucket === drillTarget.bucket);
+    }
+    return enrichedByContainer[drillTarget.containerId] ?? [];
+  }, [drillTarget, ownedEntries, enrichedByContainer]);
+
+  const filterCriteria = useMemo(
+    () => ({
+      searchQuery,
+      finishFilter,
+      bucketFilter,
+      priceFloorCents,
+      missingOnly,
+      sortKey,
+    }),
+    [searchQuery, finishFilter, bucketFilter, priceFloorCents, missingOnly, sortKey],
+  );
+
+  const filteredEntries = useMemo(
+    () => filterAndSortCollectionEntries(rawDrillEntries, filterCriteria, isDeckView),
+    [rawDrillEntries, filterCriteria, isDeckView],
+  );
+
+  const activeFilterCount = useMemo(
+    () => countActiveFilters(filterCriteria, isDeckView),
+    [filterCriteria, isDeckView],
+  );
+
+  const drillTotals = useMemo(() => {
+    let totalCards = 0;
+    let totalValueCents = 0;
+    let currency: Currency = defaultCurrency;
+    let ownedUnique = 0;
+    let missingUnique = 0;
+    for (const item of rawDrillEntries) {
+      totalCards += item.entry.quantity;
+      if (item.linePriceCents !== null) {
+        totalValueCents += item.linePriceCents;
+        currency = item.currency;
+      }
+      if (item.ownedQty > 0) {
+        ownedUnique += 1;
+      } else {
+        missingUnique += 1;
+      }
+    }
+    return { totalCards, totalValueCents, currency, ownedUnique, missingUnique };
+  }, [rawDrillEntries, defaultCurrency]);
+
+  const inspectEntry = inspectEntryId !== null ? enrichedById.get(inspectEntryId) ?? null : null;
+  const editingEntry = editingEntryId !== null ? enrichedById.get(editingEntryId) ?? null : null;
+
+  const scheduleModalSwap = useCallback((fn: () => void) => {
+    if (modalSwapTimerRef.current) {
+      clearTimeout(modalSwapTimerRef.current);
+    }
+    modalSwapTimerRef.current = setTimeout(() => {
+      modalSwapTimerRef.current = null;
+      fn();
+    }, MODAL_SWAP_DELAY_MS);
   }, []);
+
+  const handleOpenContainer = useCallback(
+    (container: Container) => {
+      setDrillTarget({ kind: 'container', containerId: container.id });
+      resetDrillState();
+    },
+    [resetDrillState],
+  );
+
+  const handleOpenTriagePile = useCallback(
+    (bucket: TriageBucket) => {
+      setDrillTarget({ kind: 'pile', bucket });
+      resetDrillState();
+    },
+    [resetDrillState],
+  );
+
+  const handleBackToHub = useCallback(() => {
+    setDrillTarget(null);
+    resetDrillState();
+  }, [resetDrillState]);
 
   const handleDeleteContainer = useCallback(
     (containerId: number) => {
       deleteContainer(containerId);
-      if (openedContainerId === containerId) {
-        setOpenedContainerId(null);
+      if (drillTarget?.kind === 'container' && drillTarget.containerId === containerId) {
+        setDrillTarget(null);
+        resetDrillState();
       }
     },
-    [deleteContainer, openedContainerId],
+    [deleteContainer, drillTarget, resetDrillState],
   );
 
-  const fullExportItems = useMemo<ExportableCardItem[]>(() => {
-    if (!openedContainer) return [];
-    return enrichedEntries.map((item) => ({
-      quantity: item.entry.quantity,
-      name: item.cardName,
-      frontName: item.oracle?.frontName ?? null,
-      layout: item.oracle?.layout ?? null,
-      setCode: item.printing?.setCode ?? null,
-      setName: item.printing?.setName ?? null,
-      collectorNumber: item.printing?.collectorNumber ?? null,
-      finish: item.entry.finish,
-      condition: item.entry.condition,
-      language: item.entry.language,
-      rarity: item.printing?.rarity ?? null,
-      scryfallId: item.entry.scryfallId,
-      tcgplayerId: item.printing?.tcgplayerId ?? null,
-      tcgplayerEtchedId: item.printing?.tcgplayerEtchedId ?? null,
-      purchasePriceCents: item.entry.purchasePriceCents,
-      purchaseCurrency: item.entry.purchaseCurrency,
-      isMisprint: item.entry.isMisprint,
-      isAltered: item.entry.isAltered,
-      containerName: openedContainer.name,
-      containerType: openedContainer.type,
-    }));
-  }, [openedContainer, enrichedEntries]);
+  const handleExportContainer = useCallback(
+    (container: Container) => {
+      const containerEntries = enrichedByContainer[container.id] ?? [];
+      setExportState({
+        title: container.name,
+        items: toExportableCardItems(containerEntries),
+        defaultFormat: container.type === 'deck' ? 'moxfield_text' : 'moxfield_csv',
+      });
+    },
+    [enrichedByContainer],
+  );
 
-  const filteredExportItems = useMemo<ExportableCardItem[]>(() => {
-    if (!openedContainer) return [];
-    if (filteredEntries.length === enrichedEntries.length) {
-      return fullExportItems;
+  const handleExportActiveDrill = useCallback(() => {
+    if (!drillTarget) return;
+    const title = openedContainer
+      ? openedContainer.name
+      : scheme.buckets[drillTarget.kind === 'pile' ? drillTarget.bucket : 'sell'].label;
+    const defaultFormat: ListExportFormatId =
+      drillTarget.kind === 'pile' && drillTarget.bucket === 'sell'
+        ? 'tcgplayer_mass_entry'
+        : openedContainer?.type === 'deck'
+          ? 'moxfield_text'
+          : 'moxfield_csv';
+    const fullItems = toExportableCardItems(rawDrillEntries);
+    const filteredItems =
+      filteredEntries.length !== rawDrillEntries.length
+        ? toExportableCardItems(filteredEntries)
+        : undefined;
+    setExportState({ title, items: fullItems, filteredItems, defaultFormat });
+  }, [drillTarget, openedContainer, scheme.buckets, rawDrillEntries, filteredEntries]);
+
+  const handleOpenImport = useCallback((containerId: number | null) => {
+    setCsvDefaultContainerId(containerId);
+    setCsvModalVisible(true);
+  }, []);
+
+  const handleToggleSelectEntry = useCallback((entryId: number) => {
+    setSelectedIds((prev) =>
+      prev.includes(entryId) ? prev.filter((id) => id !== entryId) : [...prev, entryId],
+    );
+  }, []);
+
+  const handleEnterBatchSelect = useCallback((initialEntryId?: number) => {
+    setExpandedQtyId(null);
+    setSelectMode(true);
+    setSelectedIds(initialEntryId !== undefined ? [initialEntryId] : []);
+  }, []);
+
+  const handleSelectAllVisible = useCallback(() => {
+    if (
+      filteredEntries.length > 0 &&
+      selectedIds.length === filteredEntries.length
+    ) {
+      setSelectedIds([]);
+      return;
     }
-    return filteredEntries.map((item) => ({
-      quantity: item.entry.quantity,
-      name: item.cardName,
-      frontName: item.oracle?.frontName ?? null,
-      layout: item.oracle?.layout ?? null,
-      setCode: item.printing?.setCode ?? null,
-      setName: item.printing?.setName ?? null,
-      collectorNumber: item.printing?.collectorNumber ?? null,
-      finish: item.entry.finish,
-      condition: item.entry.condition,
-      language: item.entry.language,
-      rarity: item.printing?.rarity ?? null,
-      scryfallId: item.entry.scryfallId,
-      tcgplayerId: item.printing?.tcgplayerId ?? null,
-      tcgplayerEtchedId: item.printing?.tcgplayerEtchedId ?? null,
-      purchasePriceCents: item.entry.purchasePriceCents,
-      purchaseCurrency: item.entry.purchaseCurrency,
-      isMisprint: item.entry.isMisprint,
-      isAltered: item.entry.isAltered,
-      containerName: openedContainer.name,
-      containerType: openedContainer.type,
-    }));
-  }, [openedContainer, filteredEntries, enrichedEntries.length, fullExportItems]);
+    setSelectedIds(filteredEntries.map((item) => item.entry.id));
+  }, [filteredEntries, selectedIds.length]);
+
+  const handleCardPress = useCallback(
+    (item: EnrichedCollectionEntry) => {
+      if (selectMode) {
+        handleToggleSelectEntry(item.entry.id);
+        return;
+      }
+      setInspectEntryId(item.entry.id);
+    },
+    [selectMode, handleToggleSelectEntry],
+  );
+
+  const handleCardLongPress = useCallback(
+    (item: EnrichedCollectionEntry) => {
+      if (!selectMode) {
+        handleEnterBatchSelect(item.entry.id);
+      }
+    },
+    [selectMode, handleEnterBatchSelect],
+  );
+
+  const handleStepQuantity = useCallback(
+    (item: EnrichedCollectionEntry, delta: number) => {
+      const nextQty = Math.max(1, item.entry.quantity + delta);
+      if (nextQty === item.entry.quantity) return;
+      updateEntry(item.entry.id, { quantity: nextQty });
+    },
+    [updateEntry],
+  );
+
+  const handleConfirmBatchDelete = useCallback(() => {
+    const count = selectedIds.length;
+    if (count === 0) return;
+    Alert.alert(
+      `Delete ${count} entr${count === 1 ? 'y' : 'ies'}?`,
+      `Remove the ${count} selected card entr${count === 1 ? 'y' : 'ies'} from your collection?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            deleteEntries(selectedIds);
+            setSelectMode(false);
+            setSelectedIds([]);
+          },
+        },
+      ],
+    );
+  }, [selectedIds, deleteEntries]);
+
+  const handleConfirmBatchMove = useCallback(
+    (targetContainer: Container) => {
+      if (selectedIds.length === 0) return;
+      moveEntries(selectedIds, targetContainer.id);
+      setBatchMoveOpen(false);
+      setSelectMode(false);
+      setSelectedIds([]);
+    },
+    [selectedIds, moveEntries],
+  );
+
+  const handleBatchExport = useCallback(() => {
+    const selectedItems = rawDrillEntries.filter((item) =>
+      selectedIds.includes(item.entry.id),
+    );
+    if (selectedItems.length === 0) return;
+    setExportState({
+      title: `${selectedItems.length} Selected`,
+      items: toExportableCardItems(selectedItems),
+      defaultFormat: 'moxfield_csv',
+    });
+  }, [rawDrillEntries, selectedIds]);
+
+  const handleSaveEntry = useCallback(
+    (entryId: number, patch: UpdateCollectionEntryPatch) => {
+      updateEntry(entryId, patch);
+    },
+    [updateEntry],
+  );
+
+  const handleDeleteEntry = useCallback(
+    (entryId: number) => {
+      deleteEntry(entryId);
+      setInspectEntryId(null);
+      setEditingEntryId(null);
+    },
+    [deleteEntry],
+  );
 
   const resolvePriceForFinish = useCallback(
     (scryfallId: string, finish: Finish): { cents: number | null; currency: Currency } => {
@@ -403,402 +653,844 @@ export default function CollectionScreen() {
     [pricingProvider, priceMetric, defaultCurrency],
   );
 
-  const handleSaveEntry = useCallback(
-    (entryId: number, patch: UpdateCollectionEntryPatch) => {
-      updateEntry(entryId, patch);
-    },
-    [updateEntry],
-  );
+  const handleConfirmRename = useCallback(() => {
+    if (!renamingContainer) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      Alert.alert('Name Required', 'Name cannot be empty.');
+      return;
+    }
+    renameContainer(renamingContainer.id, trimmed);
+    setRenamingContainer(null);
+    setRenameDraft('');
+  }, [renamingContainer, renameDraft, renameContainer]);
 
-  const handleDeleteEntry = useCallback(
-    (entryId: number) => {
-      deleteEntry(entryId);
-    },
-    [deleteEntry],
-  );
+  const handleDeleteOpenedContainer = useCallback(() => {
+    if (!openedContainer) return;
+    setDetailMenuOpen(false);
+    const val = valuationsByContainerId[openedContainer.id];
+    const cardNote =
+      val && val.totalCards > 0
+        ? ` This will permanently delete ${formatCardCount(val.totalCards)} inside it.`
+        : '';
+    const label = openedContainer.type === 'list' ? 'wishlist' : openedContainer.type;
+    Alert.alert(
+      `Delete "${openedContainer.name}"?`,
+      `Are you sure you want to delete this ${label}?${cardNote}`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => handleDeleteContainer(openedContainer.id),
+        },
+      ],
+    );
+  }, [openedContainer, valuationsByContainerId, handleDeleteContainer]);
 
-  const renderEntryRow = useCallback(
-    ({ item }: { item: EnrichedCollectionEntry }) => {
-      const bTheme = scheme.buckets[item.evaluation.bucket];
-      const topHit = item.evaluation.topCommanderHit ?? item.commanderHits[0] ?? null;
-      const extraHitCount = Math.max(
-        0,
-        (item.evaluation.matchedCommanderHits.length > 0
-          ? item.evaluation.matchedCommanderHits.length
-          : item.commanderHits.length) - 1,
-      );
+  const drillTitle = openedContainer
+    ? openedContainer.name
+    : openedPileBucket
+      ? scheme.buckets[openedPileBucket].label
+      : 'Collection';
 
-      return (
-        <Pressable
-          android_ripple={{ color: scheme.ripple }}
-          onPress={() => setEditingEntry(item)}
-          style={({ pressed }) => [styles.entryCard, pressed && styles.entryCardPressed]}
-        >
-          <View style={styles.entryTopRow}>
-            <View style={styles.qtyPill}>
-              <Text style={styles.qtyPillText}>{item.entry.quantity}×</Text>
-            </View>
+  const drillSubtitle = (() => {
+    if (isPileView) return 'All Owned · Smart Pile';
+    if (!openedContainer) return '';
+    if (openedContainer.type === 'deck') {
+      const val = valuationsByContainerId[openedContainer.id];
+      return `Deck · ${val?.ownedUniqueCount ?? 0}/${val?.uniqueEntries ?? 0} owned (${val?.ownedPct ?? 0}%)`;
+    }
+    return openedContainer.type === 'list' ? 'Wishlist · Not owned' : 'Binder · Owned';
+  })();
 
-            <View style={styles.entryTitleCol}>
-              <Text style={styles.entryName} numberOfLines={1}>
-                {item.cardName}
-              </Text>
-              <View style={styles.entrySubRow}>
-                <Text style={styles.entryMeta} numberOfLines={1}>
-                  {(item.printing?.setCode ?? '???').toUpperCase()}
-                  {item.printing?.collectorNumber ? ` #${item.printing.collectorNumber}` : ''}
-                  {' · '}
-                  {item.entry.condition} · {item.entry.language.toUpperCase()}
-                </Text>
-                {item.entry.finish !== 'nonfoil' && (
-                  <View style={styles.finishTag}>
-                    <Text style={styles.finishTagText}>
-                      {item.entry.finish === 'etched' ? 'Etched' : 'Foil'}
-                    </Text>
-                  </View>
-                )}
-                {item.entry.isMisprint && (
-                  <View style={styles.attrTag}>
-                    <Text style={styles.attrTagText}>Misprint</Text>
-                  </View>
-                )}
-                {item.entry.isAltered && (
-                  <View style={styles.attrTag}>
-                    <Text style={styles.attrTagText}>Alter</Text>
-                  </View>
-                )}
-              </View>
-            </View>
-
-            <View style={styles.entryPriceCol}>
-              <Text style={styles.entryPriceText}>
-                {item.linePriceCents !== null
-                  ? formatPriceCents(item.linePriceCents, item.currency)
-                  : '—'}
-              </Text>
-              <View
-                style={[
-                  styles.bucketMiniBadge,
-                  { backgroundColor: bTheme.bg },
-                ]}
-              >
-                <Text style={[styles.bucketMiniText, { color: bTheme.color }]}>
-                  {bTheme.shortLabel}
-                </Text>
-              </View>
-            </View>
-          </View>
-
-          {/* Signal Indicators: Global EDHREC + Watchlist Commander Hits */}
-          <View style={styles.entrySignalsRow}>
-            {item.oracle?.edhrecRank !== null && item.oracle?.edhrecRank !== undefined && (
-              <View
-                style={[
-                  styles.signalChip,
-                  {
-                    backgroundColor: scheme.badgeTones.purple.bg,
-                  },
-                ]}
-              >
-                <Text style={[styles.signalChipText, { color: scheme.badgeTones.purple.text }]}>
-                  EDH #{item.oracle.edhrecRank}
-                  {item.oracle.globalPlayratePct !== null
-                    ? ` · ${Math.round(item.oracle.globalPlayratePct)}%`
-                    : ''}
-                </Text>
-              </View>
-            )}
-
-            {topHit && (
-              <View
-                style={[
-                  styles.signalChip,
-                  {
-                    backgroundColor: scheme.badgeTones.cyan.bg,
-                  },
-                ]}
-              >
-                <Text
-                  style={[styles.signalChipText, { color: scheme.badgeTones.cyan.text }]}
-                  numberOfLines={1}
-                >
-                  {topHit.commanderName} {Math.round(topHit.inclusionPct)}% (
-                  {Math.round(topHit.synergy * 100) >= 0 ? '+' : ''}
-                  {Math.round(topHit.synergy * 100)}%)
-                  {extraHitCount > 0 ? ` +${extraHitCount}` : ''}
-                </Text>
-              </View>
-            )}
-
-            {item.entry.notes && (
-              <Text style={styles.notesPreview} numberOfLines={1}>
-                “{item.entry.notes}”
-              </Text>
-            )}
-          </View>
-        </Pressable>
-      );
-    },
-    [scheme, styles],
-  );
-
-  const openedValuation = openedContainer
-    ? valuationsByContainerId[openedContainer.id]
-    : undefined;
+  const activeFilterChips: Array<{ key: string; label: string; onClear: () => void }> = [];
+  if (finishFilter !== 'all') {
+    activeFilterChips.push({
+      key: 'finish',
+      label:
+        finishFilter === 'nonfoil'
+          ? 'Normal'
+          : finishFilter === 'foil'
+            ? 'Foil'
+            : 'Etched',
+      onClear: () => setFinishFilter('all'),
+    });
+  }
+  if (bucketFilter !== 'all') {
+    activeFilterChips.push({
+      key: 'bucket',
+      label: scheme.buckets[bucketFilter].shortLabel,
+      onClear: () => setBucketFilter('all'),
+    });
+  }
+  if (priceFloorCents > 0) {
+    activeFilterChips.push({
+      key: 'floor',
+      label: `${currencySymbol}${priceFloorCents / 100}+`,
+      onClear: () => setPriceFloorCents(0),
+    });
+  }
 
   return (
     <View style={styles.screen}>
-      {/* Persistent Top Action Header */}
-      <View style={styles.topActionBar}>
-        <View style={styles.marketplacePill}>
-          <Ionicons name="pricetag-outline" size={13} color={scheme.signals.green.fg} />
-          <Text style={styles.marketplacePillText}>
-            {PROVIDER_DISPLAY_NAMES[pricingProvider]} ({defaultCurrency})
-          </Text>
-        </View>
+      {!drillTarget ? (
+        /* ================== HUB VIEW ================== */
+        <View style={styles.flexOne}>
+          <View
+            style={[
+              styles.hubTopBar,
+              { paddingTop: Math.max(insets.top, tokens.space.sm) + 4 },
+            ]}
+          >
+            <View style={styles.hubTitleCol}>
+              <Text style={styles.hubTitle}>Collection</Text>
+              <Text style={styles.hubSubtitle} numberOfLines={1}>
+                {PROVIDER_DISPLAY_NAMES[pricingProvider]} · {PRICE_METRIC_LABELS[priceMetric]} (
+                {defaultCurrency})
+              </Text>
+            </View>
+            <View style={styles.topBarActions}>
+              <Pressable
+                onPress={() => setGlobalSearchOpen(true)}
+                hitSlop={6}
+                style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Search all binders, lists, and decks"
+              >
+                <Ionicons name="search-outline" size={21} color={scheme.onSurface} />
+              </Pressable>
+              <Pressable
+                onPress={() => handleOpenImport(null)}
+                hitSlop={6}
+                style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Import or triage CSV"
+              >
+                <Ionicons name="cloud-upload-outline" size={21} color={scheme.onSurface} />
+              </Pressable>
+              <Pressable
+                onPress={() => setHubMenuOpen(true)}
+                hitSlop={6}
+                style={({ pressed }) => [styles.iconBtn, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Collection options"
+              >
+                <Ionicons name="ellipsis-vertical" size={20} color={scheme.onSurface} />
+              </Pressable>
+            </View>
+          </View>
 
-        <Pressable
-          onPress={() => setCsvModalVisible(true)}
-          style={({ pressed }) => [styles.importCsvBtn, pressed && styles.pressed]}
-          accessibilityRole="button"
-          accessibilityLabel="Import or Triage CSV"
-        >
-          <Ionicons name="cloud-upload-outline" size={16} color={scheme.onPrimary} />
-          <Text style={styles.importCsvBtnText}>Import / Triage CSV</Text>
-        </Pressable>
-      </View>
-
-      {!openedContainer ? (
-        /* ================== CONTAINERS OVERVIEW ================== */
-        <View style={styles.overviewWrap}>
           <ContainerList
             containers={containers}
             valuationsByContainerId={valuationsByContainerId}
-            activeSegment={activeSegment}
-            onChangeSegment={setActiveSegment}
-            selectedContainerId={openedContainerId}
+            portfolioBreakdown={portfolioBreakdown}
             pricingProvider={pricingProvider}
             priceMetric={priceMetric}
             onSelectContainer={handleOpenContainer}
+            onSelectTriagePile={handleOpenTriagePile}
             onCreateContainer={(name, type) => createContainer(name, type)}
             onRenameContainer={(id, name) => renameContainer(id, name)}
             onDeleteContainer={handleDeleteContainer}
+            onExportContainer={handleExportContainer}
+            onImportIntoContainer={(container) => handleOpenImport(container.id)}
+            createRequestKey={createRequestKey}
           />
         </View>
       ) : (
-        /* ================== CONTAINER DRILL-DOWN ================== */
-        <View style={styles.detailWrap}>
-          {/* Container Header */}
-          <View style={styles.detailHeaderCard}>
-            <View style={styles.detailHeaderTop}>
-              <Pressable
-                onPress={() => setOpenedContainerId(null)}
-                style={styles.backToListBtn}
-                accessibilityLabel="Back to containers"
-              >
-                <Ionicons name="chevron-back" size={18} color={scheme.primary} />
-                <Text style={styles.backToListText}>Containers</Text>
-              </Pressable>
-
-              {openedContainer.type === 'list' && (
-                <View style={styles.detailExcludedBadge}>
-                  <Text style={styles.detailExcludedText}>Excluded from owned</Text>
-                </View>
-              )}
-            </View>
-
-            <View style={styles.detailTitleRow}>
-              <View style={styles.detailTitleCol}>
-                <Text style={styles.detailTitle} numberOfLines={1}>
-                  {openedContainer.name}
-                </Text>
-                <Text style={styles.detailSubtitle}>
-                  {(openedValuation?.totalCards ?? 0).toLocaleString()} cards ·{' '}
-                  {openedValuation?.uniqueEntries ?? 0} unique · {openedContainer.type.toUpperCase()}
-                </Text>
-              </View>
-              <View style={styles.detailValueCol}>
-                <Text style={styles.detailTotalValue}>
-                  {formatPriceCents(
-                    openedValuation?.totalValueCents ?? 0,
-                    openedValuation?.currency ?? defaultCurrency,
-                  )}
-                </Text>
-                <Text style={styles.detailProviderSub}>
-                  {PROVIDER_SHORT_LABELS[pricingProvider]} · {priceMetric.toUpperCase()}
-                </Text>
-              </View>
-            </View>
-
-            {/* 1-Tap Moxfield, TCGplayer & ManaBox Export Actions */}
-            <View style={styles.exportBtnRow}>
-              <Pressable
-                onPress={() =>
-                  setExportSheetState({
-                    defaultFormat:
-                      openedContainer.type === 'deck' ? 'moxfield_text' : 'moxfield_csv',
-                  })
-                }
-                android_ripple={{ color: scheme.ripple, borderless: false }}
-                style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
-              >
-                <Ionicons name="share-outline" size={14} color={scheme.onPrimaryContainer} />
-                <Text style={styles.exportBtnText} numberOfLines={1}>
-                  Moxfield
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() =>
-                  setExportSheetState({ defaultFormat: 'tcgplayer_mass_entry' })
-                }
-                android_ripple={{ color: scheme.ripple, borderless: false }}
-                style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
-              >
-                <Ionicons name="cart-outline" size={14} color={scheme.onPrimaryContainer} />
-                <Text style={styles.exportBtnText} numberOfLines={1}>
-                  TCGplayer
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => setExportSheetState({ defaultFormat: 'manabox_csv' })}
-                android_ripple={{ color: scheme.ripple, borderless: false }}
-                style={({ pressed }) => [styles.exportBtn, pressed && styles.pressed]}
-              >
-                <Ionicons name="ellipsis-horizontal" size={14} color={scheme.onPrimaryContainer} />
-                <Text style={styles.exportBtnText} numberOfLines={1}>
-                  More / CSV
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-
-          {/* Search & Multi-Facet Filter Bar */}
-          <View style={styles.filterSection}>
-            <View style={styles.searchBox}>
-              <Ionicons name="search-outline" size={18} color={scheme.onSurfaceVariant} />
-              <TextInput
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                placeholder="Search cards, set, notes, commander..."
-                placeholderTextColor={scheme.onSurfaceVariant}
-                style={styles.searchInput}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-              {searchQuery.length > 0 && (
-                <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
-                  <Ionicons name="close-circle" size={18} color={scheme.onSurfaceVariant} />
-                </Pressable>
-              )}
-            </View>
-
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.filterChipRow}
+        /* ================== DRILL-DOWN VIEW (CONTAINER / PILE) ================== */
+        <View style={styles.flexOne}>
+          {/* Native M3 Top App Bar */}
+          {selectMode ? (
+            <View
+              style={[
+                styles.detailTopBar,
+                styles.selectTopBar,
+                { paddingTop: Math.max(insets.top, tokens.space.sm) + 2 },
+              ]}
             >
-              {/* Finish Filter */}
-              {(
-                [
-                  { key: 'all', label: 'All Finishes' },
-                  { key: 'nonfoil', label: 'Normal' },
-                  { key: 'foil', label: 'Foil' },
-                  { key: 'etched', label: 'Etched' },
-                ] as const
-              ).map((opt) => {
-                const active = finishFilter === opt.key;
-                return (
-                  <Pressable
-                    key={`finish-${opt.key}`}
-                    onPress={() => setFinishFilter(opt.key)}
-                    style={[styles.filterChip, active && styles.filterChipActive]}
-                  >
-                    <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-
-              <View style={styles.filterDivider} />
-
-              {/* Bucket Filter */}
-              {(
-                [
-                  { key: 'all', label: 'All Buckets' },
-                  { key: 'sell', label: 'Sell' },
-                  { key: 'commander', label: 'Commander' },
-                  { key: 'staple', label: 'Staple' },
-                  { key: 'bulk', label: 'Bulk' },
-                ] as const
-              ).map((opt) => {
-                const active = bucketFilter === opt.key;
-                return (
-                  <Pressable
-                    key={`bucket-${opt.key}`}
-                    onPress={() => setBucketFilter(opt.key)}
-                    style={[styles.filterChip, active && styles.filterChipActive]}
-                  >
-                    <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-
-              <View style={styles.filterDivider} />
-
-              {/* Price Floor Filter */}
-              {PRICE_FLOOR_OPTIONS.map((floor) => {
-                const active = priceFloorCents === floor;
-                const label = floor === 0 ? 'Any Price' : `${currencySymbol}${floor / 100}+`;
-                return (
-                  <Pressable
-                    key={`price-${floor}`}
-                    onPress={() => setPriceFloorCents(floor)}
-                    style={[styles.filterChip, active && styles.filterChipActive]}
-                  >
-                    <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-
-          {/* Entries FlatList */}
-          <FlatList
-            data={filteredEntries}
-            keyExtractor={(item) => String(item.entry.id)}
-            renderItem={renderEntryRow}
-            contentContainerStyle={styles.entriesListContent}
-            showsVerticalScrollIndicator={false}
-            ListEmptyComponent={
-              <View style={styles.emptyEntries}>
-                <Ionicons name="albums-outline" size={32} color={scheme.onSurfaceVariant} />
-                <Text style={styles.emptyEntriesTitle}>
-                  {enrichedEntries.length === 0
-                    ? 'This container is empty'
-                    : 'No entries match your filters'}
-                </Text>
-                <Text style={styles.emptyEntriesSub}>
-                  {enrichedEntries.length === 0
-                    ? 'Scan cards, add from Search, or tap "Import / Triage CSV" above.'
-                    : 'Try clearing your search text or filter chips.'}
+              <View style={styles.selectTopLeft}>
+                <Pressable
+                  onPress={() => {
+                    setSelectMode(false);
+                    setSelectedIds([]);
+                  }}
+                  hitSlop={6}
+                  style={styles.iconBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Exit selection mode"
+                >
+                  <Ionicons name="close" size={22} color={scheme.onSurface} />
+                </Pressable>
+                <Text style={styles.selectCountTitle}>
+                  {selectedIds.length} selected
                 </Text>
               </View>
+              <Pressable
+                onPress={handleSelectAllVisible}
+                hitSlop={8}
+                style={styles.selectAllBtn}
+              >
+                <Text style={styles.selectAllText}>
+                  {filteredEntries.length > 0 &&
+                  selectedIds.length === filteredEntries.length
+                    ? 'Clear'
+                    : 'Select All'}
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View
+              style={[
+                styles.detailTopBar,
+                { paddingTop: Math.max(insets.top, tokens.space.sm) + 2 },
+              ]}
+            >
+              <Pressable
+                onPress={handleBackToHub}
+                hitSlop={6}
+                style={styles.iconBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Back to Collection hub"
+              >
+                <Ionicons name="arrow-back" size={22} color={scheme.onSurface} />
+              </Pressable>
+
+              <Pressable
+                onPress={() => setSwitcherOpen(true)}
+                style={({ pressed }) => [styles.switcherTrigger, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="Switch binder, list, deck, or triage pile"
+              >
+                <View style={styles.switcherTitleRow}>
+                  <Text style={styles.detailTitle} numberOfLines={1}>
+                    {drillTitle}
+                  </Text>
+                  <Ionicons
+                    name="chevron-down"
+                    size={16}
+                    color={scheme.onSurfaceVariant}
+                  />
+                </View>
+                <Text
+                  style={[
+                    styles.detailSubtitle,
+                    openedContainer?.type === 'list' && { color: scheme.signals.staple.fg },
+                    isPileView &&
+                      openedPileBucket !== null && {
+                        color: scheme.buckets[openedPileBucket].color,
+                      },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {drillSubtitle}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() =>
+                  setDisplayMode((prev) => (prev === 'list' ? 'grid' : 'list'))
+                }
+                hitSlop={6}
+                style={styles.iconBtn}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  displayMode === 'list'
+                    ? 'Switch to 3-column binder grid'
+                    : 'Switch to list view'
+                }
+              >
+                <Ionicons
+                  name={displayMode === 'list' ? 'grid-outline' : 'list-outline'}
+                  size={20}
+                  color={scheme.onSurface}
+                />
+              </Pressable>
+
+              <Pressable
+                onPress={handleExportActiveDrill}
+                android_ripple={{ color: scheme.ripple }}
+                style={({ pressed }) => [styles.exportPill, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel={`Export ${drillTitle}`}
+              >
+                <Text style={styles.exportPillText}>Export</Text>
+                <Ionicons name="open-outline" size={12} color={scheme.onPrimaryContainer} />
+              </Pressable>
+
+              <Pressable
+                onPress={() => setDetailMenuOpen(true)}
+                hitSlop={6}
+                style={styles.iconBtn}
+                accessibilityRole="button"
+                accessibilityLabel="More space options"
+              >
+                <Ionicons name="ellipsis-vertical" size={19} color={scheme.onSurface} />
+              </Pressable>
+            </View>
+          )}
+
+          {/* Slim 1-Row Valuation Strip */}
+          <View style={styles.valuationStrip}>
+            <Text style={styles.valuationLeft} numberOfLines={1}>
+              {isDeckView
+                ? `${formatCardCount(drillTotals.totalCards)} · ${drillTotals.ownedUnique} owned · ${drillTotals.missingUnique} missing`
+                : `${formatCardCount(drillTotals.totalCards)} · ${formatUniqueCount(rawDrillEntries.length)}`}
+            </Text>
+            <View style={styles.valuationRight}>
+              <Text style={styles.valuationTotal}>
+                {formatPriceCents(drillTotals.totalValueCents, drillTotals.currency)}
+              </Text>
+              <Text style={styles.valuationProvider}>
+                {PROVIDER_SHORT_LABELS[pricingProvider]} {PRICE_METRIC_LABELS[priceMetric]}
+              </Text>
+            </View>
+          </View>
+
+          {/* Search, Sort & Filter Row */}
+          <View style={styles.controlsWrap}>
+            <View style={styles.searchControlRow}>
+              <View style={styles.searchBox}>
+                <Ionicons name="search-outline" size={17} color={scheme.onSurfaceVariant} />
+                <TextInput
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  placeholder={`Search ${drillTitle}...`}
+                  placeholderTextColor={scheme.onSurfaceVariant}
+                  style={styles.searchInput}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                {searchQuery.length > 0 ? (
+                  <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+                    <Ionicons
+                      name="close-circle"
+                      size={17}
+                      color={scheme.onSurfaceVariant}
+                    />
+                  </Pressable>
+                ) : null}
+              </View>
+
+              <Pressable
+                onPress={() => setSortKey((prev) => nextCollectionSort(prev))}
+                android_ripple={{ color: scheme.ripple }}
+                style={({ pressed }) => [styles.controlPill, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel={`Sort by ${SORT_LABELS[sortKey]}`}
+              >
+                <Ionicons
+                  name="swap-vertical-outline"
+                  size={15}
+                  color={scheme.onSurface}
+                />
+                <Text style={styles.controlPillText} numberOfLines={1}>
+                  {SORT_LABELS[sortKey]}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setFilterSheetOpen(true)}
+                android_ripple={{ color: scheme.ripple }}
+                style={({ pressed }) => [
+                  styles.controlPill,
+                  activeFilterCount > 0 && styles.controlPillActive,
+                  pressed && styles.pressed,
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Open filters"
+              >
+                <Ionicons
+                  name="options-outline"
+                  size={15}
+                  color={
+                    activeFilterCount > 0 ? scheme.onPrimaryContainer : scheme.onSurface
+                  }
+                />
+                {activeFilterCount > 0 ? (
+                  <Text style={styles.controlPillTextActive}>{activeFilterCount}</Text>
+                ) : null}
+              </Pressable>
+            </View>
+
+            {isDeckView || activeFilterChips.length > 0 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.activeChipsRow}
+              >
+                {isDeckView ? (
+                  <Pressable
+                    onPress={() => setMissingOnly((prev) => !prev)}
+                    style={[
+                      styles.missingFilterPill,
+                      missingOnly && styles.missingFilterPillActive,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: missingOnly }}
+                  >
+                    <Text
+                      style={[
+                        styles.missingFilterText,
+                        missingOnly && styles.missingFilterTextActive,
+                      ]}
+                    >
+                      Missing only ({drillTotals.missingUnique})
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {activeFilterChips.map((chip) => (
+                  <Pressable
+                    key={chip.key}
+                    onPress={chip.onClear}
+                    style={styles.activeFilterChip}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Clear ${chip.label} filter`}
+                  >
+                    <Text style={styles.activeFilterChipText}>{chip.label}</Text>
+                    <Ionicons name="close" size={12} color={scheme.onPrimaryContainer} />
+                  </Pressable>
+                ))}
+              </ScrollView>
+            ) : null}
+          </View>
+
+          {/* Entries List / 3-Column Visual Binder Grid */}
+          <FlatList
+            key={displayMode}
+            data={filteredEntries}
+            numColumns={displayMode === 'grid' ? 3 : 1}
+            keyExtractor={(item) => String(item.entry.id)}
+            columnWrapperStyle={displayMode === 'grid' ? styles.gridRow : undefined}
+            contentContainerStyle={[
+              displayMode === 'grid' ? styles.gridContent : styles.listContent,
+              selectMode && selectedIds.length > 0 && { paddingBottom: 88 },
+            ]}
+            showsVerticalScrollIndicator={false}
+            renderItem={({ item }) =>
+              displayMode === 'grid' ? (
+                <CollectionEntryGridTile
+                  item={item}
+                  isDeck={isDeckView}
+                  selectMode={selectMode}
+                  selected={selectedIds.includes(item.entry.id)}
+                  onPress={handleCardPress}
+                  onLongPress={handleCardLongPress}
+                />
+              ) : (
+                <CollectionEntryRow
+                  item={item}
+                  isDeck={isDeckView}
+                  showSourceContainer={isPileView}
+                  selectMode={selectMode}
+                  selected={selectedIds.includes(item.entry.id)}
+                  qtyExpanded={expandedQtyId === item.entry.id}
+                  onPress={handleCardPress}
+                  onLongPress={handleCardLongPress}
+                  onToggleQtyExpand={(id) =>
+                    setExpandedQtyId((prev) => (prev === id ? null : id))
+                  }
+                  onStepQuantity={handleStepQuantity}
+                />
+              )
+            }
+            ListEmptyComponent={
+              rawDrillEntries.length === 0 ? (
+                <View style={styles.emptyBox}>
+                  <View style={styles.emptyIconCircle}>
+                    <Ionicons
+                      name="albums-outline"
+                      size={28}
+                      color={scheme.onSurfaceVariant}
+                    />
+                  </View>
+                  <Text style={styles.emptyTitle}>
+                    {isPileView
+                      ? `No ${drillTitle} cards yet`
+                      : `${drillTitle} is empty`}
+                  </Text>
+                  <Text style={styles.emptySub}>
+                    {isPileView
+                      ? 'Scan cards or adjust your flagging preset rules in Settings.'
+                      : 'Add cards right away using the scanner, search, or a CSV import.'}
+                  </Text>
+                  {!isPileView ? (
+                    <View style={styles.emptyActions}>
+                      <Pressable
+                        onPress={() => router.navigate('/(tabs)/scan')}
+                        style={({ pressed }) => [
+                          styles.emptyPrimaryBtn,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Ionicons name="scan-outline" size={16} color={scheme.onPrimary} />
+                        <Text style={styles.emptyPrimaryBtnText}>Scan Cards</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => router.navigate('/(tabs)/search')}
+                        style={({ pressed }) => [
+                          styles.emptyTonalBtn,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Ionicons
+                          name="search-outline"
+                          size={16}
+                          color={scheme.onPrimaryContainer}
+                        />
+                        <Text style={styles.emptyTonalBtnText}>Search &amp; Add</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => handleOpenImport(openedContainer?.id ?? null)}
+                        style={({ pressed }) => [
+                          styles.emptyNeutralBtn,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Ionicons
+                          name="cloud-upload-outline"
+                          size={16}
+                          color={scheme.onSurface}
+                        />
+                        <Text style={styles.emptyNeutralBtnText}>Import CSV</Text>
+                      </Pressable>
+                    </View>
+                  ) : null}
+                </View>
+              ) : (
+                <View style={styles.emptyBox}>
+                  <Ionicons
+                    name="filter-outline"
+                    size={28}
+                    color={scheme.onSurfaceVariant}
+                  />
+                  <Text style={styles.emptyTitle}>No matching cards</Text>
+                  <Text style={styles.emptySub}>
+                    Clear your search text or active filters to see all entries.
+                  </Text>
+                  <Pressable
+                    onPress={resetDrillState}
+                    style={({ pressed }) => [
+                      styles.emptyTonalBtn,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.emptyTonalBtnText}>Clear Filters</Text>
+                  </Pressable>
+                </View>
+              )
             }
           />
+
+          {/* Docked Batch Action Bar */}
+          {selectMode && selectedIds.length > 0 ? (
+            <View style={styles.batchBar}>
+              <Text style={styles.batchCount}>{selectedIds.length} sel.</Text>
+              <View style={styles.batchActions}>
+                <Pressable
+                  onPress={() => setBatchMoveOpen(true)}
+                  android_ripple={{ color: scheme.ripple }}
+                  style={styles.batchMoveBtn}
+                >
+                  <Ionicons
+                    name="arrow-forward-outline"
+                    size={14}
+                    color={scheme.onPrimaryContainer}
+                  />
+                  <Text style={styles.batchMoveText}>Move to…</Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleBatchExport}
+                  android_ripple={{ color: scheme.ripple }}
+                  style={styles.batchNeutralBtn}
+                >
+                  <Text style={styles.batchNeutralText}>Export</Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleConfirmBatchDelete}
+                  android_ripple={{ color: scheme.ripple }}
+                  style={styles.batchDeleteBtn}
+                  accessibilityLabel="Delete selected entries"
+                >
+                  <Ionicons name="trash-outline" size={16} color={scheme.onErrorContainer} />
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
         </View>
       )}
+
+      {/* Hub Overflow Sheet (⋮) */}
+      <Modal
+        visible={hubMenuOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setHubMenuOpen(false)}
+      >
+        <View style={styles.sheetBackdrop}>
+          <Pressable
+            style={styles.backdropDismiss}
+            onPress={() => setHubMenuOpen(false)}
+          />
+          <View
+            style={[
+              styles.bottomSheet,
+              { paddingBottom: Math.max(insets.bottom, tokens.space.lg) },
+            ]}
+          >
+            <View style={styles.dragHandle} />
+            <Text style={styles.sheetTitle}>Collection Options</Text>
+            <View style={styles.sheetActionList}>
+              <Pressable
+                onPress={() => {
+                  setHubMenuOpen(false);
+                  handleOpenImport(null);
+                }}
+                style={styles.sheetActionRow}
+              >
+                <Ionicons name="cloud-upload-outline" size={18} color={scheme.onSurface} />
+                <Text style={styles.sheetActionText}>Import / Triage CSV</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setHubMenuOpen(false);
+                  setCreateRequestKey((k) => k + 1);
+                }}
+                style={styles.sheetActionRow}
+              >
+                <Ionicons name="add-circle-outline" size={18} color={scheme.onSurface} />
+                <Text style={styles.sheetActionText}>New Binder / Wishlist / Deck</Text>
+              </Pressable>
+              <View style={styles.sheetInfoRow}>
+                <Text style={styles.sheetInfoText}>
+                  Active pricing:{' '}
+                  <Text style={styles.sheetInfoStrong}>
+                    {PROVIDER_DISPLAY_NAMES[pricingProvider]} ·{' '}
+                    {PRICE_METRIC_LABELS[priceMetric]} ({defaultCurrency})
+                  </Text>
+                  . Change anytime in Settings.
+                </Text>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Drill-Down Overflow Sheet (⋮) */}
+      <Modal
+        visible={detailMenuOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setDetailMenuOpen(false)}
+      >
+        <View style={styles.sheetBackdrop}>
+          <Pressable
+            style={styles.backdropDismiss}
+            onPress={() => setDetailMenuOpen(false)}
+          />
+          <View
+            style={[
+              styles.bottomSheet,
+              { paddingBottom: Math.max(insets.bottom, tokens.space.lg) },
+            ]}
+          >
+            <View style={styles.dragHandle} />
+            <Text style={styles.sheetTitle} numberOfLines={1}>
+              {drillTitle}
+            </Text>
+            <View style={styles.sheetActionList}>
+              <Pressable
+                onPress={() => {
+                  setDetailMenuOpen(false);
+                  handleEnterBatchSelect();
+                }}
+                style={styles.sheetActionRow}
+              >
+                <Ionicons name="checkbox-outline" size={18} color={scheme.onSurface} />
+                <Text style={styles.sheetActionText}>Select multiple cards</Text>
+              </Pressable>
+              {openedContainer ? (
+                <>
+                  <Pressable
+                    onPress={() => {
+                      const id = openedContainer.id;
+                      setDetailMenuOpen(false);
+                      handleOpenImport(id);
+                    }}
+                    style={styles.sheetActionRow}
+                  >
+                    <Ionicons
+                      name="cloud-upload-outline"
+                      size={18}
+                      color={scheme.onSurface}
+                    />
+                    <Text style={styles.sheetActionText} numberOfLines={1}>
+                      Import CSV into {openedContainer.name}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      const target = openedContainer;
+                      setDetailMenuOpen(false);
+                      setRenamingContainer(target);
+                      setRenameDraft(target.name);
+                    }}
+                    style={styles.sheetActionRow}
+                  >
+                    <Ionicons name="pencil-outline" size={18} color={scheme.onSurface} />
+                    <Text style={styles.sheetActionText}>Rename</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={handleDeleteOpenedContainer}
+                    style={[styles.sheetActionRow, styles.sheetActionDanger]}
+                  >
+                    <Ionicons
+                      name="trash-outline"
+                      size={18}
+                      color={scheme.onErrorContainer}
+                    />
+                    <Text style={styles.sheetActionDangerText}>
+                      Delete{' '}
+                      {openedContainer.type === 'list'
+                        ? 'Wishlist'
+                        : openedContainer.type === 'deck'
+                          ? 'Deck'
+                          : 'Binder'}
+                    </Text>
+                  </Pressable>
+                </>
+              ) : null}
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Batch Move Destination Modal */}
+      <Modal
+        visible={batchMoveOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setBatchMoveOpen(false)}
+      >
+        <View style={styles.sheetBackdrop}>
+          <Pressable
+            style={styles.backdropDismiss}
+            onPress={() => setBatchMoveOpen(false)}
+          />
+          <View
+            style={[
+              styles.bottomSheet,
+              { paddingBottom: Math.max(insets.bottom, tokens.space.lg) },
+            ]}
+          >
+            <View style={styles.dragHandle} />
+            <Text style={styles.sheetTitle}>
+              Move {selectedIds.length} card{selectedIds.length === 1 ? '' : 's'}
+            </Text>
+            <ScrollView style={styles.moveListScroll} showsVerticalScrollIndicator={false}>
+              <View style={styles.sheetActionList}>
+                {containers.map((container) => (
+                  <Pressable
+                    key={container.id}
+                    onPress={() => handleConfirmBatchMove(container)}
+                    style={styles.moveDestRow}
+                  >
+                    <Text style={styles.sheetActionText} numberOfLines={1}>
+                      {container.name}
+                    </Text>
+                    <Text style={styles.moveDestType}>
+                      {container.type === 'list'
+                        ? 'Wishlist'
+                        : container.type === 'deck'
+                          ? 'Deck'
+                          : 'Binder'}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Rename Modal (Drill-down overflow) */}
+      <Modal
+        visible={renamingContainer !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRenamingContainer(null)}
+      >
+        <View style={styles.dialogBackdrop}>
+          <View style={styles.dialogCard}>
+            <Text style={styles.dialogTitle}>Rename</Text>
+            <TextInput
+              value={renameDraft}
+              onChangeText={setRenameDraft}
+              placeholder="Name"
+              placeholderTextColor={scheme.onSurfaceVariant}
+              style={styles.dialogInput}
+              autoFocus
+              returnKeyType="done"
+              onSubmitEditing={handleConfirmRename}
+            />
+            <View style={styles.dialogButtons}>
+              <Pressable
+                onPress={() => setRenamingContainer(null)}
+                style={styles.dialogCancelBtn}
+              >
+                <Text style={styles.dialogCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable onPress={handleConfirmRename} style={styles.dialogPrimaryBtn}>
+                <Text style={styles.dialogPrimaryText}>Save</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Quick Switcher Sheet */}
+      <CollectionQuickSwitcher
+        visible={switcherOpen}
+        activeTarget={drillTarget}
+        containers={containers}
+        valuationsByContainerId={valuationsByContainerId}
+        portfolioBreakdown={portfolioBreakdown}
+        onSelectContainer={handleOpenContainer}
+        onSelectTriagePile={handleOpenTriagePile}
+        onClose={() => setSwitcherOpen(false)}
+      />
+
+      {/* Grouped Filter Sheet */}
+      <CollectionFilterSheet
+        visible={filterSheetOpen}
+        currencySymbol={currencySymbol}
+        finishFilter={finishFilter}
+        bucketFilter={bucketFilter}
+        priceFloorCents={priceFloorCents}
+        onChangeFinish={setFinishFilter}
+        onChangeBucket={setBucketFilter}
+        onChangePriceFloor={setPriceFloorCents}
+        onClearAll={() => {
+          setFinishFilter('all');
+          setBucketFilter('all');
+          setPriceFloorCents(0);
+        }}
+        onClose={() => setFilterSheetOpen(false)}
+      />
+
+      {/* Cross-Collection Global Search */}
+      <CollectionGlobalSearch
+        visible={globalSearchOpen}
+        allEntries={allEnrichedEntries}
+        onSelectEntry={(item) => setInspectEntryId(item.entry.id)}
+        onClose={() => setGlobalSearchOpen(false)}
+      />
 
       {/* Import & List Triage Modal */}
       <CsvTriageModal
         visible={csvModalVisible}
-        defaultContainerId={openedContainerId}
+        defaultContainerId={csvDefaultContainerId}
         onClose={() => setCsvModalVisible(false)}
         onCompleted={() => {
           if (hasAppServices()) {
@@ -807,7 +1499,30 @@ export default function CollectionScreen() {
         }}
       />
 
-      {/* Entry Editor Bottom Sheet */}
+      {/* Inspect-First Card Detail Sheet (links to Editor) */}
+      <CardDetailSheet
+        visible={inspectEntry !== null}
+        oracleId={inspectEntry?.entry.oracleId ?? null}
+        initialScryfallId={inspectEntry?.entry.scryfallId ?? null}
+        initialFinish={inspectEntry?.entry.finish}
+        onClose={() => setInspectEntryId(null)}
+        collectionEntryActionLabel={
+          inspectEntry
+            ? `Edit Entry (${inspectEntry.entry.quantity}× · ${inspectEntry.entry.condition} · Move)`
+            : undefined
+        }
+        onEditCollectionEntry={
+          inspectEntry
+            ? () => {
+                const targetId = inspectEntry.entry.id;
+                setInspectEntryId(null);
+                scheduleModalSwap(() => setEditingEntryId(targetId));
+              }
+            : undefined
+        }
+      />
+
+      {/* Entry Editor Bottom Sheet (links back to Card Detail Sheet) */}
       <CollectionEntryEditor
         visible={editingEntry !== null}
         entry={editingEntry?.entry ?? null}
@@ -819,23 +1534,28 @@ export default function CollectionScreen() {
         pricingProvider={pricingProvider}
         resolvePriceForFinish={resolvePriceForFinish}
         containers={containers}
-        onClose={() => setEditingEntry(null)}
+        onClose={() => setEditingEntryId(null)}
         onSave={handleSaveEntry}
         onDelete={handleDeleteEntry}
+        onInspectCard={
+          editingEntry
+            ? () => {
+                const targetId = editingEntry.entry.id;
+                setEditingEntryId(null);
+                scheduleModalSwap(() => setInspectEntryId(targetId));
+              }
+            : undefined
+        }
       />
 
       {/* Unified Export Bottom Sheet */}
       <ExportListSheet
-        visible={exportSheetState !== null && openedContainer !== null}
-        title={openedContainer?.name ?? 'Collection'}
-        items={fullExportItems}
-        filteredItems={
-          filteredExportItems.length !== fullExportItems.length
-            ? filteredExportItems
-            : undefined
-        }
-        defaultFormat={exportSheetState?.defaultFormat ?? 'moxfield_csv'}
-        onClose={() => setExportSheetState(null)}
+        visible={exportState !== null}
+        title={exportState?.title ?? 'Collection'}
+        items={exportState?.items ?? []}
+        filteredItems={exportState?.filteredItems}
+        defaultFormat={exportState?.defaultFormat ?? 'moxfield_csv'}
+        onClose={() => setExportState(null)}
       />
     </View>
   );
@@ -847,152 +1567,169 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       flex: 1,
       backgroundColor: scheme.surface,
     },
-    topActionBar: {
+    flexOne: {
+      flex: 1,
+    },
+    pressed: {
+      opacity: 0.8,
+    },
+    hubTopBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingLeft: tokens.space.lg,
+      paddingRight: tokens.space.sm,
+      paddingBottom: tokens.space.sm + 2,
+      gap: tokens.space.sm,
+    },
+    hubTitleCol: {
+      flex: 1,
+      gap: 1,
+    },
+    hubTitle: {
+      ...tokens.typeScale.headlineSmall,
+      color: scheme.onSurface,
+    },
+    hubSubtitle: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurfaceVariant,
+    },
+    topBarActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 2,
+    },
+    iconBtn: {
+      width: 38,
+      height: 38,
+      borderRadius: tokens.corner.full,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    detailTopBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: tokens.space.xs,
+      paddingBottom: tokens.space.sm,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: scheme.outlineVariant,
+      gap: 2,
+    },
+    selectTopBar: {
+      backgroundColor: scheme.surfaceContainer,
+      justifyContent: 'space-between',
+      paddingRight: tokens.space.md,
+    },
+    selectTopLeft: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.xs,
+    },
+    selectCountTitle: {
+      ...tokens.typeScale.titleMedium,
+      ...tokens.tabularNums,
+      color: scheme.onSurface,
+    },
+    selectAllBtn: {
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: tokens.space.xs + 2,
+    },
+    selectAllText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.primary,
+    },
+    switcherTrigger: {
+      flex: 1,
+      minWidth: 0,
+      paddingHorizontal: 4,
+      paddingVertical: 2,
+      borderRadius: tokens.corner.sm,
+    },
+    switcherTitleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+    },
+    detailTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+      flexShrink: 1,
+    },
+    detailSubtitle: {
+      ...tokens.typeScale.labelSmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurfaceVariant,
+    },
+    exportPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      height: 32,
+      paddingHorizontal: 10,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+      overflow: 'hidden',
+    },
+    exportPillText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    valuationStrip: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
       paddingHorizontal: tokens.space.lg,
-      paddingVertical: 10,
+      paddingVertical: 8,
       backgroundColor: scheme.surfaceContainerLow,
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderBottomColor: scheme.outlineVariant,
       gap: tokens.space.sm,
     },
-    marketplacePill: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 5,
-      paddingHorizontal: 10,
-      paddingVertical: 5,
-      borderRadius: tokens.corner.full,
-      backgroundColor: scheme.signals.green.bg,
-    },
-    marketplacePillText: {
-      ...tokens.typeScale.labelMedium,
-      color: scheme.signals.green.fg,
-      fontWeight: '600',
-    },
-    importCsvBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-      paddingHorizontal: 14,
-      minHeight: 36,
-      borderRadius: tokens.corner.full,
-      backgroundColor: scheme.primary,
-    },
-    importCsvBtnText: {
-      ...tokens.typeScale.labelMedium,
-      color: scheme.onPrimary,
-      fontWeight: '600',
-    },
-    pressed: {
-      opacity: 0.85,
-    },
-    overviewWrap: {
-      flex: 1,
-      padding: tokens.space.lg,
-    },
-    detailWrap: {
-      flex: 1,
-      paddingHorizontal: tokens.space.lg,
-      paddingTop: tokens.space.md,
-      gap: tokens.space.md,
-    },
-    detailHeaderCard: {
-      backgroundColor: scheme.surfaceContainerLow,
-      borderRadius: tokens.corner.lg,
-      padding: tokens.space.lg,
-      gap: tokens.space.sm,
-    },
-    detailHeaderTop: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-    },
-    backToListBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-      paddingVertical: 2,
-    },
-    backToListText: {
-      ...tokens.typeScale.labelLarge,
-      color: scheme.primary,
-    },
-    detailExcludedBadge: {
-      paddingHorizontal: tokens.space.sm,
-      paddingVertical: 2,
-      borderRadius: tokens.corner.full,
-      backgroundColor: scheme.signals.staple.bg,
-    },
-    detailExcludedText: {
-      ...tokens.typeScale.labelSmall,
-      color: scheme.signals.staple.fg,
-    },
-    detailTitleRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: tokens.space.sm,
-    },
-    detailTitleCol: {
-      flex: 1,
-      gap: 2,
-    },
-    detailTitle: {
-      ...tokens.typeScale.titleLarge,
-      color: scheme.onSurface,
-    },
-    detailSubtitle: {
+    valuationLeft: {
       ...tokens.typeScale.bodySmall,
       ...tokens.tabularNums,
       color: scheme.onSurfaceVariant,
+      flexShrink: 1,
     },
-    detailValueCol: {
-      alignItems: 'flex-end',
+    valuationRight: {
+      flexDirection: 'row',
+      alignItems: 'baseline',
+      gap: 6,
     },
-    detailTotalValue: {
-      ...tokens.typeScale.titleLarge,
+    valuationTotal: {
+      ...tokens.typeScale.titleSmall,
       ...tokens.tabularNums,
       color: scheme.signals.green.fg,
+      fontWeight: '700',
     },
-    detailProviderSub: {
-      ...tokens.typeScale.labelSmall,
+    valuationProvider: {
+      fontSize: 10,
+      lineHeight: 13,
       color: scheme.onSurfaceVariant,
     },
-    exportBtnRow: {
-      flexDirection: 'row',
+    controlsWrap: {
+      paddingHorizontal: tokens.space.lg,
+      paddingVertical: tokens.space.sm,
       gap: tokens.space.sm,
-      marginTop: tokens.space.xs,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: scheme.outlineVariant,
     },
-    exportBtn: {
-      flex: 1,
+    searchControlRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
       gap: 6,
-      minHeight: 38,
-      borderRadius: tokens.corner.full,
-      backgroundColor: scheme.primaryContainer,
-      overflow: 'hidden',
-    },
-    exportBtnText: {
-      ...tokens.typeScale.labelMedium,
-      color: scheme.onPrimaryContainer,
-      fontWeight: '600',
-    },
-    filterSection: {
-      gap: tokens.space.sm,
     },
     searchBox: {
+      flex: 1,
       flexDirection: 'row',
       alignItems: 'center',
       backgroundColor: scheme.surfaceContainerHigh,
       borderRadius: tokens.corner.full,
-      paddingHorizontal: 16,
-      height: 44,
-      gap: tokens.space.sm,
+      paddingHorizontal: 12,
+      height: 40,
+      gap: 6,
+      minWidth: 0,
     },
     searchInput: {
       flex: 1,
@@ -1000,165 +1737,364 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       color: scheme.onSurface,
       padding: 0,
     },
-    filterChipRow: {
-      gap: 6,
+    controlPill: {
+      flexDirection: 'row',
       alignItems: 'center',
-    },
-    filterChip: {
-      paddingHorizontal: 12,
-      minHeight: 32,
-      justifyContent: 'center',
-      borderRadius: tokens.corner.sm,
-      backgroundColor: 'transparent',
+      gap: 4,
+      height: 40,
+      paddingHorizontal: 10,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: scheme.outlineVariant,
+      overflow: 'hidden',
     },
-    filterChipActive: {
+    controlPillActive: {
       backgroundColor: scheme.primaryContainer,
       borderColor: 'transparent',
     },
-    filterChipText: {
-      ...tokens.typeScale.labelMedium,
-      color: scheme.onSurfaceVariant,
+    controlPillText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onSurface,
+      fontWeight: '600',
     },
-    filterChipTextActive: {
+    controlPillTextActive: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '700',
+    },
+    activeChipsRow: {
+      gap: 6,
+      alignItems: 'center',
+    },
+    missingFilterPill: {
+      paddingHorizontal: 10,
+      minHeight: 28,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainer,
+      justifyContent: 'center',
+    },
+    missingFilterPillActive: {
+      backgroundColor: scheme.errorContainer,
+    },
+    missingFilterText: {
+      ...tokens.typeScale.labelSmall,
+      ...tokens.tabularNums,
+      color: scheme.onSurfaceVariant,
+      fontWeight: '600',
+    },
+    missingFilterTextActive: {
+      color: scheme.onErrorContainer,
+    },
+    activeFilterChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 10,
+      minHeight: 28,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+    },
+    activeFilterChipText: {
+      ...tokens.typeScale.labelSmall,
       color: scheme.onPrimaryContainer,
       fontWeight: '600',
     },
-    filterDivider: {
-      width: StyleSheet.hairlineWidth,
-      height: 18,
-      backgroundColor: scheme.outlineVariant,
-      marginHorizontal: 2,
-    },
-    entriesListContent: {
+    listContent: {
       paddingBottom: tokens.space.xxl,
     },
-    entryCard: {
-      paddingVertical: 12,
-      paddingHorizontal: 4,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: scheme.outlineVariant,
-      gap: 6,
+    gridContent: {
+      paddingHorizontal: tokens.space.sm + 2,
+      paddingTop: tokens.space.sm,
+      paddingBottom: tokens.space.xxl,
     },
-    entryCardPressed: {
-      backgroundColor: scheme.surfaceContainerLow,
+    gridRow: {
+      gap: 2,
     },
-    entryTopRow: {
-      flexDirection: 'row',
+    emptyBox: {
       alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: tokens.space.xxl,
+      paddingHorizontal: tokens.space.xl,
       gap: tokens.space.sm,
     },
-    qtyPill: {
-      minWidth: 34,
-      paddingHorizontal: 6,
-      paddingVertical: 5,
-      borderRadius: tokens.corner.sm,
+    emptyIconCircle: {
+      width: 56,
+      height: 56,
+      borderRadius: 18,
       backgroundColor: scheme.surfaceContainerHigh,
       alignItems: 'center',
+      justifyContent: 'center',
+      marginBottom: 4,
     },
-    qtyPillText: {
+    emptyTitle: {
+      ...tokens.typeScale.titleMedium,
+      color: scheme.onSurface,
+      textAlign: 'center',
+    },
+    emptySub: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+      textAlign: 'center',
+      maxWidth: 280,
+    },
+    emptyActions: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      justifyContent: 'center',
+      gap: tokens.space.sm,
+      marginTop: tokens.space.sm,
+    },
+    emptyPrimaryBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: 38,
+      paddingHorizontal: 14,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+    },
+    emptyPrimaryBtnText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimary,
+      fontWeight: '600',
+    },
+    emptyTonalBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: 38,
+      paddingHorizontal: 14,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+    },
+    emptyTonalBtnText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    emptyNeutralBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: 38,
+      paddingHorizontal: 14,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainerHigh,
+    },
+    emptyNeutralBtnText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onSurface,
+      fontWeight: '600',
+    },
+    batchBar: {
+      position: 'absolute',
+      left: tokens.space.md,
+      right: tokens.space.md,
+      bottom: tokens.space.md,
+      backgroundColor: scheme.surfaceContainerHighest,
+      borderRadius: tokens.corner.lg,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: scheme.outlineVariant,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 10,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+      elevation: 6,
+      shadowColor: scheme.surfaceContainerLowest,
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.35,
+      shadowRadius: 8,
+    },
+    batchCount: {
       ...tokens.typeScale.labelLarge,
       ...tokens.tabularNums,
       color: scheme.onSurface,
     },
-    entryTitleCol: {
-      flex: 1,
-      gap: 2,
+    batchActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
     },
-    entryName: {
+    batchMoveBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      height: 34,
+      paddingHorizontal: 12,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+      overflow: 'hidden',
+    },
+    batchMoveText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
+    },
+    batchNeutralBtn: {
+      height: 34,
+      paddingHorizontal: 12,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.surfaceContainerLow,
+      justifyContent: 'center',
+      overflow: 'hidden',
+    },
+    batchNeutralText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onSurface,
+      fontWeight: '600',
+    },
+    batchDeleteBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.errorContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+      overflow: 'hidden',
+    },
+    sheetBackdrop: {
+      flex: 1,
+      backgroundColor: scheme.backdrop,
+      justifyContent: 'flex-end',
+    },
+    backdropDismiss: {
+      flex: 1,
+    },
+    bottomSheet: {
+      backgroundColor: scheme.surfaceContainerLow,
+      borderTopLeftRadius: tokens.corner.xl,
+      borderTopRightRadius: tokens.corner.xl,
+      paddingHorizontal: tokens.space.lg,
+      gap: tokens.space.md,
+      maxHeight: '75%',
+    },
+    dragHandle: {
+      alignSelf: 'center',
+      width: 32,
+      height: 4,
+      borderRadius: 2,
+      backgroundColor: scheme.outline,
+      marginTop: 12,
+      opacity: 0.6,
+    },
+    sheetTitle: {
       ...tokens.typeScale.titleMedium,
       color: scheme.onSurface,
     },
-    entrySubRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      flexWrap: 'wrap',
+    sheetActionList: {
       gap: 6,
     },
-    entryMeta: {
-      ...tokens.typeScale.bodySmall,
-      color: scheme.onSurfaceVariant,
+    sheetActionRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.md,
+      paddingHorizontal: tokens.space.md,
+      minHeight: 46,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
     },
-    finishTag: {
-      paddingHorizontal: 6,
-      paddingVertical: 1,
-      borderRadius: tokens.corner.full,
-      backgroundColor: scheme.signals.gold.bg,
+    sheetActionText: {
+      ...tokens.typeScale.bodyMedium,
+      color: scheme.onSurface,
+      fontWeight: '500',
+      flexShrink: 1,
     },
-    finishTagText: {
-      ...tokens.typeScale.labelSmall,
-      color: scheme.signals.gold.fg,
-      fontWeight: '600',
-    },
-    attrTag: {
-      paddingHorizontal: 6,
-      paddingVertical: 1,
-      borderRadius: tokens.corner.full,
+    sheetActionDanger: {
       backgroundColor: scheme.errorContainer,
     },
-    attrTagText: {
-      ...tokens.typeScale.labelSmall,
+    sheetActionDangerText: {
+      ...tokens.typeScale.bodyMedium,
       color: scheme.onErrorContainer,
       fontWeight: '600',
     },
-    entryPriceCol: {
-      alignItems: 'flex-end',
-      gap: 4,
+    sheetInfoRow: {
+      padding: tokens.space.md,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
     },
-    entryPriceText: {
-      ...tokens.typeScale.titleSmall,
-      ...tokens.tabularNums,
+    sheetInfoText: {
+      ...tokens.typeScale.bodySmall,
+      color: scheme.onSurfaceVariant,
+    },
+    sheetInfoStrong: {
       color: scheme.onSurface,
-    },
-    bucketMiniBadge: {
-      paddingHorizontal: 7,
-      paddingVertical: 2,
-      borderRadius: tokens.corner.full,
-    },
-    bucketMiniText: {
-      ...tokens.typeScale.labelSmall,
       fontWeight: '600',
     },
-    entrySignalsRow: {
+    moveListScroll: {
+      flexGrow: 0,
+    },
+    moveDestRow: {
       flexDirection: 'row',
-      flexWrap: 'wrap',
       alignItems: 'center',
-      gap: 6,
+      justifyContent: 'space-between',
+      paddingHorizontal: tokens.space.md,
+      minHeight: 46,
+      borderRadius: tokens.corner.md,
+      backgroundColor: scheme.surfaceContainer,
+      gap: tokens.space.sm,
     },
-    signalChip: {
-      paddingHorizontal: 8,
-      paddingVertical: 2,
-      borderRadius: tokens.corner.full,
-      maxWidth: '100%',
-    },
-    signalChipText: {
+    moveDestType: {
       ...tokens.typeScale.labelSmall,
-      fontWeight: '500',
-    },
-    notesPreview: {
-      ...tokens.typeScale.bodySmall,
-      fontStyle: 'italic',
       color: scheme.onSurfaceVariant,
-      flexShrink: 1,
     },
-    emptyEntries: {
+    dialogBackdrop: {
+      flex: 1,
+      backgroundColor: scheme.backdrop,
       alignItems: 'center',
       justifyContent: 'center',
-      paddingVertical: tokens.space.xxl,
-      paddingHorizontal: tokens.space.lg,
-      backgroundColor: scheme.surfaceContainerLow,
-      borderRadius: tokens.corner.lg,
-      gap: 6,
+      padding: tokens.space.xl,
     },
-    emptyEntriesTitle: {
-      ...tokens.typeScale.titleMedium,
+    dialogCard: {
+      width: '100%',
+      maxWidth: 380,
+      backgroundColor: scheme.surfaceContainerHigh,
+      borderRadius: tokens.corner.xl,
+      padding: tokens.space.xl,
+      gap: tokens.space.md,
+    },
+    dialogTitle: {
+      ...tokens.typeScale.titleLarge,
       color: scheme.onSurface,
     },
-    emptyEntriesSub: {
-      ...tokens.typeScale.bodySmall,
-      color: scheme.onSurfaceVariant,
-      textAlign: 'center',
+    dialogInput: {
+      backgroundColor: scheme.surface,
+      borderWidth: 1,
+      borderColor: scheme.outline,
+      borderRadius: tokens.corner.md,
+      paddingHorizontal: tokens.space.md,
+      paddingVertical: 10,
+      ...tokens.typeScale.bodyLarge,
+      color: scheme.onSurface,
+    },
+    dialogButtons: {
+      flexDirection: 'row',
+      justifyContent: 'flex-end',
+      gap: tokens.space.sm,
+    },
+    dialogCancelBtn: {
+      minHeight: 40,
+      paddingHorizontal: tokens.space.lg,
+      borderRadius: tokens.corner.full,
+      justifyContent: 'center',
+      backgroundColor: scheme.surfaceContainer,
+    },
+    dialogCancelText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.onSurface,
+    },
+    dialogPrimaryBtn: {
+      minHeight: 40,
+      paddingHorizontal: tokens.space.xl,
+      borderRadius: tokens.corner.full,
+      justifyContent: 'center',
+      backgroundColor: scheme.primary,
+    },
+    dialogPrimaryText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.onPrimary,
     },
   });
 }

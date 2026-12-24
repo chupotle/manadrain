@@ -610,4 +610,60 @@ describe('collectionStore & offline CSV / List Triage integration', () => {
     expect(tcgOut).toContain('Foil');
     expect(tcgOut).toContain('Japanese');
   });
+
+  it('supports atomic batch moveEntries and deleteEntries', () => {
+    const store = useCollectionStore.getState();
+    const { userRepo } = getAppServices();
+    const mainBinder = store.containers.find((c) => c.type === 'binder')!;
+    const wishlist = store.containers.find((c) => c.type === 'list')!;
+    const tradeBinder = store.createContainer('Trade Binder', 'binder');
+
+    const e1 = store.addEntry({
+      containerId: mainBinder.id,
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+      quantity: 2,
+    });
+    const e2 = store.addEntry({
+      containerId: mainBinder.id,
+      scryfallId: 'sf-2x2-413',
+      oracleId: 'orc-2x2-413',
+      quantity: 1,
+    });
+    const e3 = store.addEntry({
+      containerId: mainBinder.id,
+      scryfallId: 'sf-lim-dul-all',
+      oracleId: 'orc-lim-dul',
+      quantity: 3,
+    });
+
+    // Invalid destination container returns 0 without mutating rows
+    expect(store.moveEntries([e1.id], 999_999)).toBe(0);
+    expect(store.getEntriesForContainer(mainBinder.id)).toHaveLength(3);
+
+    // Move two entries from owned binder to wishlist -> ownedQty drops to 0, wishlistQty becomes 2
+    expect(store.moveEntries([e1.id, e2.id, e1.id], wishlist.id)).toBe(2);
+    expect(useCollectionStore.getState().getEntriesForContainer(mainBinder.id).map((e) => e.id)).toEqual([
+      e3.id,
+    ]);
+    expect(useCollectionStore.getState().getEntriesForContainer(wishlist.id)).toHaveLength(2);
+    expect(userRepo.getOwnershipSummary('orc-rhystic')).toMatchObject({
+      ownedQty: 0,
+      wishlistQty: 2,
+    });
+
+    // Move remaining entry to Trade Binder
+    expect(store.moveEntries([e3.id], tradeBinder.id)).toBe(1);
+    expect(useCollectionStore.getState().getEntriesForContainer(tradeBinder.id)).toHaveLength(1);
+    expect(userRepo.getOwnershipSummary('orc-lim-dul')).toMatchObject({
+      ownedQty: 3,
+      wishlistQty: 0,
+    });
+
+    // Empty delete is a no-op; batch delete removes only targeted entries
+    expect(store.deleteEntries([])).toBe(0);
+    expect(store.deleteEntries([e1.id, e2.id, e1.id])).toBe(2);
+    expect(useCollectionStore.getState().getEntriesForContainer(wishlist.id)).toHaveLength(0);
+    expect(useCollectionStore.getState().getEntriesForContainer(tradeBinder.id)).toHaveLength(1);
+  });
 });

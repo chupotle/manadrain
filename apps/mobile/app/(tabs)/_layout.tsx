@@ -165,7 +165,13 @@ export default function TabsLayout() {
           headerShown: false,
         }}
       />
-      <Tabs.Screen name="collection" options={{ title: 'Collection' }} />
+      <Tabs.Screen
+        name="collection"
+        options={{
+          title: 'Collection',
+          headerShown: false,
+        }}
+      />
       <Tabs.Screen name="settings" options={{ title: 'Settings' }} />
     </Tabs>
   );

@@ -71,6 +71,10 @@ export interface CardDetailSheetProps {
   liveCardData?: ScryfallLiveCard | null;
   onClose: () => void;
   onPrintingChanged?: (printing: Printing, finish: Finish) => void;
+  /** Optional CTA label shown in a docked footer bar to edit the linked collection entry. */
+  collectionEntryActionLabel?: string;
+  /** Optional handler invoked by the docked footer bar CTA (leaves Search screen unchanged). */
+  onEditCollectionEntry?: () => void;
 }
 
 export function CardDetailSheet({
@@ -81,6 +85,8 @@ export function CardDetailSheet({
   liveCardData,
   onClose,
   onPrintingChanged,
+  collectionEntryActionLabel,
+  onEditCollectionEntry,
 }: CardDetailSheetProps) {
   const insets = useSafeAreaInsets();
   const { scheme, tokens } = useTheme();
@@ -833,6 +839,31 @@ export function CardDetailSheet({
           </ScrollView>
         )}
 
+        {detail && onEditCollectionEntry ? (
+          <View
+            style={[
+              styles.collectionFooter,
+              { paddingBottom: Math.max(insets.bottom, tokens.space.md) },
+            ]}
+          >
+            <Pressable
+              onPress={onEditCollectionEntry}
+              android_ripple={{ color: scheme.ripple }}
+              accessibilityRole="button"
+              accessibilityLabel={collectionEntryActionLabel ?? 'Edit Entry'}
+              style={({ pressed }) => [
+                styles.collectionFooterBtn,
+                pressed && styles.btnPressed,
+              ]}
+            >
+              <Ionicons name="create-outline" size={18} color={scheme.onPrimary} />
+              <Text style={styles.collectionFooterBtnText} numberOfLines={1}>
+                {collectionEntryActionLabel ?? 'Edit Entry'}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {detail ? (
           <PrintingPicker
             visible={printingPickerOpen}
@@ -960,6 +991,28 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       alignItems: 'center',
       justifyContent: 'center',
       overflow: 'hidden',
+    },
+    collectionFooter: {
+      paddingHorizontal: tokens.space.lg,
+      paddingTop: tokens.space.sm + 2,
+      backgroundColor: scheme.surfaceContainerLow,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: scheme.outlineVariant,
+    },
+    collectionFooterBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.sm,
+      minHeight: 44,
+      paddingHorizontal: tokens.space.lg,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primary,
+      overflow: 'hidden',
+    },
+    collectionFooterBtnText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.onPrimary,
     },
     scroll: {
       flex: 1,
