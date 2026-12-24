@@ -1,3 +1,4 @@
+export * from './CollectionAddCardModal';
 export * from './CollectionEntryEditor';
 export * from './CollectionEntryViews';
 export * from './CollectionFilterSheet';

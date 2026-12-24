@@ -18,6 +18,7 @@ import {
   resolvePriceMetricCents,
   resolveSignalPriceCents,
   type CardPrice,
+  type CollectionEntry,
   type CommanderHit,
   type Container,
   type Currency,
@@ -41,8 +42,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import type { SwipeableMethods } from 'react-native-gesture-handler/ReanimatedSwipeable';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CardDetailSheet } from '../../src/components/cards/CardDetailSheet';
+import { CollectionAddCardModal } from '../../src/components/collection/CollectionAddCardModal';
 import { CollectionEntryEditor } from '../../src/components/collection/CollectionEntryEditor';
 import {
   CollectionEntryGridTile,
@@ -88,6 +91,7 @@ import {
 } from '../../src/utils';
 
 const MODAL_SWAP_DELAY_MS = 120;
+const UNDO_TIMEOUT_MS = 4500;
 
 export default function CollectionScreen() {
   const { scheme, tokens } = useTheme();
@@ -101,6 +105,7 @@ export default function CollectionScreen() {
   const createContainer = useCollectionStore((s) => s.createContainer);
   const renameContainer = useCollectionStore((s) => s.renameContainer);
   const deleteContainer = useCollectionStore((s) => s.deleteContainer);
+  const addEntry = useCollectionStore((s) => s.addEntry);
   const updateEntry = useCollectionStore((s) => s.updateEntry);
   const deleteEntry = useCollectionStore((s) => s.deleteEntry);
   const moveEntries = useCollectionStore((s) => s.moveEntries);
@@ -117,6 +122,7 @@ export default function CollectionScreen() {
   // Navigation & overlays
   const [drillTarget, setDrillTarget] = useState<CollectionDrillTarget | null>(null);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [addCardModalVisible, setAddCardModalVisible] = useState(false);
   const [hubMenuOpen, setHubMenuOpen] = useState(false);
   const [detailMenuOpen, setDetailMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -139,6 +145,14 @@ export default function CollectionScreen() {
   const [inspectEntryId, setInspectEntryId] = useState<number | null>(null);
   const [editingEntryId, setEditingEntryId] = useState<number | null>(null);
   const modalSwapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Swipe-to-remove undo snackbar & single-open row ref
+  const [undoBanner, setUndoBanner] = useState<{
+    entry: CollectionEntry;
+    cardName: string;
+  } | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openSwipeableRef = useRef<SwipeableMethods | null>(null);
 
   // Drill-down controls
   const [searchQuery, setSearchQuery] = useState('');
@@ -169,10 +183,28 @@ export default function CollectionScreen() {
       if (modalSwapTimerRef.current) {
         clearTimeout(modalSwapTimerRef.current);
       }
+      if (undoTimerRef.current) {
+        clearTimeout(undoTimerRef.current);
+      }
     };
   }, []);
 
+  const closeOpenSwipeable = useCallback(() => {
+    if (openSwipeableRef.current) {
+      openSwipeableRef.current.close();
+      openSwipeableRef.current = null;
+    }
+  }, []);
+
+  const handleSwipeWillOpen = useCallback((methods: SwipeableMethods) => {
+    if (openSwipeableRef.current && openSwipeableRef.current !== methods) {
+      openSwipeableRef.current.close();
+    }
+    openSwipeableRef.current = methods;
+  }, []);
+
   const resetDrillState = useCallback(() => {
+    closeOpenSwipeable();
     setSearchQuery('');
     setFinishFilter('all');
     setBucketFilter('all');
@@ -181,7 +213,7 @@ export default function CollectionScreen() {
     setExpandedQtyId(null);
     setSelectMode(false);
     setSelectedIds([]);
-  }, []);
+  }, [closeOpenSwipeable]);
 
   // Android hardware/gesture Back returns cleanly from overlays/selection/drill-down to Hub
   useFocusEffect(
@@ -574,6 +606,50 @@ export default function CollectionScreen() {
     },
     [updateEntry],
   );
+
+  const handleSwipeDeleteEntry = useCallback(
+    (item: EnrichedCollectionEntry) => {
+      closeOpenSwipeable();
+      deleteEntry(item.entry.id);
+      setExpandedQtyId((prev) => (prev === item.entry.id ? null : prev));
+      setInspectEntryId((prev) => (prev === item.entry.id ? null : prev));
+      setEditingEntryId((prev) => (prev === item.entry.id ? null : prev));
+
+      if (undoTimerRef.current) {
+        clearTimeout(undoTimerRef.current);
+      }
+      setUndoBanner({ entry: item.entry, cardName: item.cardName });
+      undoTimerRef.current = setTimeout(() => {
+        undoTimerRef.current = null;
+        setUndoBanner(null);
+      }, UNDO_TIMEOUT_MS);
+    },
+    [closeOpenSwipeable, deleteEntry],
+  );
+
+  const handleUndoDelete = useCallback(() => {
+    if (!undoBanner) return;
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const { entry } = undoBanner;
+    addEntry({
+      containerId: entry.containerId,
+      scryfallId: entry.scryfallId,
+      oracleId: entry.oracleId,
+      finish: entry.finish,
+      condition: entry.condition,
+      language: entry.language,
+      quantity: entry.quantity,
+      purchasePriceCents: entry.purchasePriceCents,
+      purchaseCurrency: entry.purchaseCurrency,
+      isMisprint: entry.isMisprint,
+      isAltered: entry.isAltered,
+      notes: entry.notes,
+    });
+    setUndoBanner(null);
+  }, [undoBanner, addEntry]);
 
   const handleConfirmBatchDelete = useCallback(() => {
     const count = selectedIds.length;
@@ -1065,9 +1141,12 @@ export default function CollectionScreen() {
             columnWrapperStyle={displayMode === 'grid' ? styles.gridRow : undefined}
             contentContainerStyle={[
               displayMode === 'grid' ? styles.gridContent : styles.listContent,
-              selectMode && selectedIds.length > 0 && { paddingBottom: 88 },
+              ((!isPileView && openedContainer !== null && !selectMode) ||
+                (selectMode && selectedIds.length > 0) ||
+                undoBanner !== null) && { paddingBottom: 88 },
             ]}
             showsVerticalScrollIndicator={false}
+            onScrollBeginDrag={closeOpenSwipeable}
             renderItem={({ item }) =>
               displayMode === 'grid' ? (
                 <CollectionEntryGridTile
@@ -1092,6 +1171,9 @@ export default function CollectionScreen() {
                     setExpandedQtyId((prev) => (prev === id ? null : id))
                   }
                   onStepQuantity={handleStepQuantity}
+                  onSwipeEdit={(target) => setEditingEntryId(target.entry.id)}
+                  onSwipeDelete={handleSwipeDeleteEntry}
+                  onSwipeWillOpen={handleSwipeWillOpen}
                 />
               )
             }
@@ -1113,36 +1195,36 @@ export default function CollectionScreen() {
                   <Text style={styles.emptySub}>
                     {isPileView
                       ? 'Scan cards or adjust your flagging preset rules in Settings.'
-                      : 'Add cards right away using the scanner, search, or a CSV import.'}
+                      : 'Add cards right away by searching, scanning, or importing a CSV.'}
                   </Text>
-                  {!isPileView ? (
+                  {!isPileView && openedContainer !== null ? (
                     <View style={styles.emptyActions}>
                       <Pressable
-                        onPress={() => router.navigate('/(tabs)/scan')}
+                        onPress={() => setAddCardModalVisible(true)}
                         style={({ pressed }) => [
                           styles.emptyPrimaryBtn,
                           pressed && styles.pressed,
                         ]}
                       >
-                        <Ionicons name="scan-outline" size={16} color={scheme.onPrimary} />
-                        <Text style={styles.emptyPrimaryBtnText}>Scan Cards</Text>
+                        <Ionicons name="add-circle-outline" size={16} color={scheme.onPrimary} />
+                        <Text style={styles.emptyPrimaryBtnText}>Add Cards</Text>
                       </Pressable>
                       <Pressable
-                        onPress={() => router.navigate('/(tabs)/search')}
+                        onPress={() => router.navigate('/(tabs)/scan')}
                         style={({ pressed }) => [
                           styles.emptyTonalBtn,
                           pressed && styles.pressed,
                         ]}
                       >
                         <Ionicons
-                          name="search-outline"
+                          name="scan-outline"
                           size={16}
                           color={scheme.onPrimaryContainer}
                         />
-                        <Text style={styles.emptyTonalBtnText}>Search &amp; Add</Text>
+                        <Text style={styles.emptyTonalBtnText}>Scan Cards</Text>
                       </Pressable>
                       <Pressable
-                        onPress={() => handleOpenImport(openedContainer?.id ?? null)}
+                        onPress={() => handleOpenImport(openedContainer.id)}
                         style={({ pressed }) => [
                           styles.emptyNeutralBtn,
                           pressed && styles.pressed,
@@ -1182,6 +1264,42 @@ export default function CollectionScreen() {
               )
             }
           />
+
+          {/* M3 Extended + Add FAB inside opened container */}
+          {!isPileView && openedContainer !== null && !selectMode ? (
+            <Pressable
+              onPress={() => setAddCardModalVisible(true)}
+              android_ripple={{ color: scheme.ripple }}
+              style={({ pressed }) => [
+                styles.drillFab,
+                undoBanner !== null && styles.drillFabLifted,
+                pressed && styles.pressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Add cards to ${openedContainer.name}`}
+            >
+              <Ionicons name="add" size={20} color={scheme.onPrimary} />
+              <Text style={styles.drillFabText}>Add</Text>
+            </Pressable>
+          ) : null}
+
+          {/* Swipe-to-Remove Undo Snackbar */}
+          {undoBanner !== null ? (
+            <View style={styles.undoBar}>
+              <Text style={styles.undoText} numberOfLines={1}>
+                Removed {undoBanner.entry.quantity}× {undoBanner.cardName}
+              </Text>
+              <Pressable
+                onPress={handleUndoDelete}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Undo remove"
+                style={styles.undoBtn}
+              >
+                <Text style={styles.undoBtnText}>UNDO</Text>
+              </Pressable>
+            </View>
+          ) : null}
 
           {/* Docked Batch Action Bar */}
           {selectMode && selectedIds.length > 0 ? (
@@ -1300,6 +1418,18 @@ export default function CollectionScreen() {
               {drillTitle}
             </Text>
             <View style={styles.sheetActionList}>
+              {openedContainer ? (
+                <Pressable
+                  onPress={() => {
+                    setDetailMenuOpen(false);
+                    setAddCardModalVisible(true);
+                  }}
+                  style={styles.sheetActionRow}
+                >
+                  <Ionicons name="add-circle-outline" size={18} color={scheme.onSurface} />
+                  <Text style={styles.sheetActionText}>Add Cards</Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 onPress={() => {
                   setDetailMenuOpen(false);
@@ -1485,6 +1615,13 @@ export default function CollectionScreen() {
         allEntries={allEnrichedEntries}
         onSelectEntry={(item) => setInspectEntryId(item.entry.id)}
         onClose={() => setGlobalSearchOpen(false)}
+      />
+
+      {/* In-Place Add Cards Modal (supports Binders, Wishlists & Decks) */}
+      <CollectionAddCardModal
+        visible={addCardModalVisible && openedContainer !== null}
+        container={openedContainer}
+        onClose={() => setAddCardModalVisible(false)}
       />
 
       {/* Import & List Triage Modal */}
@@ -2095,6 +2232,71 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     dialogPrimaryText: {
       ...tokens.typeScale.labelLarge,
       color: scheme.onPrimary,
+    },
+    drillFab: {
+      position: 'absolute',
+      right: tokens.space.lg,
+      bottom: tokens.space.lg,
+      height: 48,
+      paddingHorizontal: 18,
+      borderRadius: tokens.corner.lg,
+      backgroundColor: scheme.primary,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      elevation: 4,
+      shadowColor: scheme.surfaceContainerLowest,
+      shadowOffset: { width: 0, height: 3 },
+      shadowOpacity: 0.35,
+      shadowRadius: 6,
+      overflow: 'hidden',
+    },
+    drillFabLifted: {
+      bottom: 76,
+    },
+    drillFabText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.onPrimary,
+    },
+    undoBar: {
+      position: 'absolute',
+      left: tokens.space.md,
+      right: tokens.space.md,
+      bottom: tokens.space.md,
+      minHeight: 48,
+      backgroundColor: scheme.surfaceContainerHighest,
+      borderRadius: tokens.corner.md + 2,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: scheme.outlineVariant,
+      paddingLeft: tokens.space.lg,
+      paddingRight: tokens.space.sm,
+      paddingVertical: 6,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: tokens.space.sm,
+      elevation: 6,
+      shadowColor: scheme.surfaceContainerLowest,
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.35,
+      shadowRadius: 8,
+    },
+    undoText: {
+      ...tokens.typeScale.bodyMedium,
+      color: scheme.onSurface,
+      flex: 1,
+    },
+    undoBtn: {
+      paddingHorizontal: tokens.space.md,
+      minHeight: 36,
+      borderRadius: tokens.corner.full,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    undoBtnText: {
+      ...tokens.typeScale.labelLarge,
+      color: scheme.primary,
+      letterSpacing: 0.4,
     },
   });
 }

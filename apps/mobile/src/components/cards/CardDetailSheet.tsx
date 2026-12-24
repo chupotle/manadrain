@@ -15,6 +15,7 @@ import {
   type CardPrice,
   type CommanderHit,
   type Container,
+  type ContainerType,
   type Finish,
   type FlagSignals,
   type Printing,
@@ -117,6 +118,7 @@ export function CardDetailSheet({
   const [artPreviewOpen, setArtPreviewOpen] = useState(false);
   const [selectedBinderId, setSelectedBinderId] = useState<number | null>(null);
   const [selectedListId, setSelectedListId] = useState<number | null>(null);
+  const [selectedDeckId, setSelectedDeckId] = useState<number | null>(null);
   const [actionToast, setActionToast] = useState<string | null>(null);
   const [livePrintings, setLivePrintings] = useState<ScryfallLiveCard[]>([]);
   const [liveLoading, setLiveLoading] = useState(false);
@@ -359,6 +361,10 @@ export function CardDetailSheet({
     () => containers.filter((c) => c.type === 'list'),
     [containers],
   );
+  const decks = useMemo(
+    () => containers.filter((c) => c.type === 'deck'),
+    [containers],
+  );
 
   const activeBinder: Container | null = useMemo(() => {
     if (selectedBinderId !== null) {
@@ -376,16 +382,32 @@ export function CardDetailSheet({
     return lists[0] ?? null;
   }, [lists, selectedListId]);
 
-  const handleQuickAdd = (targetType: 'binder' | 'list') => {
+  const activeDeck: Container | null = useMemo(() => {
+    if (selectedDeckId !== null) {
+      const found = decks.find((d) => d.id === selectedDeckId);
+      if (found) return found;
+    }
+    return decks[0] ?? null;
+  }, [decks, selectedDeckId]);
+
+  const handleQuickAdd = (targetType: ContainerType) => {
     if (!detail || !activePrinting || !hasAppServices()) {
       return;
     }
-    let container = targetType === 'binder' ? activeBinder : activeList;
+    let container =
+      targetType === 'binder'
+        ? activeBinder
+        : targetType === 'list'
+          ? activeList
+          : activeDeck;
     if (!container) {
-      container = createContainer(
-        targetType === 'binder' ? 'Main Binder' : 'Wishlist',
-        targetType,
-      );
+      const fallbackName =
+        targetType === 'binder'
+          ? 'Main Binder'
+          : targetType === 'list'
+            ? 'Wishlist'
+            : 'Main Deck';
+      container = createContainer(fallbackName, targetType);
     }
     addEntry({
       containerId: container.id,
@@ -804,6 +826,53 @@ export function CardDetailSheet({
                   })}
                 </ScrollView>
               ) : null}
+
+              {decks.length > 1 ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.containerChips}
+                >
+                  {decks.map((d) => {
+                    const active = d.id === activeDeck?.id;
+                    return (
+                      <Pressable
+                        key={d.id}
+                        onPress={() => setSelectedDeckId(d.id)}
+                        android_ripple={{ color: scheme.ripple }}
+                        style={[styles.containerChip, active && styles.containerChipActive]}
+                      >
+                        <Text
+                          style={[
+                            styles.containerChipText,
+                            active && styles.containerChipTextActive,
+                          ]}
+                        >
+                          Deck: {d.name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
+
+              <Pressable
+                onPress={() => handleQuickAdd('deck')}
+                android_ripple={{ color: scheme.ripple }}
+                style={({ pressed }) => [
+                  styles.deckActionBtn,
+                  pressed && styles.btnPressed,
+                ]}
+              >
+                <Ionicons
+                  name="layers-outline"
+                  size={18}
+                  color={scheme.signals.commander.fg}
+                />
+                <Text style={styles.deckActionText} numberOfLines={1}>
+                  {activeDeck ? `Add to ${activeDeck.name}` : 'Add to Deck'}
+                </Text>
+              </Pressable>
 
               {actionToast ? (
                 <View style={styles.toastBanner}>
@@ -1279,6 +1348,22 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
       fontSize: 13,
       fontWeight: '700',
       color: scheme.primary,
+    },
+    deckActionBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: tokens.space.xs + 2,
+      backgroundColor: scheme.signals.commander.bg,
+      borderRadius: tokens.corner.md,
+      paddingVertical: 10,
+      paddingHorizontal: tokens.space.md,
+      overflow: 'hidden',
+    },
+    deckActionText: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: scheme.signals.commander.fg,
     },
     btnPressed: {
       opacity: 0.78,

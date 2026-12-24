@@ -323,7 +323,7 @@ export function ScanBucketSheet({
                               committedId !== undefined && { color: scheme.signals.green.fg },
                             ]}
                           >
-                            {committedId !== undefined ? 'Committed' : 'Commit to Binder'}
+                            {committedId !== undefined ? 'Committed' : 'Commit to Space'}
                           </Text>
                         </Pressable>
 
@@ -352,7 +352,9 @@ export function ScanBucketSheet({
                     {/* Inline Container Picker when committing this bucket */}
                     {committingBucket === bucket ? (
                       <View style={styles.containerPicker}>
-                        <Text style={styles.containerPickerTitle}>Choose Binder or List:</Text>
+                        <Text style={styles.containerPickerTitle}>
+                          Choose Binder, List, or Deck:
+                        </Text>
                         <View style={styles.containerChips}>
                           {containers.map((c) => (
                             <Pressable

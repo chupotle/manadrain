@@ -4,17 +4,20 @@
  * breakdown stats, and export row mapping.
  */
 
-import type {
-  CollectionEntry,
-  CommanderHit,
-  Container,
-  ContainerType,
-  Currency,
-  Finish,
-  FlagEvaluationResult,
-  OracleCard,
-  Printing,
-  TriageBucket,
+import {
+  FINISH_MASK_ETCHED,
+  FINISH_MASK_FOIL,
+  FINISH_MASK_NONFOIL,
+  type CollectionEntry,
+  type CommanderHit,
+  type Container,
+  type ContainerType,
+  type Currency,
+  type Finish,
+  type FlagEvaluationResult,
+  type OracleCard,
+  type Printing,
+  type TriageBucket,
 } from '@manadrain/core';
 import type { ExportableCardItem } from '../../utils/listExport';
 
@@ -98,6 +101,19 @@ export const SORT_LABELS: Record<CollectionSortKey, string> = {
 export function nextCollectionSort(sort: CollectionSortKey): CollectionSortKey {
   const idx = SORT_ORDER.indexOf(sort);
   return SORT_ORDER[(idx + 1) % SORT_ORDER.length]!;
+}
+
+export function resolveDefaultFinishFromMask(finishesMask: number): Finish {
+  if ((finishesMask & FINISH_MASK_NONFOIL) !== 0) {
+    return 'nonfoil';
+  }
+  if ((finishesMask & FINISH_MASK_FOIL) !== 0) {
+    return 'foil';
+  }
+  if ((finishesMask & FINISH_MASK_ETCHED) !== 0) {
+    return 'etched';
+  }
+  return 'nonfoil';
 }
 
 export function formatCardCount(count: number): string {

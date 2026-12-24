@@ -4,8 +4,11 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import ReanimatedSwipeable, {
+  type SwipeableMethods,
+} from 'react-native-gesture-handler/ReanimatedSwipeable';
 import { type ColorScheme, type ThemeTokens, useTheme } from '../../theme';
 import {
   formatPriceCents,
@@ -26,6 +29,9 @@ export interface CollectionEntryRowProps {
   onLongPress?: (item: EnrichedCollectionEntry) => void;
   onToggleQtyExpand?: (entryId: number) => void;
   onStepQuantity?: (item: EnrichedCollectionEntry, delta: number) => void;
+  onSwipeEdit?: (item: EnrichedCollectionEntry) => void;
+  onSwipeDelete?: (item: EnrichedCollectionEntry) => void;
+  onSwipeWillOpen?: (methods: SwipeableMethods) => void;
 }
 
 export function CollectionEntryRow({
@@ -39,9 +45,13 @@ export function CollectionEntryRow({
   onLongPress,
   onToggleQtyExpand,
   onStepQuantity,
+  onSwipeEdit,
+  onSwipeDelete,
+  onSwipeWillOpen,
 }: CollectionEntryRowProps) {
   const { scheme, tokens } = useTheme();
   const styles = useMemo(() => createRowStyles(scheme, tokens), [scheme, tokens]);
+  const swipeableRef = useRef<SwipeableMethods | null>(null);
 
   const bucketTheme = scheme.buckets[item.evaluation.bucket];
   const topHit = item.evaluation.topCommanderHit ?? item.commanderHits[0] ?? null;
@@ -88,7 +98,9 @@ export function CollectionEntryRow({
   }
   const visiblePills = signalPills.slice(0, 2);
 
-  return (
+  const enableSwipe = !selectMode && !qtyExpanded && Boolean(onSwipeEdit || onSwipeDelete);
+
+  const rowContent = (
     <Pressable
       android_ripple={{ color: scheme.ripple }}
       onPress={() => onPress(item)}
@@ -276,6 +288,104 @@ export function CollectionEntryRow({
       ) : null}
     </Pressable>
   );
+
+  if (!enableSwipe) {
+    return rowContent;
+  }
+
+  return (
+    <ReanimatedSwipeable
+      ref={swipeableRef}
+      friction={2}
+      leftThreshold={36}
+      rightThreshold={36}
+      overshootLeft={false}
+      overshootRight={false}
+      activeOffsetX={[-14, 14]}
+      failOffsetY={[-10, 10]}
+      onSwipeableOpenStartDrag={() => {
+        if (swipeableRef.current) {
+          onSwipeWillOpen?.(swipeableRef.current);
+        }
+      }}
+      onSwipeableWillOpen={() => {
+        if (swipeableRef.current) {
+          onSwipeWillOpen?.(swipeableRef.current);
+        }
+      }}
+      renderLeftActions={
+        onSwipeEdit
+          ? (_progress, _translation, swipeableMethods) => (
+              <Pressable
+                onPress={() => {
+                  swipeableMethods.close();
+                  onSwipeEdit(item);
+                }}
+                android_ripple={{ color: scheme.ripple }}
+                accessibilityRole="button"
+                accessibilityLabel={`Edit ${item.cardName}`}
+                style={[styles.swipeActionBtn, styles.swipeLeftEditBtn]}
+              >
+                <Ionicons
+                  name="create-outline"
+                  size={20}
+                  color={scheme.onPrimaryContainer}
+                />
+                <Text style={styles.swipeEditText}>Edit</Text>
+              </Pressable>
+            )
+          : undefined
+      }
+      renderRightActions={
+        onSwipeEdit || onSwipeDelete
+          ? (_progress, _translation, swipeableMethods) => (
+              <View style={styles.swipeRightGroup}>
+                {onSwipeEdit ? (
+                  <Pressable
+                    onPress={() => {
+                      swipeableMethods.close();
+                      onSwipeEdit(item);
+                    }}
+                    android_ripple={{ color: scheme.ripple }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Edit ${item.cardName}`}
+                    style={[styles.swipeActionBtn, styles.swipeRightEditBtn]}
+                  >
+                    <Ionicons
+                      name="create-outline"
+                      size={19}
+                      color={scheme.onPrimaryContainer}
+                    />
+                    <Text style={styles.swipeEditText}>Edit</Text>
+                  </Pressable>
+                ) : null}
+                {onSwipeDelete ? (
+                  <Pressable
+                    onPress={() => {
+                      swipeableMethods.close();
+                      onSwipeDelete(item);
+                    }}
+                    android_ripple={{ color: scheme.ripple }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${item.cardName}`}
+                    style={[styles.swipeActionBtn, styles.swipeDeleteBtn]}
+                  >
+                    <Ionicons
+                      name="trash-outline"
+                      size={19}
+                      color={scheme.onErrorContainer}
+                    />
+                    <Text style={styles.swipeDeleteText}>Remove</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            )
+          : undefined
+      }
+    >
+      {rowContent}
+    </ReanimatedSwipeable>
+  );
 }
 
 export interface CollectionEntryGridTileProps {
@@ -375,6 +485,7 @@ function createRowStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     row: {
       paddingVertical: 10,
       paddingHorizontal: tokens.space.lg,
+      backgroundColor: scheme.surface,
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderBottomColor: scheme.outlineVariant,
       gap: 6,
@@ -384,6 +495,38 @@ function createRowStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     },
     rowPressed: {
       backgroundColor: scheme.surfaceContainerLow,
+    },
+    swipeRightGroup: {
+      flexDirection: 'row',
+      alignItems: 'stretch',
+    },
+    swipeActionBtn: {
+      justifyContent: 'center',
+      alignItems: 'center',
+      gap: 3,
+      paddingHorizontal: tokens.space.xs,
+    },
+    swipeLeftEditBtn: {
+      width: 82,
+      backgroundColor: scheme.primaryContainer,
+    },
+    swipeRightEditBtn: {
+      width: 76,
+      backgroundColor: scheme.primaryContainer,
+    },
+    swipeDeleteBtn: {
+      width: 80,
+      backgroundColor: scheme.errorContainer,
+    },
+    swipeEditText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '700',
+    },
+    swipeDeleteText: {
+      ...tokens.typeScale.labelSmall,
+      color: scheme.onErrorContainer,
+      fontWeight: '700',
     },
     topRow: {
       flexDirection: 'row',

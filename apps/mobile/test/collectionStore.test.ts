@@ -666,4 +666,66 @@ describe('collectionStore & offline CSV / List Triage integration', () => {
     expect(useCollectionStore.getState().getEntriesForContainer(wishlist.id)).toHaveLength(0);
     expect(useCollectionStore.getState().getEntriesForContainer(tradeBinder.id)).toHaveLength(1);
   });
+
+  it('adds cards directly to decks without inflating ownedQty and preserves metadata on delete/undo restore', () => {
+    const store = useCollectionStore.getState();
+    const { userRepo } = getAppServices();
+    const deck = store.createContainer('Yuriko cEDH', 'deck');
+
+    const added = store.addEntry({
+      containerId: deck.id,
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+      finish: 'foil',
+      condition: 'LP',
+      language: 'ja',
+      quantity: 2,
+      purchasePriceCents: 4850,
+      purchaseCurrency: 'EUR',
+      isMisprint: true,
+      isAltered: false,
+      notes: 'Signed sleeve',
+    });
+
+    expect(userRepo.getOwnershipSummary('orc-rhystic')).toMatchObject({
+      ownedQty: 0,
+      wishlistQty: 0,
+      deckCount: 1,
+    });
+
+    expect(store.deleteEntry(added.id)).toBe(true);
+    expect(useCollectionStore.getState().getEntriesForContainer(deck.id)).toHaveLength(0);
+    expect(userRepo.getOwnershipSummary('orc-rhystic').deckCount).toBe(0);
+
+    const restored = store.addEntry({
+      containerId: added.containerId,
+      scryfallId: added.scryfallId,
+      oracleId: added.oracleId,
+      finish: added.finish,
+      condition: added.condition,
+      language: added.language,
+      quantity: added.quantity,
+      purchasePriceCents: added.purchasePriceCents,
+      purchaseCurrency: added.purchaseCurrency,
+      isMisprint: added.isMisprint,
+      isAltered: added.isAltered,
+      notes: added.notes,
+    });
+
+    expect(restored).toMatchObject({
+      containerId: deck.id,
+      scryfallId: 'sf-rhystic-wot',
+      oracleId: 'orc-rhystic',
+      finish: 'foil',
+      condition: 'LP',
+      language: 'ja',
+      quantity: 2,
+      purchasePriceCents: 4850,
+      purchaseCurrency: 'EUR',
+      isMisprint: true,
+      isAltered: false,
+      notes: 'Signed sleeve',
+    });
+    expect(userRepo.getOwnershipSummary('orc-rhystic').deckCount).toBe(1);
+  });
 });

@@ -9,6 +9,7 @@ import {
   formatCardCount,
   formatUniqueCount,
   nextCollectionSort,
+  resolveDefaultFinishFromMask,
   toExportableCardItems,
   type CollectionFilterCriteria,
   type EnrichedCollectionEntry,
@@ -392,5 +393,14 @@ describe('collectionHelpers', () => {
       containerName: 'Main Binder',
       containerType: 'binder',
     });
+  });
+
+  it('resolves default finish cleanly from Scryfall finishes bitmask', () => {
+    expect(resolveDefaultFinishFromMask(1)).toBe('nonfoil');
+    expect(resolveDefaultFinishFromMask(2)).toBe('foil');
+    expect(resolveDefaultFinishFromMask(4)).toBe('etched');
+    expect(resolveDefaultFinishFromMask(6)).toBe('foil');
+    expect(resolveDefaultFinishFromMask(7)).toBe('nonfoil');
+    expect(resolveDefaultFinishFromMask(0)).toBe('nonfoil');
   });
 });
