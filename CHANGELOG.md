@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.1](https://github.com/chupotle/manadrain/compare/v0.6.0...v0.6.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **audio:** remove post-LPF tanh distortion, shorten high-value cues, and add 2-voice value polyphony ([#43](https://github.com/chupotle/manadrain/issues/43)) ([1e39d4f](https://github.com/chupotle/manadrain/commit/1e39d4fcc2b57b94ca5fe14fc43c18e63ae4d57c))
+* replace expo-audio scanner cues with native SoundPool/AVAudioPlayer pool ([#47](https://github.com/chupotle/manadrain/issues/47)) ([662b73d](https://github.com/chupotle/manadrain/commit/662b73da0c6817c370b2fab65d2c67b57c757219))
+* support alt/flavor-name cards and harden scanner accuracy & latch UX ([#46](https://github.com/chupotle/manadrain/issues/46)) ([cfb5bdb](https://github.com/chupotle/manadrain/commit/cfb5bdb6b47ff516f84aae7f98cede4da53aeb4f))
+
 ## [0.6.0](https://github.com/chupotle/manadrain/compare/v0.5.1...v0.6.0) (2026-12-23)
 
 
