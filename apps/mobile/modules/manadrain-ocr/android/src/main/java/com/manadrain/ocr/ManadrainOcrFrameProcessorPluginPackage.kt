@@ -35,6 +35,7 @@ class ManadrainOcrFrameProcessorPluginPackage : ReactPackage {
     return listOf(
       ManadrainCatalogIoModule(reactContext),
       ManadrainDiagnosticsModule(reactContext),
+      ManadrainSoundPoolModule(reactContext),
     )
   }
 
