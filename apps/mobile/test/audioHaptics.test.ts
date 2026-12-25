@@ -385,4 +385,167 @@ describe('AudioHapticsService & bundled WAV sound cues', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('prefers native ManadrainSoundPool when available without creating expo-audio players or calling configureAudioMode', async () => {
+    const configureAudioMode = vi.fn();
+    const createPlayer = vi.fn();
+    const preloadNativeCues = vi.fn(async () => 6);
+    const playNativeCue = vi.fn(async () => true);
+    const disposeNativeCues = vi.fn();
+
+    const sources: AudioCueSourceMap = {
+      bulk: 'assets_sounds_bulk',
+      value_tier_1: 'assets_sounds_value_tier_1',
+      value_tier_2: 'assets_sounds_value_tier_2',
+      value_tier_3: 'assets_sounds_value_tier_3',
+      staple: 'assets_sounds_staple',
+      commander: 'assets_sounds_commander',
+    };
+
+    const service = new AudioHapticsService({
+      sources,
+      audioBackend: {
+        configureAudioMode,
+        createPlayer,
+        preloadNativeCues,
+        playNativeCue,
+        disposeNativeCues,
+      },
+    });
+
+    expect(service.isPreloaded()).toBe(true);
+    expect(service.isUsingNativePool()).toBe(true);
+    for (const cue of ALL_AUDIO_CUES) {
+      expect(service.hasLoadedSound(cue)).toBe(true);
+    }
+
+    // Wait for async preload promise to settle
+    await Promise.resolve();
+    expect(preloadNativeCues).toHaveBeenCalledTimes(1);
+    expect(preloadNativeCues).toHaveBeenCalledWith(sources);
+    expect(configureAudioMode).not.toHaveBeenCalled();
+    expect(createPlayer).not.toHaveBeenCalled();
+
+    // Repeated rapid scans fire every cue directly via native SoundPool
+    await service.playAudioCue('value_tier_1');
+    await service.playAudioCue('bulk');
+    await service.playAudioCue('bulk');
+    await service.playAudioCue('value_tier_2');
+
+    expect(playNativeCue.mock.calls).toEqual([
+      ['value_tier_1', 1],
+      ['bulk', 1],
+      ['bulk', 1],
+      ['value_tier_2', 1],
+    ]);
+    expect(createPlayer).not.toHaveBeenCalled();
+
+    // Dispose cleans up native pool once and is idempotent
+    service.dispose();
+    service.dispose();
+    expect(disposeNativeCues).toHaveBeenCalledTimes(1);
+    expect(service.isPreloaded()).toBe(false);
+    expect(service.isUsingNativePool()).toBe(false);
+  });
+
+  it('automatically falls back to expo-audio players when native preload returns 0 or rejects (and ignores stale preload after dispose)', async () => {
+    const configureAudioMode = vi.fn();
+    const played: string[] = [];
+    const createPlayer = vi.fn((src: number | string) => ({
+      play: () => {
+        played.push(String(src));
+      },
+    }));
+
+    const service = new AudioHapticsService({
+      sources: { bulk: 'bulk.wav', value_tier_1: 't1.wav' },
+      audioBackend: {
+        configureAudioMode,
+        createPlayer,
+        preloadNativeCues: async () => 0,
+        playNativeCue: async () => true,
+      },
+    });
+
+    // Let async preload settle to 0 -> triggers automatic fallback
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(service.isUsingNativePool()).toBe(false);
+    expect(configureAudioMode).toHaveBeenCalledTimes(1);
+    expect(createPlayer).toHaveBeenCalledTimes(3); // 1 for bulk + 2 for value_tier_1
+    await service.playAudioCue('bulk');
+    expect(played).toEqual(['bulk.wav']);
+    service.dispose();
+
+    // If disposed before an async native preload rejects, fallback must NOT allocate leaked players
+    let rejectPreload!: (err: Error) => void;
+    const leakedCreatePlayer = vi.fn(() => ({ play: () => undefined }));
+    const disposedService = new AudioHapticsService({
+      sources: { bulk: 'bulk.wav' },
+      audioBackend: {
+        createPlayer: leakedCreatePlayer,
+        preloadNativeCues: () =>
+          new Promise<number>((_resolve, reject) => {
+            rejectPreload = reject;
+          }),
+        playNativeCue: async () => true,
+      },
+    });
+
+    disposedService.dispose();
+    rejectPreload(new Error('native failure after dispose'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(leakedCreatePlayer).not.toHaveBeenCalled();
+  });
+
+  it('falls back per-cue with pause -> seekTo(0, 0, 0) -> play when playNativeCue returns false', async () => {
+    const events: string[] = [];
+    let failNextNative = true;
+
+    const service = new AudioHapticsService({
+      sources: { bulk: 'bulk.wav', value_tier_1: 't1.wav' },
+      audioBackend: {
+        preloadNativeCues: async () => 2,
+        playNativeCue: async (cue) => {
+          events.push(`native:${cue}`);
+          if (failNextNative) {
+            failNextNative = false;
+            return false;
+          }
+          return true;
+        },
+        createPlayer: (src) => ({
+          pause: () => {
+            events.push(`pause:${String(src)}`);
+          },
+          seekTo: async (sec, tolBefore, tolAfter) => {
+            await Promise.resolve();
+            events.push(`seek:${String(src)}:${sec}:${tolBefore}:${tolAfter}`);
+          },
+          play: () => {
+            events.push(`play:${String(src)}`);
+          },
+        }),
+      },
+    });
+
+    await Promise.resolve();
+
+    // First call returns false -> falls back with pause + zero-tolerance seek + play
+    await service.playAudioCue('bulk');
+    // Second call succeeds on recovered native pool -> does not invoke fallback
+    await service.playAudioCue('bulk');
+
+    expect(events).toEqual([
+      'native:bulk',
+      'pause:bulk.wav',
+      'seek:bulk.wav:0:0:0',
+      'play:bulk.wav',
+      'native:bulk',
+    ]);
+    expect(service.isUsingNativePool()).toBe(true);
+    service.dispose();
+  });
 });

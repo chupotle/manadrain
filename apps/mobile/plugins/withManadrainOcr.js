@@ -47,6 +47,7 @@ const ANDROID_FILES = [
   'TombstoneProtoDecoder.kt',
   'ManadrainDiagnosticsModule.kt',
   'ManadrainCrashReportActivity.kt',
+  'ManadrainSoundPoolModule.kt',
 ];
 const IOS_FILES = [
   'ArtHashIndex.swift',
@@ -59,6 +60,8 @@ const IOS_FILES = [
   'ManadrainCatalogIoModule.m',
   'ManadrainDiagnosticsModule.swift',
   'ManadrainDiagnosticsModule.m',
+  'ManadrainSoundPoolModule.swift',
+  'ManadrainSoundPoolModule.m',
 ];
 
 function addMlKitDependency(buildGradleContents) {
