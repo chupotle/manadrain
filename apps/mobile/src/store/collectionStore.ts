@@ -76,6 +76,8 @@ export interface CollectionState {
   addEntry: (input: CreateCollectionEntryInput) => CollectionEntry;
   updateEntry: (entryId: number, patch: UpdateCollectionEntryPatch) => CollectionEntry | null;
   deleteEntry: (entryId: number) => boolean;
+  moveEntries: (entryIds: readonly number[], targetContainerId: number) => number;
+  deleteEntries: (entryIds: readonly number[]) => number;
   getEntriesForContainer: (containerId: number) => CollectionEntry[];
   importCsv: (content: string, options?: ImportCsvOptions) => CollectionCsvImportSummary;
   getExportableContainerItems: (containerId: number) => ExportableCardItem[];
@@ -178,6 +180,24 @@ export const useCollectionStore = create<CollectionState>((set, get) => ({
       get().hydrate();
     }
     return deleted;
+  },
+
+  moveEntries: (entryIds, targetContainerId) => {
+    const { userRepo } = getAppServices();
+    const changed = userRepo.moveCollectionEntries(entryIds, targetContainerId);
+    if (changed > 0) {
+      get().hydrate();
+    }
+    return changed;
+  },
+
+  deleteEntries: (entryIds) => {
+    const { userRepo } = getAppServices();
+    const changed = userRepo.deleteCollectionEntries(entryIds);
+    if (changed > 0) {
+      get().hydrate();
+    }
+    return changed;
   },
 
   getEntriesForContainer: (containerId) => {

@@ -50,6 +50,8 @@ export interface CollectionEntryEditorProps {
   onClose: () => void;
   onSave: (entryId: number, patch: UpdateCollectionEntryPatch) => void;
   onDelete: (entryId: number) => void;
+  /** Optional handler to switch from the editor back to CardDetailSheet. */
+  onInspectCard?: () => void;
 }
 
 const FINISH_OPTIONS: ReadonlyArray<{ value: Finish; label: string; maskBit: number }> = [
@@ -92,6 +94,7 @@ export function CollectionEntryEditor({
   onClose,
   onSave,
   onDelete,
+  onInspectCard,
 }: CollectionEntryEditorProps) {
   const { scheme, tokens } = useTheme();
   const styles = useMemo(() => createStyles(scheme, tokens), [scheme, tokens]);
@@ -203,14 +206,27 @@ export function CollectionEntryEditor({
                 {setName ? ` · ${setName}` : ''}
               </Text>
             </View>
-            <Pressable
-              onPress={onClose}
-              hitSlop={10}
-              style={styles.closeBtn}
-              accessibilityLabel="Close editor"
-            >
-              <Ionicons name="close" size={20} color={scheme.onSurfaceVariant} />
-            </Pressable>
+            <View style={styles.headerActions}>
+              {onInspectCard ? (
+                <Pressable
+                  onPress={onInspectCard}
+                  hitSlop={6}
+                  style={styles.detailsPillBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="View card details"
+                >
+                  <Text style={styles.detailsPillText}>Details</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={onClose}
+                hitSlop={10}
+                style={styles.closeBtn}
+                accessibilityLabel="Close editor"
+              >
+                <Ionicons name="close" size={20} color={scheme.onSurfaceVariant} />
+              </Pressable>
+            </View>
           </View>
 
           {/* Live Finish Price Bar */}
@@ -558,6 +574,24 @@ function createStyles(scheme: ColorScheme, tokens: ThemeTokens) {
     cardSubtitle: {
       ...tokens.typeScale.bodySmall,
       color: scheme.onSurfaceVariant,
+    },
+    headerActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: tokens.space.sm,
+    },
+    detailsPillBtn: {
+      paddingHorizontal: 10,
+      minHeight: 30,
+      borderRadius: tokens.corner.full,
+      backgroundColor: scheme.primaryContainer,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    detailsPillText: {
+      ...tokens.typeScale.labelMedium,
+      color: scheme.onPrimaryContainer,
+      fontWeight: '600',
     },
     closeBtn: {
       padding: 6,
