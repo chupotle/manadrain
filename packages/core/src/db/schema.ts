@@ -90,7 +90,8 @@ export const CATALOG_DDL_STATEMENTS: readonly string[] = [
   cardmarket_id INTEGER,
   image_small TEXT,
   image_normal TEXT,
-  art_id INTEGER
+  art_id INTEGER,
+  flavor_name TEXT
 );`,
 
   `CREATE INDEX IF NOT EXISTS idx_printings_oracle_rel ON printings(oracle_id, released_at DESC);`,
@@ -98,6 +99,24 @@ export const CATALOG_DDL_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_printings_tcg ON printings(tcgplayer_id) WHERE tcgplayer_id IS NOT NULL;`,
   `CREATE INDEX IF NOT EXISTS idx_printings_tcg_etched ON printings(tcgplayer_etched_id) WHERE tcgplayer_etched_id IS NOT NULL;`,
   `CREATE INDEX IF NOT EXISTS idx_printings_art_id ON printings(art_id) WHERE art_id IS NOT NULL;`,
+
+  `CREATE TABLE IF NOT EXISTS card_aliases (
+  id INTEGER PRIMARY KEY,
+  oracle_id TEXT NOT NULL REFERENCES oracle_cards(oracle_id),
+  scryfall_id TEXT NOT NULL REFERENCES printings(scryfall_id),
+  alias_name TEXT NOT NULL,
+  alias_norm TEXT NOT NULL
+);`,
+
+  `CREATE INDEX IF NOT EXISTS idx_card_aliases_norm ON card_aliases(alias_norm);`,
+  `CREATE INDEX IF NOT EXISTS idx_card_aliases_oracle ON card_aliases(oracle_id);`,
+
+  `CREATE VIRTUAL TABLE IF NOT EXISTS card_aliases_fts USING fts5(
+  alias_name,
+  content='card_aliases',
+  content_rowid='id',
+  tokenize='unicode61 remove_diacritics 2'
+);`,
 
   `CREATE TABLE IF NOT EXISTS art_hashes (
   art_id INTEGER PRIMARY KEY,
@@ -261,6 +280,8 @@ export const USER_DDL_STATEMENTS: readonly string[] = [
 export const CATALOG_FINALIZE_STATEMENTS: readonly string[] = [
   "INSERT INTO oracle_cards_fts(oracle_cards_fts) VALUES('rebuild');",
   "INSERT INTO oracle_cards_fts(oracle_cards_fts) VALUES('optimize');",
+  "INSERT INTO card_aliases_fts(card_aliases_fts) VALUES('rebuild');",
+  "INSERT INTO card_aliases_fts(card_aliases_fts) VALUES('optimize');",
   'ANALYZE;',
   'VACUUM;',
 ];
@@ -273,6 +294,7 @@ export const CATALOG_VERIFY_STATEMENTS: readonly string[] = [
   'PRAGMA integrity_check;',
   'PRAGMA foreign_key_check;',
   "INSERT INTO oracle_cards_fts(oracle_cards_fts) VALUES('integrity-check');",
+  "INSERT INTO card_aliases_fts(card_aliases_fts) VALUES('integrity-check');",
 ];
 
 /** Fast read-only sanity check executed on mobile before versioned catalog swap. */

@@ -207,4 +207,85 @@ describe('CatalogQueries', () => {
     expect(queries.getArtHashCount()).toBe(0);
     expect(queries.getPrintingsByArtId(7)).toEqual([]);
   });
+
+  it('resolves flavor_name aliases across exact, FTS, trigram, typeahead, and CSV adapter and degrades cleanly on legacy catalogs', async () => {
+    const { default: Database } = await import('better-sqlite3');
+    const aliasPath = path.join(tmpDir, 'catalog-v4-aliases.db');
+    buildTestCatalogFile(aliasPath, { catalogVersion: 4 });
+    const aliasDb = new Database(aliasPath);
+    try {
+      aliasDb
+        .prepare("UPDATE printings SET flavor_name = 'Galactic Menagerie' WHERE scryfall_id = 'sf-sol-cmm'")
+        .run();
+      aliasDb
+        .prepare(
+          `INSERT INTO card_aliases (id, oracle_id, scryfall_id, alias_name, alias_norm)
+           VALUES (1, 'orc-sol-ring', 'sf-sol-cmm', 'Galactic Menagerie', 'galactic menagerie')`,
+        )
+        .run();
+      aliasDb.exec("INSERT INTO card_aliases_fts(card_aliases_fts) VALUES('rebuild');");
+    } finally {
+      aliasDb.close();
+    }
+
+    dbManager.swapCatalog(aliasPath, 4);
+    expect(queries.hasCardAliases()).toBe(true);
+
+    // Exact alias lookup
+    const exact = queries.findByAliasNorm('Galactic Menagerie');
+    expect(exact).toHaveLength(1);
+    expect(exact[0]?.oracleId).toBe('orc-sol-ring');
+    expect(exact[0]?.aliasNames).toEqual(['Galactic Menagerie']);
+
+    // FTS alias lookup
+    const fts = queries.findOracleCandidatesByAliasFts('Galactic Menag', 10);
+    expect(fts).toHaveLength(1);
+    expect(fts[0]?.oracleId).toBe('orc-sol-ring');
+    expect(fts[0]?.aliasNames).toEqual(['Galactic Menagerie']);
+
+    // Printing narrowing by alias
+    expect(queries.findPrintingScryfallIdsByAlias('orc-sol-ring', 'Galactic Menagerie')).toEqual([
+      'sf-sol-cmm',
+    ]);
+    const solPrintings = queries.findPrintingsForOracle('orc-sol-ring');
+    expect(solPrintings.find((p) => p.scryfallId === 'sf-sol-cmm')?.flavorName).toBe(
+      'Galactic Menagerie',
+    );
+
+    // Trigram recovery with leading-letter OCR corruption
+    const trigram = queries.findOracleCandidatesByTrigram('8alactic Menagerie', 10);
+    expect(trigram[0]?.oracleId).toBe('orc-sol-ring');
+    expect(trigram[0]?.aliasNames).toContain('Galactic Menagerie');
+
+    // Typeahead search surfaces alias hits
+    const typeahead = queries.searchCardsTypeahead('Galactic Menagerie', 'tcgplayer', 10);
+    expect(typeahead).toHaveLength(1);
+    expect(typeahead[0]?.card.oracleId).toBe('orc-sol-ring');
+    expect(typeahead[0]?.card.aliasNames).toContain('Galactic Menagerie');
+
+    // CSV CardLookupAdapter resolves flavor names
+    const csvHit = queries.createCardLookupAdapter().findByName('galactic menagerie');
+    expect(csvHit?.scryfallId).toBe('sf-sol-cmm');
+    expect(csvHit?.oracleId).toBe('orc-sol-ring');
+
+    // Legacy catalog without card_aliases / card_aliases_fts / printings.flavor_name degrades safely
+    const legacyPath = path.join(tmpDir, 'catalog-v5-legacy.db');
+    buildTestCatalogFile(legacyPath, { catalogVersion: 5 });
+    const legacyDb = new Database(legacyPath);
+    try {
+      legacyDb.exec('DROP TABLE card_aliases_fts;');
+      legacyDb.exec('DROP TABLE card_aliases;');
+      legacyDb.exec('ALTER TABLE printings DROP COLUMN flavor_name;');
+    } finally {
+      legacyDb.close();
+    }
+
+    dbManager.swapCatalog(legacyPath, 5);
+    expect(queries.hasCardAliases()).toBe(false);
+    expect(queries.findByAliasNorm('galactic menagerie')).toEqual([]);
+    expect(queries.findOracleCandidatesByAliasFts('Galactic Menagerie')).toEqual([]);
+    expect(queries.findPrintingScryfallIdsByAlias('orc-sol-ring', 'Galactic Menagerie')).toEqual([]);
+    expect(queries.searchCardsTypeahead('Sol Ring', 'tcgplayer', 10)).toHaveLength(1);
+    expect(queries.findOracleCandidatesByTrigram('8ol Ring', 10)[0]?.oracleId).toBe('orc-sol-ring');
+  });
 });

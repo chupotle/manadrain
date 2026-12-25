@@ -124,6 +124,7 @@ export function buildTestCatalogFile(
   for (const pragma of CATALOG_BUILD_PRAGMAS) {
     db.exec(pragma);
   }
+  db.exec('BEGIN;');
   for (const ddl of CATALOG_DDL_STATEMENTS) {
     db.exec(ddl);
   }
@@ -718,6 +719,8 @@ export function buildTestCatalogFile(
     92,
     4500,
   );
+
+  db.exec('COMMIT;');
 
   for (const stmt of CATALOG_FINALIZE_STATEMENTS) {
     db.exec(stmt);

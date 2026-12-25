@@ -2683,6 +2683,351 @@ describe('Native OCR wrapper fallback & Expo config plugin helpers', () => {
       rect: { x: 0.141, y: 0.219, width: 0.719, height: 0.563 },
     });
   });
+
+  it('recognizes Star Trek Mutavault ("Galactic Menagerie") via alias lookup and narrows printing to TRC without collector strip', () => {
+    const mutavaultCard = {
+      id: 301,
+      oracleId: 'orc-mutavault',
+      canonicalScryfallId: 'sf-mutavault-clb-903',
+      name: 'Mutavault',
+      frontName: 'Mutavault',
+      nameNorm: 'mutavault',
+      layout: 'normal',
+      edhrecSlug: 'mutavault',
+      edhrecRank: 420,
+      globalNumDecks: null,
+      globalPotentialDecks: null,
+      globalPlayratePct: null,
+      salt: null,
+      colorIdentity: '',
+      typeLine: 'Land',
+      manaCost: null,
+      isLegalCommander: false,
+      pairRole: 'none' as const,
+      aliasNames: ['Galactic Menagerie'],
+    };
+    const clbPrinting = {
+      scryfallId: 'sf-mutavault-clb-903',
+      oracleId: 'orc-mutavault',
+      setCode: 'clb',
+      setName: "Commander Legends: Battle for Baldur's Gate",
+      collectorNumber: '903',
+      collectorNorm: '903',
+      releasedAt: '2022-06-10',
+      rarity: 'rare' as const,
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+      tcgplayerId: null,
+      tcgplayerEtchedId: null,
+      cardmarketId: null,
+      imageSmall: null,
+      imageNormal: null,
+    };
+    const trcPrinting = {
+      ...clbPrinting,
+      scryfallId: 'sf-mutavault-trc-392',
+      setCode: 'trc',
+      setName: 'Star Trek Commander',
+      collectorNumber: '392',
+      collectorNorm: '392',
+      releasedAt: '2026-11-13',
+      flavorName: 'Galactic Menagerie',
+    };
+
+    const scanned: string[] = [];
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: {
+        findByNameNorm: () => null,
+        findByAliasNorm: (norm: string) => (norm === 'galactic menagerie' ? [mutavaultCard] : []),
+        findOracleCandidatesByFts: () => [],
+        findOracleCandidatesByAliasFts: () => [mutavaultCard],
+        findPrintingScryfallIdsByAlias: (oracleId: string, alias: string) =>
+          oracleId === 'orc-mutavault' && alias.toLowerCase() === 'galactic menagerie'
+            ? ['sf-mutavault-trc-392']
+            : [],
+        findOracleById: () => mutavaultCard,
+        findPrintingsForOracle: () => [trcPrinting, clbPrinting],
+        findPrintingBySetAndCollector: () => null,
+        getPrintingPricesForOracle: () => ({
+          'sf-mutavault-clb-903': 700,
+          'sf-mutavault-trc-392': 1400,
+        }),
+      },
+      scanCard: (input) => {
+        scanned.push(input.scryfallId);
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          quantity: 1,
+        } as never;
+      },
+      refinePrinting: () => null,
+    });
+
+    const sig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
+    const outcome = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Galactic Menagerie',
+        candidateLines: ['Galactic Menagerie'],
+        bottomText: '',
+        titleConfidence: 0.96,
+        lumaSignature: sig,
+        timestampMs: 1000,
+      }),
+    );
+
+    expect(outcome.status).toBe('matched');
+    expect(outcome.oracleId).toBe('orc-mutavault');
+    expect(outcome.scryfallId).toBe('sf-mutavault-trc-392');
+    expect(scanned).toEqual(['sf-mutavault-trc-392']);
+    expect(pipeline.getLatchedOracleId()).toBe('orc-mutavault');
+  });
+
+  it('rescues alt-name cards on legacy catalogs via 2-frame collector-strip consensus (TRC #0392 -> Mutavault) without 1-frame false commits', () => {
+    const mutavaultCard = {
+      id: 301,
+      oracleId: 'orc-mutavault',
+      canonicalScryfallId: 'sf-mutavault-clb-903',
+      name: 'Mutavault',
+      frontName: 'Mutavault',
+      nameNorm: 'mutavault',
+      layout: 'normal',
+      edhrecSlug: 'mutavault',
+      edhrecRank: 420,
+      globalNumDecks: null,
+      globalPotentialDecks: null,
+      globalPlayratePct: null,
+      salt: null,
+      colorIdentity: '',
+      typeLine: 'Land',
+      manaCost: null,
+      isLegalCommander: false,
+      pairRole: 'none' as const,
+    };
+    const trcPrinting = {
+      scryfallId: 'sf-mutavault-trc-392',
+      oracleId: 'orc-mutavault',
+      setCode: 'trc',
+      setName: 'Star Trek Commander',
+      collectorNumber: '392',
+      collectorNorm: '392',
+      releasedAt: '2026-11-13',
+      rarity: 'rare' as const,
+      finishesMask: 3,
+      borderColor: 'black',
+      frameEffects: [],
+      promoTypes: [],
+      tcgplayerId: null,
+      tcgplayerEtchedId: null,
+      cardmarketId: null,
+      imageSmall: null,
+      imageNormal: null,
+    };
+
+    const scanned: string[] = [];
+    // Legacy catalogQueries without card_aliases methods!
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: {
+        findByNameNorm: () => null,
+        findOracleCandidatesByFts: () => [],
+        findOracleById: (id: string) => (id === 'orc-mutavault' ? mutavaultCard : null),
+        findPrintingsForOracle: () => [trcPrinting],
+        findPrintingBySetAndCollector: (setCode: string, colNorm: string) =>
+          setCode === 'trc' && colNorm === '392' ? trcPrinting : null,
+      },
+      scanCard: (input) => {
+        scanned.push(input.scryfallId);
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          quantity: 1,
+        } as never;
+      },
+    });
+
+    const sig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
+    // Frame 1 MUST remain 'voting' (no single-frame false commit on collector-only read)
+    const f1 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Galactic Menagerie',
+        candidateLines: ['Galactic Menagerie'],
+        bottomText: 'R 0392\nTRC · EN',
+        titleConfidence: 0.94,
+        bottomConfidence: 0.95,
+        lumaSignature: sig,
+        timestampMs: 1000,
+      }),
+    );
+    expect(f1.status).toBe('voting');
+    expect(f1.oracleId).toBe('orc-mutavault');
+    expect(scanned).toHaveLength(0);
+
+    // Frame 2 confirms TRC #0392 and commits exact printing Mutavault TRC #392
+    const f2 = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Galactic Menagerie',
+        candidateLines: ['Galactic Menagerie'],
+        bottomText: 'R 0392\nTRC · EN',
+        titleConfidence: 0.94,
+        bottomConfidence: 0.95,
+        lumaSignature: sig,
+        timestampMs: 1120,
+      }),
+    );
+    expect(f2.status).toBe('matched');
+    expect(f2.oracleId).toBe('orc-mutavault');
+    expect(f2.scryfallId).toBe('sf-mutavault-trc-392');
+    expect(f2.matchSource).toBe('exact_printing');
+    expect(scanned).toEqual(['sf-mutavault-trc-392']);
+  });
+
+  it('prefers exact subtitle candidate line over a weak fuzzy hit on line 0', () => {
+    const heroOfMight = {
+      id: 401,
+      oracleId: 'orc-hero-of-might',
+      canonicalScryfallId: 'sf-hero-of-might',
+      name: 'Hero of Might',
+      frontName: 'Hero of Might',
+      nameNorm: 'hero of might',
+      layout: 'normal',
+      edhrecSlug: 'hero-of-might',
+      edhrecRank: 9000,
+      globalNumDecks: null,
+      globalPotentialDecks: null,
+      globalPlayratePct: null,
+      salt: null,
+      colorIdentity: 'W',
+      typeLine: 'Creature',
+      manaCost: '{2}{W}',
+      isLegalCommander: false,
+      pairRole: 'none' as const,
+    };
+    const adeline = {
+      ...heroOfMight,
+      id: 402,
+      oracleId: 'orc-adeline',
+      canonicalScryfallId: 'sf-adeline-fca',
+      name: 'Adeline, Resplendent Cathar',
+      frontName: 'Adeline, Resplendent Cathar',
+      nameNorm: 'adeline resplendent cathar',
+      edhrecSlug: 'adeline-resplendent-cathar',
+      edhrecRank: 200,
+    };
+    const adelinePrinting = {
+      scryfallId: 'sf-adeline-fca',
+      oracleId: 'orc-adeline',
+      setCode: 'fca',
+      setName: 'Final Fantasy: Through the Ages',
+      collectorNumber: '1',
+      collectorNorm: '1',
+      releasedAt: '2025-06-13',
+      rarity: 'rare' as const,
+      finishesMask: 3,
+      borderColor: 'borderless',
+      frameEffects: [],
+      promoTypes: [],
+      tcgplayerId: null,
+      tcgplayerEtchedId: null,
+      cardmarketId: null,
+      imageSmall: null,
+      imageNormal: null,
+    };
+
+    const scanned: string[] = [];
+    const pipeline = new CardOcrPipeline({
+      catalogQueries: {
+        findByNameNorm: (norm: string) =>
+          norm === 'adeline resplendent cathar' ? adeline : null,
+        findOracleCandidatesByFts: (q: string) => {
+          if (q.includes('hero')) return [heroOfMight];
+          if (q.includes('adeline')) return [adeline];
+          return [];
+        },
+        findOracleById: (id: string) => (id === 'orc-adeline' ? adeline : heroOfMight),
+        findPrintingsForOracle: () => [adelinePrinting],
+        findPrintingBySetAndCollector: () => null,
+      },
+      scanCard: (input) => {
+        scanned.push(input.scryfallId);
+        return {
+          key: makeScanItemKey(input.scryfallId, 'nonfoil', 'en'),
+          scryfallId: input.scryfallId,
+          oracleId: input.oracleId,
+          quantity: 1,
+        } as never;
+      },
+    });
+
+    const sig = Array.from({ length: 64 }, (_, i) => ((i % 8) - 3.5) / 2.2);
+    // Line 0 ("Hero of Light") weakly fuzzy-matches "Hero of Might" (~0.84), while line 1 is exact "Adeline, Resplendent Cathar"
+    const outcome = pipeline.processFrame(
+      makeFrame({
+        titleText: 'Hero of Light',
+        candidateLines: ['Hero of Light', 'Adeline, Resplendent Cathar'],
+        bottomText: '',
+        titleConfidence: 0.95,
+        lumaSignature: sig,
+        timestampMs: 1000,
+      }),
+    );
+
+    expect(outcome.status).toBe('matched');
+    expect(outcome.oracleId).toBe('orc-adeline');
+    expect(scanned).toEqual(['sf-adeline-fca']);
+  });
+});
+
+describe('resolveScannerHintLabel', () => {
+  it('distinguishes active latched scan, removed latched card, and viewing earlier card', async () => {
+    const { resolveScannerHintLabel } = await import(
+      '../src/components/scanner/scannerHintHelpers'
+    );
+
+    // Focused item matches latched card -> normal SCANNED pill
+    expect(
+      resolveScannerHintLabel({
+        isLatched: true,
+        latchedOracleId: 'orc-desolate-mire',
+        focusedOracleId: 'orc-desolate-mire',
+        latchedItemExists: true,
+      }),
+    ).toBe('SCANNED · SWAP OR TAP');
+
+    // Latched card was deleted with `-` so focus fell back to earlier Waveskimmer Aven
+    expect(
+      resolveScannerHintLabel({
+        isLatched: true,
+        latchedOracleId: 'orc-desolate-mire',
+        focusedOracleId: 'orc-waveskimmer-aven',
+        latchedItemExists: false,
+      }),
+    ).toBe('REMOVED · SWAP CARD OR TAP TO RESCAN');
+
+    // Latched card still exists in session, user tapped an earlier card in the bucket sheet
+    expect(
+      resolveScannerHintLabel({
+        isLatched: true,
+        latchedOracleId: 'orc-desolate-mire',
+        focusedOracleId: 'orc-waveskimmer-aven',
+        latchedItemExists: true,
+      }),
+    ).toBe('VIEWING EARLIER CARD · TAP TO SCAN');
+
+    // Transient statusHint takes precedence over latch hints
+    expect(
+      resolveScannerHintLabel({
+        statusHint: 'READY FOR NEXT COPY',
+        isLatched: true,
+        latchedOracleId: 'orc-desolate-mire',
+        focusedOracleId: 'orc-waveskimmer-aven',
+        latchedItemExists: false,
+      }),
+    ).toBe('READY FOR NEXT COPY');
+  });
 });
 
 

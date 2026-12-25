@@ -437,17 +437,30 @@ export function processOcrFrame(
     });
   }
 
-  // Local SQLite candidate lookup with candidateLines fallback
+  // Resolve collector-strip anchor once (used to cross-check subtitle lines and rescue alt-name / foreign cards)
+  const collectorAnchorPrinting =
+    parsedCollector?.setCode && parsedCollector?.collectorNorm
+      ? deps.catalogQueries.findPrintingBySetAndCollector(
+          parsedCollector.setCode,
+          parsedCollector.collectorNorm,
+        )
+      : null;
+  const collectorAnchorOracle = collectorAnchorPrinting
+    ? deps.catalogQueries.findOracleById(collectorAnchorPrinting.oracleId)
+    : null;
+
+  // Local SQLite candidate lookup with multi-line subtitle & collector-aware scoring
   let candidates = lookupOracleCandidatesForOcr(
     normalizedTitle,
     parsedCollector,
     deps.catalogQueries,
   );
+  let bestRanked = rankTitleCandidates(effectiveRawTitle, candidates, 0.78);
+  const line0ExactAligned =
+    bestRanked[0]?.matchKind === 'exact' &&
+    (!collectorAnchorOracle || bestRanked[0].oracleId === collectorAnchorOracle.oracleId);
 
-  if (
-    orderedLines.length > 1 &&
-    rankTitleCandidates(effectiveRawTitle, candidates, 0.78).length === 0
-  ) {
+  if (orderedLines.length > 1 && !line0ExactAligned) {
     for (let i = 1; i < orderedLines.length; i++) {
       const altRaw = orderedLines[i]!;
       const altNorm = normalizeOcrTitle(altRaw);
@@ -457,32 +470,81 @@ export function processOcrFrame(
         parsedCollector,
         deps.catalogQueries,
       );
-      if (rankTitleCandidates(altRaw, altCandidates, 0.78).length > 0) {
+      const altRanked = rankTitleCandidates(altRaw, altCandidates, 0.78);
+      if (altRanked.length === 0) continue;
+
+      const altTop = altRanked[0]!;
+      const bestTop = bestRanked[0] ?? null;
+      const altMatchesCollector = Boolean(
+        collectorAnchorOracle && altTop.oracleId === collectorAnchorOracle.oracleId,
+      );
+      const bestMatchesCollector = Boolean(
+        collectorAnchorOracle && bestTop?.oracleId === collectorAnchorOracle.oracleId,
+      );
+
+      const isBetter =
+        !bestTop ||
+        (altMatchesCollector && !bestMatchesCollector) ||
+        (altMatchesCollector === bestMatchesCollector &&
+          (altTop.score > bestTop.score + 0.03 ||
+            (Math.abs(altTop.score - bestTop.score) <= 0.03 &&
+              altTop.matchKind === 'exact' &&
+              bestTop.matchKind !== 'exact')));
+
+      if (isBetter) {
         effectiveRawTitle = altRaw;
         normalizedTitle = altNorm;
         candidates = altCandidates;
-        break;
+        bestRanked = altRanked;
+        if (
+          altTop.matchKind === 'exact' &&
+          (!collectorAnchorOracle || altMatchesCollector)
+        ) {
+          break;
+        }
       }
     }
   }
 
+  // Collector-strip rescue: when title OCR misses completely (e.g. Universes Beyond / Godzilla
+  // alt-name card on an older catalog without `card_aliases`, or foreign/Phyrexian/textless card),
+  // anchor a 0.86-confidence vote to the exact `(setCode, collectorNorm)` printing so 2 agreeing
+  // steady frames commit the exact printing without 1-frame false positives.
+  const canRescueByCollector =
+    bestRanked.length === 0 &&
+    collectorAnchorPrinting !== null &&
+    collectorAnchorOracle !== null &&
+    parsedCollector !== null &&
+    parsedCollector.confidence >= 0.85 &&
+    (frameResult.bottomConfidence === 0 || frameResult.bottomConfidence >= 0.7);
+
+  const voteTitleText = canRescueByCollector ? collectorAnchorOracle.name : effectiveRawTitle;
+  const voteTitleConfidence = canRescueByCollector
+    ? 0.86
+    : frameResult.titleConfidence > 0
+      ? frameResult.titleConfidence
+      : undefined;
+  const voteCandidates = canRescueByCollector ? [collectorAnchorOracle] : candidates;
+  const displayNormalizedTitle =
+    normalizedTitle ||
+    (canRescueByCollector ? normalizeOcrTitle(collectorAnchorOracle.name) : '');
+
   // 6. Multi-frame temporal voting
   const voteDecision = state.voter.addFrame(
     {
-      titleText: effectiveRawTitle,
+      titleText: voteTitleText,
       bottomStripText: rawBottom || undefined,
-      titleConfidence:
-        frameResult.titleConfidence > 0 ? frameResult.titleConfidence : undefined,
+      titleConfidence: voteTitleConfidence,
       bottomConfidence:
         frameResult.bottomConfidence > 0 ? frameResult.bottomConfidence : undefined,
       timestampMs,
     },
-    candidates,
+    voteCandidates,
   );
 
   if (voteDecision.status === 'pending') {
     return makeOcrOutcome('voting', base, {
-      normalizedTitle,
+      normalizedTitle: displayNormalizedTitle,
       parsedCollector: voteDecision.parsedCollector ?? parsedCollector,
       voteDecision,
       oracleId: voteDecision.winner?.oracleId ?? null,
@@ -498,7 +560,7 @@ export function processOcrFrame(
       }
     }
     return makeOcrOutcome('no_match', base, {
-      normalizedTitle,
+      normalizedTitle: displayNormalizedTitle,
       parsedCollector: voteDecision.parsedCollector ?? parsedCollector,
       voteDecision,
     });
@@ -524,24 +586,43 @@ export function processOcrFrame(
       }
     }
     return makeOcrOutcome('deduped', base, {
-      normalizedTitle,
+      normalizedTitle: displayNormalizedTitle,
       parsedCollector: bestCollector,
       voteDecision,
       oracleId: winner.oracleId,
     });
   }
 
-  // 8. Select printing
+  // 8. Select printing (narrowing to alias-matched printings when an alt/flavor name won)
   const quickMode = deps.getQuickMode?.() ?? true;
   const setLockCodes = deps.getSetLockCodes?.() ?? [];
   const printings = deps.catalogQueries.findPrintingsForOracle(winner.oracleId);
+  let effectivePrintings = printings;
+  if (winner.matchedAlias && deps.catalogQueries.findPrintingScryfallIdsByAlias) {
+    const aliasScryfallIds = deps.catalogQueries.findPrintingScryfallIdsByAlias(
+      winner.oracleId,
+      winner.matchedAlias,
+    );
+    if (aliasScryfallIds.length > 0) {
+      const aliasSet = new Set(aliasScryfallIds);
+      const aliasPrintings = printings.filter((p) => aliasSet.has(p.scryfallId));
+      const collectorMatchesAliasSet =
+        !bestCollector?.setCode ||
+        aliasPrintings.some(
+          (p) => p.setCode.toLowerCase() === bestCollector.setCode!.toLowerCase(),
+        );
+      if (aliasPrintings.length > 0 && collectorMatchesAliasSet) {
+        effectivePrintings = aliasPrintings;
+      }
+    }
+  }
   const pricingProvider = deps.getPricingProvider?.() ?? 'tcgplayer';
   const priceCentsByScryfallId = deps.catalogQueries.getPrintingPricesForOracle?.(
     winner.oracleId,
     pricingProvider,
   );
 
-  const selected = selectPrinting(printings, {
+  const selected = selectPrinting(effectivePrintings, {
     setCode: bestCollector?.setCode ?? null,
     collectorNorm: bestCollector?.collectorNorm ?? null,
     setLockCodes,
@@ -557,14 +638,15 @@ export function processOcrFrame(
   // Zero-Flash Variant Confirmation on title-only match for multi-printing cards
   if (
     selected.matchSource === 'canonical_fallback' &&
-    printings.length > 1 &&
+    effectivePrintings.length > 1 &&
     deps.refinePrinting
   ) {
     state.voter.reset();
     state.pendingPrintingHold = {
       oracleCard: winner,
-      normalizedTitle,
-      candidatePrintings: selected.candidatePrintings.length > 0 ? selected.candidatePrintings : printings,
+      normalizedTitle: displayNormalizedTitle,
+      candidatePrintings:
+        selected.candidatePrintings.length > 0 ? selected.candidatePrintings : effectivePrintings,
       fallbackPrinting: resolvedPrinting,
       matchSource: selected.matchSource,
       needsDisambiguation: selected.needsDisambiguation,
@@ -576,7 +658,7 @@ export function processOcrFrame(
       artHashDebug: frameResult.artHashDebug ?? null,
     };
     return makeOcrOutcome('voting', base, {
-      normalizedTitle,
+      normalizedTitle: displayNormalizedTitle,
       parsedCollector: bestCollector,
       voteDecision,
       oracleId: winner.oracleId,
@@ -591,7 +673,7 @@ export function processOcrFrame(
     frameResult.lumaSignature,
     timestampMs,
   );
-  state.lastLatchedNormTitle = normalizedTitle;
+  state.lastLatchedNormTitle = normalizedTitle || null;
   state.voter.reset();
 
   // 9. Dispatch into scanSessionStore
@@ -605,7 +687,7 @@ export function processOcrFrame(
   state.pendingCollectorRefine = null;
 
   return makeOcrOutcome('matched', base, {
-    normalizedTitle,
+    normalizedTitle: displayNormalizedTitle,
     parsedCollector: bestCollector,
     voteDecision,
     oracleId: winner.oracleId,
@@ -699,6 +781,10 @@ export class CardOcrPipeline {
 
   isLatched(): boolean {
     return this.state.dedupLatch.isLatched();
+  }
+
+  getLatchedOracleId(): string | null {
+    return this.state.dedupLatch.getLatched()?.oracleId ?? null;
   }
 
   isVoting(): boolean {

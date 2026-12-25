@@ -107,6 +107,7 @@ export default function ScanScreen() {
   const [bucketsOpen, setBucketsOpen] = useState(false);
   const [strictPickerOpen, setStrictPickerOpen] = useState(false);
   const [isLatched, setIsLatched] = useState(false);
+  const [latchedOracleId, setLatchedOracleId] = useState<string | null>(null);
   const [statusHint, setStatusHint] = useState<string | null>(null);
   const [flashBucket, setFlashBucket] = useState<TriageBucket | null>(null);
   const [flashTrigger, setFlashTrigger] = useState(0);
@@ -245,6 +246,8 @@ export default function ScanScreen() {
   const syncLatchState = useCallback(
     (pipeline: CardOcrPipeline | null) => {
       const nextLatched = pipeline ? pipeline.isLatched() : false;
+      const nextLatchedOracleId =
+        nextLatched && pipeline ? pipeline.getLatchedOracleId() : null;
       const nextSig = pipeline ? pipeline.getLatchedSignature() : null;
       const nextPendingRefine = pipeline ? pipeline.isPendingCollectorRefinement() : false;
       const nextVoting = pipeline ? pipeline.isVoting() : false;
@@ -270,6 +273,9 @@ export default function ScanScreen() {
         isVotingShared.value = nextVoting;
       }
       setIsLatched((prev) => (prev === nextLatched ? prev : nextLatched));
+      setLatchedOracleId((prev) =>
+        prev === nextLatchedOracleId ? prev : nextLatchedOracleId,
+      );
     },
     [isLatchedShared, latchedSigCsvShared, pendingRefineShared, isVotingShared],
   );
@@ -398,8 +404,16 @@ export default function ScanScreen() {
         setStatusHint((prev) => (prev === null ? prev : null));
         logBreadcrumb('OCR', outcome.refined ? 'Refined card printing' : 'Matched card', {
           cardName: outcome.scannedItem.cardName,
+          setCode: outcome.scannedItem.setCode,
+          collectorNumber: outcome.scannedItem.collectorNumber,
+          qty: outcome.scannedItem.quantity,
+          bucket: outcome.scannedItem.triageBucket,
           matchSource: outcome.matchSource,
           refined: Boolean(outcome.refined),
+          ocrTitle: outcome.normalizedTitle || null,
+          collector: outcome.parsedCollector
+            ? `${outcome.parsedCollector.setCode ?? '?'} #${outcome.parsedCollector.collectorNorm ?? '?'}`
+            : null,
           ocrDurationMs:
             outcome.ocrDurationMs !== undefined
               ? Math.round(outcome.ocrDurationMs * 10) / 10
@@ -408,6 +422,7 @@ export default function ScanScreen() {
             outcome.hashDurationMs !== undefined
               ? Math.round(outcome.hashDurationMs * 100) / 100
               : null,
+          artMatchMeta: outcome.artMatchMeta ?? null,
           artHashDebug: outcome.artHashDebug ?? null,
           pipelineMs: outcome.elapsedMs,
         });
@@ -538,6 +553,7 @@ export default function ScanScreen() {
         if (pipeline) {
           pipeline.clearLatch('manual_tap');
         }
+        logBreadcrumb('OCR', 'Cleared latch', { reason: 'manual_tap' });
         resetDedupLatch();
         syncLatchState(pipeline);
         showTemporaryHint('READY FOR NEXT COPY', 900);
@@ -635,6 +651,18 @@ export default function ScanScreen() {
       handleAfterItemMutation(updatedItem);
     },
     [handleAfterItemMutation],
+  );
+
+  const handleAfterDecrement = useCallback(
+    (previousItem: ScanStateItem, removed: boolean) => {
+      logBreadcrumb('Scan', removed ? 'Removed scanned card' : 'Decremented scanned card', {
+        cardName: previousItem.cardName,
+        setCode: previousItem.setCode,
+        collectorNumber: previousItem.collectorNumber,
+        prevQty: previousItem.quantity,
+      });
+    },
+    [],
   );
 
   const handleStartNewSession = useCallback(() => {
@@ -748,6 +776,7 @@ export default function ScanScreen() {
         topOffset={topInset}
         toastBottomOffset={76}
         isLatched={isLatched}
+        latchedOracleId={latchedOracleId}
         focusLocked={focusLocked}
         statusHint={
           statusHint ??
@@ -777,6 +806,7 @@ export default function ScanScreen() {
       <QuickActionPill
         onAfterFinishCycle={handleAfterItemMutation}
         onAfterPrintingChange={handleAfterPrintingChange}
+        onAfterDecrement={handleAfterDecrement}
         forceOpenPrintingPicker={strictPickerOpen}
         onClosePrintingPicker={() => setStrictPickerOpen(false)}
         bottomOffset={12}

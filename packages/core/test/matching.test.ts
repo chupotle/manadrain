@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeTitleSimilarity,
+  InMemoryTrigramIndex,
   MultiFrameVoter,
   normalizeCollectorNumber,
   normalizeOcrTitle,
@@ -970,5 +971,54 @@ describe('selectPrinting', () => {
     });
     expect(exactSld.printing?.scryfallId).toBe(secretLair.scryfallId);
     expect(exactSld.matchSource).toBe('exact_printing');
+  });
+});
+
+describe('Alt-name / flavor_name alias matching & trigram deduplication', () => {
+  it('ranks exact and fuzzy flavor_name aliases (e.g. Star Trek Mutavault = Galactic Menagerie) and attaches matchedAlias', () => {
+    const mutavault = makeOracleCard({
+      id: 501,
+      oracleId: 'orc-mutavault',
+      name: 'Mutavault',
+      edhrecRank: 420,
+      aliasNames: ['Galactic Menagerie'],
+    });
+    const other = makeOracleCard({
+      id: 502,
+      oracleId: 'orc-other',
+      name: 'Galactic Wayfarer',
+      edhrecRank: 3000,
+    });
+
+    const exactAlias = rankTitleCandidates('Galactic Menagerie', [mutavault, other]);
+    expect(exactAlias).toHaveLength(1);
+    expect(exactAlias[0]?.oracleId).toBe('orc-mutavault');
+    expect(exactAlias[0]?.score).toBe(1);
+    expect(exactAlias[0]?.matchKind).toBe('exact');
+    expect(exactAlias[0]?.matchedAlias).toBe('Galactic Menagerie');
+
+    const fuzzyAlias = rankTitleCandidates('Gaiactic Menagerle', [mutavault, other]);
+    expect(fuzzyAlias[0]?.oracleId).toBe('orc-mutavault');
+    expect(fuzzyAlias[0]?.score).toBeGreaterThanOrEqual(0.85);
+    expect(fuzzyAlias[0]?.matchedAlias).toBe('Galactic Menagerie');
+
+    // Canonical title match does NOT set matchedAlias
+    const canonical = rankTitleCandidates('Mutavault', [mutavault, other]);
+    expect(canonical[0]?.oracleId).toBe('orc-mutavault');
+    expect(canonical[0]?.score).toBe(1);
+    expect(canonical[0]?.matchedAlias).toBeUndefined();
+  });
+
+  it('deduplicates canonical + alias trigram entries by oracleId keeping the best score', () => {
+    const idx = new InMemoryTrigramIndex([
+      { oracleId: 'orc-mutavault', nameNorm: 'mutavault', edhrecRank: 420 },
+      { oracleId: 'orc-mutavault', nameNorm: 'galactic menagerie', edhrecRank: 420 },
+      { oracleId: 'orc-sol-ring', nameNorm: 'sol ring', edhrecRank: 1 },
+    ]);
+
+    const hits = idx.query('8alactic Menagerie', 5);
+    expect(hits.filter((h) => h.oracleId === 'orc-mutavault')).toHaveLength(1);
+    expect(hits[0]?.oracleId).toBe('orc-mutavault');
+    expect(hits[0]?.score).toBeGreaterThan(0.75);
   });
 });

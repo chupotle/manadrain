@@ -629,6 +629,54 @@ object ArtHashIndex {
 
     if (bestIdx < 0) return MatchScanResult(null, count, maxBits, 0)
 
+    // Exact runner-up verification: after Radius 2, every unvisited entry has d >= 48 (256-bit)
+    // or d >= 24 (128-bit). When bestDist is near the Tier A/B cutoff (e.g. 33..46), an unvisited
+    // runner-up at d >= 48 could shrink the true margin below TIER_A_MIN_MARGIN / TIER_B_MIN_MARGIN
+    // (or flag a same-oracle reprint ambiguous). Run a linear check over unvisited entries ONLY in
+    // that borderline acceptance zone so clean hits (d <= 32) and misses (d > 46) stay zero-cost.
+    if (!canStopAfterR1) {
+      val maxCandidateDist = if (isMonochrome) MONO_MAX_DIST else TIER_B_MAX_DIST
+      if (bestDist <= maxCandidateDist) {
+        val r2LowerBound = if (isMonochrome) 24 else 48
+        val minAcceptMargin = if (isMonochrome) MONO_MIN_MARGIN else TIER_B_MIN_MARGIN
+        val requiredDiffMargin = when {
+          isMonochrome -> MONO_MIN_MARGIN
+          bestDist <= TIER_A_MAX_DIST -> TIER_A_MIN_MARGIN
+          else -> TIER_B_MIN_MARGIN
+        }
+        val needsDiffVerify =
+          secondDiffOracleDist > r2LowerBound &&
+            (secondDiffOracleDist - bestDist) >= minAcceptMargin &&
+            (r2LowerBound - bestDist) < requiredDiffMargin
+        val needsSameVerify =
+          matchKind == "full_card" &&
+            secondSameOracleDist > r2LowerBound &&
+            (r2LowerBound - bestDist) < SAME_ORACLE_MIN_MARGIN
+
+        if (needsDiffVerify || needsSameVerify) {
+          for (idx in 0 until count) {
+            if (stamps[idx] == stamp) continue
+            val base = idx shl 2
+            val d = if (isMonochrome) {
+              java.lang.Long.bitCount(h0 xor hashes[base]) +
+                java.lang.Long.bitCount(h1 xor hashes[base + 1])
+            } else {
+              java.lang.Long.bitCount(h0 xor hashes[base]) +
+                java.lang.Long.bitCount(h1 xor hashes[base + 1]) +
+                java.lang.Long.bitCount(h2 xor hashes[base + 2]) +
+                java.lang.Long.bitCount(h3 xor hashes[base + 3])
+            }
+            val oracle = oracleRowIds[idx]
+            if (oracle != bestOracle) {
+              if (d < secondDiffOracleDist) secondDiffOracleDist = d
+            } else if (idx != bestIdx && d < secondSameOracleDist) {
+              secondSameOracleDist = d
+            }
+          }
+        }
+      }
+    }
+
     val effectiveSecond = if (secondDiffOracleDist > maxBits) maxBits else secondDiffOracleDist
     val margin = effectiveSecond - bestDist
     val sameOracleMargin =

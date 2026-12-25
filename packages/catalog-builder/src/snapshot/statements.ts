@@ -5,6 +5,7 @@ export interface SnapshotStatements {
   updateOracleCanonicalStmt: Database.Statement;
   updateOracleRankOnlyStmt: Database.Statement;
   insertPrintingStmt: Database.Statement;
+  insertCardAliasStmt: Database.Statement;
   insertFallbackPriceStmt: Database.Statement;
   upsertMtgjsonPriceStmt: Database.Statement;
   upsertCardKingdomOverlayStmt: Database.Statement;
@@ -53,8 +54,15 @@ export function prepareSnapshotStatements(db: Database.Database): SnapshotStatem
     INSERT OR REPLACE INTO printings (
       scryfall_id, oracle_id, set_code, set_name, collector_number, collector_norm,
       released_at, rarity, finishes_mask, border_color, frame_effects, promo_types,
-      tcgplayer_id, tcgplayer_etched_id, cardmarket_id, image_small, image_normal
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      tcgplayer_id, tcgplayer_etched_id, cardmarket_id, image_small, image_normal,
+      flavor_name
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertCardAliasStmt = db.prepare(`
+    INSERT INTO card_aliases (
+      id, oracle_id, scryfall_id, alias_name, alias_norm
+    ) VALUES (?, ?, ?, ?, ?)
   `);
 
   // Scryfall fallback price insertion (inserted first so MTGJSON / CK / Mana Pool override it)
@@ -113,6 +121,7 @@ export function prepareSnapshotStatements(db: Database.Database): SnapshotStatem
     updateOracleCanonicalStmt,
     updateOracleRankOnlyStmt,
     insertPrintingStmt,
+    insertCardAliasStmt,
     insertFallbackPriceStmt,
     upsertMtgjsonPriceStmt,
     upsertCardKingdomOverlayStmt,

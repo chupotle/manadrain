@@ -189,6 +189,7 @@ export async function buildCatalogFromSources(
     edhrecCommanders: 0,
     artHashes: 0,
     fullCardHashes: 0,
+    cardAliases: 0,
   };
 
   try {

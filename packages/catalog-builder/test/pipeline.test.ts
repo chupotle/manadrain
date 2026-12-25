@@ -17,6 +17,7 @@ import {
   type CatalogManifest,
 } from '@manadrain/core';
 import {
+  buildCatalogFromSources,
   buildCatalogLive,
   buildEdhrecCommandersPageUrl,
   buildEdhrecTopPageUrl,
@@ -33,6 +34,7 @@ import {
   MTGJSON_ALL_PRICES_TODAY_URL,
   MTGJSON_CARD_IDENTIFIERS_CSV_URL,
   parseCliArgs,
+  parseScryfallCard,
   SCRYFALL_BULK_DATA_URL,
   stripManaPoolBuyerFee,
   verifySnapshot,
@@ -1369,5 +1371,130 @@ describe('End-to-End Catalog Snapshot ETL Pipeline + Verify + Benchmark', () => 
     };
     expect(isBetterCanonical(base, highCollectorRegular)).toBe(true);
     expect(isBetterCanonical(highCollectorRegular, base)).toBe(false);
+  });
+
+  it('extracts card-level and DFC face-level flavor_name and populates printings.flavor_name + card_aliases + card_aliases_fts', async () => {
+    const starTrekMutavaultRaw: RawScryfallCard = {
+      id: 'sf-mutavault-trc-392',
+      oracle_id: 'ora-mutavault',
+      name: 'Mutavault',
+      flavor_name: 'Galactic Menagerie',
+      lang: 'en',
+      released_at: '2026-11-13',
+      layout: 'normal',
+      digital: false,
+      type_line: 'Land',
+      color_identity: [],
+      edhrec_rank: 420,
+      set: 'trc',
+      set_name: 'Star Trek Commander',
+      collector_number: '392',
+      rarity: 'rare',
+      finishes: ['nonfoil', 'foil'],
+      border_color: 'black',
+      prices: { usd: '12.50' },
+    };
+
+    const draculaDfcRaw: RawScryfallCard = {
+      id: 'sf-edgar-vow-336',
+      oracle_id: 'ora-edgar-charmed-groom',
+      name: "Edgar, Charmed Groom // Edgar Markov's Coffin",
+      lang: 'en',
+      released_at: '2021-11-19',
+      layout: 'transform',
+      digital: false,
+      color_identity: ['W', 'B'],
+      edhrec_rank: 1500,
+      set: 'vow',
+      set_name: 'Innistrad: Crimson Vow',
+      collector_number: '336',
+      rarity: 'rare',
+      finishes: ['nonfoil', 'foil'],
+      border_color: 'black',
+      card_faces: [
+        {
+          name: 'Edgar, Charmed Groom',
+          flavor_name: 'Count Dracula',
+          type_line: 'Legendary Creature — Vampire Noble',
+        },
+        {
+          name: "Edgar Markov's Coffin",
+          flavor_name: "Dracula's Tomb",
+          type_line: 'Legendary Artifact',
+        },
+      ],
+      prices: { usd: '8.00' },
+    };
+
+    const parsedMutavault = parseScryfallCard(starTrekMutavaultRaw);
+    expect(parsedMutavault?.flavorName).toBe('Galactic Menagerie');
+    expect(parsedMutavault?.aliasNames).toEqual(['Galactic Menagerie']);
+
+    const parsedDracula = parseScryfallCard(draculaDfcRaw);
+    expect(parsedDracula?.flavorName).toBe("Count Dracula // Dracula's Tomb");
+    expect(parsedDracula?.aliasNames).toEqual(['Count Dracula', "Dracula's Tomb"]);
+
+    const outDir = await mkdtemp(path.join(os.tmpdir(), 'manadrain-aliases-test-'));
+    try {
+      const built = await buildCatalogFromSources(
+        { scryfallCards: [parsedMutavault!, parsedDracula!] },
+        {
+          outDir,
+          catalogVersion: 20261224,
+          builtAt: '2026-12-24T00:00:00.000Z',
+          skipArtHashes: true,
+          skipFullCardHashes: true,
+          verify: true,
+          verifyOptions: { minPrices: 1, minOraclePriceSummaries: 1 },
+        },
+      );
+
+      expect(built.manifest.counts.cardAliases).toBe(3);
+
+      const db = new Database(built.dbPath, { readonly: true });
+      try {
+        const printingRow = db
+          .prepare('SELECT flavor_name FROM printings WHERE scryfall_id = ?')
+          .get('sf-mutavault-trc-392') as { flavor_name: string | null };
+        expect(printingRow.flavor_name).toBe('Galactic Menagerie');
+
+        const ftsRows = db
+          .prepare(`
+            SELECT ca.oracle_id, ca.scryfall_id, ca.alias_name
+            FROM card_aliases_fts(?) f
+            JOIN card_aliases ca ON ca.id = f.rowid
+          `)
+          .all(buildFtsPrefixQuery('Galactic Menagerie')) as Array<{
+            oracle_id: string;
+            scryfall_id: string;
+            alias_name: string;
+          }>;
+        expect(ftsRows).toEqual([
+          {
+            oracle_id: 'ora-mutavault',
+            scryfall_id: 'sf-mutavault-trc-392',
+            alias_name: 'Galactic Menagerie',
+          },
+        ]);
+
+        const dfcAliasRows = db
+          .prepare(`
+            SELECT ca.oracle_id, ca.alias_name
+            FROM card_aliases_fts(?) f
+            JOIN card_aliases ca ON ca.id = f.rowid
+          `)
+          .all(buildFtsPrefixQuery("Dracula's Tomb")) as Array<{
+            oracle_id: string;
+            alias_name: string;
+          }>;
+        expect(dfcAliasRows).toEqual([
+          { oracle_id: 'ora-edgar-charmed-groom', alias_name: "Dracula's Tomb" },
+        ]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
   });
 });

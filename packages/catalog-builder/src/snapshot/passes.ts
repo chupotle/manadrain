@@ -65,10 +65,11 @@ export interface SnapshotRowCounts {
   edhrecCommanders: number;
   artHashes: number;
   fullCardHashes: number;
+  cardAliases: number;
 }
 
 /**
- * Pass 1: Stream Scryfall cards into `oracle_cards`, `printings`, and Scryfall fallback prices
+ * Pass 1: Stream Scryfall cards into `oracle_cards`, `printings`, `card_aliases`, and Scryfall fallback prices
  * in transactions of 5,000 cards to stay O(1) RAM while achieving fast SQLite writes.
  */
 export async function runScryfallIngestPass(
@@ -86,6 +87,7 @@ export async function runScryfallIngestPass(
   const printingSmallUrls = new Map<string, string>();
   const illustrationMap = new Map<string, IllustrationMeta>();
   let nextOracleRowId = 1;
+  let nextAliasRowId = 1;
 
   const BATCH_SIZE = 5000;
   let batch: ParsedScryfallCard[] = [];
@@ -196,8 +198,29 @@ export async function runScryfallIngestPass(
           card.cardmarketId,
           card.imageSmall,
           card.imageNormal,
+          card.flavorName ?? null,
         );
         knownScryfallIds.add(card.scryfallId);
+
+        const aliasesToIndex =
+          card.aliasNames && card.aliasNames.length > 0
+            ? card.aliasNames
+            : card.flavorName
+              ? [card.flavorName]
+              : [];
+        for (const aliasName of aliasesToIndex) {
+          const aliasNorm = normalizeCardName(aliasName);
+          if (!aliasNorm || aliasNorm === card.nameNorm) continue;
+          const aliasRowId = nextAliasRowId;
+          nextAliasRowId += 1;
+          stmts.insertCardAliasStmt.run(
+            aliasRowId,
+            card.oracleId,
+            card.scryfallId,
+            aliasName,
+            aliasNorm,
+          );
+        }
       }
       const smallUrl = card.smallImageUrl ?? card.imageSmall;
       if (smallUrl && !printingSmallUrls.has(card.scryfallId)) {
@@ -735,5 +758,6 @@ export function runFinalizeAndMetaPass(
     fullCardHashes: (
       db.prepare('SELECT COUNT(*) AS cnt FROM full_card_hashes').get() as { cnt: number }
     ).cnt,
+    cardAliases: (db.prepare('SELECT COUNT(*) AS cnt FROM card_aliases').get() as { cnt: number }).cnt,
   };
 }

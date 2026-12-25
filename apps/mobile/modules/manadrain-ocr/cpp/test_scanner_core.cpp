@@ -126,6 +126,40 @@ int main() {
   auto quads = detectMultipleCardQuads(pyr.data(), 90, 160, 9);
   assert(quads.size() == 2);
 
+  // Query 5: MIH Radius-2 unvisited runner-up regression (bestDist=42, runner-up at d=48 with 3 bits in every 16-bit chunk)
+  // Without exact runner-up verification, Radius-2 never visits the d=48 runner-up and falsely inflates margin >= 10!
+  {
+    const uint64_t mask3PerChunk = 0x0007000700070007ULL; // 3 bits in each 16-bit chunk => 12 bits per u64, 48 total
+    const uint64_t mask2InChunk0_3 = 0x0003000300030003ULL; // 2 bits in each chunk => 8 bits per u64
+    const uint64_t mask2InLow2_3InHigh2 = 0x0007000700030003ULL; // 10 bits in u64
+    // Build a dedicated query whose nearest entry is at d=42 (8+10+12+12) and runner-up is at d=48 (12+12+12+12)
+    ComputedHash256 qBorderline{0xAAAABBBBCCCCDDDDULL, 0x1111222233334444ULL, 0x5555666677778888ULL, 0x9999AAAABBBBCCCCULL, false};
+    std::vector<uint64_t> bh0 = {
+        qBorderline.h0 ^ mask2InChunk0_3,
+        qBorderline.h0 ^ mask3PerChunk,
+    };
+    std::vector<uint64_t> bh1 = {
+        qBorderline.h1 ^ mask2InLow2_3InHigh2,
+        qBorderline.h1 ^ mask3PerChunk,
+    };
+    std::vector<uint64_t> bh2 = {
+        qBorderline.h2 ^ mask3PerChunk,
+        qBorderline.h2 ^ mask3PerChunk,
+    };
+    std::vector<uint64_t> bh3 = {
+        qBorderline.h3 ^ mask3PerChunk,
+        qBorderline.h3 ^ mask3PerChunk,
+    };
+    std::vector<int32_t> bids = {1, 2};
+    std::vector<int32_t> boracles = {101, 202};
+    ScannerHashIndex bIndex;
+    bIndex.build(bh0.data(), bh1.data(), bh2.data(), bh3.data(), bids.data(), boracles.data(), 2);
+    HashSearchResult bBf = bIndex.querySimdBruteForce(qBorderline);
+    HashSearchResult bMih = bIndex.queryMih(qBorderline);
+    assert(bBf.bestDist == 42 && bBf.secondDiffOracleDist == 48 && bBf.margin == 6 && !bBf.matched);
+    assert(bMih.bestDist == 42 && bMih.secondDiffOracleDist == 48 && bMih.margin == 6 && !bMih.matched);
+  }
+
   double bfUs = std::chrono::duration<double, std::micro>(tBf1 - tBf0).count();
   double mihUs = std::chrono::duration<double, std::micro>(tMih1 - tBf1).count();
   std::printf("[C++ Core] 100k index build: %.1f ms | BruteForce: %.1f us | MIH: %.1f us (checked %d/%d) | ALL TESTS PASSED\n",

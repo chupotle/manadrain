@@ -21,6 +21,7 @@ import { useScanSessionStore } from '../../store/scanSessionStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { badgeToneColors, bucketTheme, colors, radius, spacing } from '../../theme';
 import { PROVIDER_SHORT_LABELS, formatPriceCents } from '../../utils';
+import { resolveScannerHintLabel } from './scannerHintHelpers';
 
 export interface ScannerHUDProps {
   /** Opens the slide-up ScanBucketSheet triage drawer. */
@@ -31,6 +32,8 @@ export interface ScannerHUDProps {
   toastBottomOffset?: number;
   /** True when Stage 0 dedup latch is holding the current card. */
   isLatched?: boolean;
+  /** Oracle ID currently held by the Stage 0 dedup latch, if latched. */
+  latchedOracleId?: string | null;
   /** True when user double-tapped to lock focus. */
   focusLocked?: boolean;
   /** Optional transient Stage 0 / live OCR status hint. */
@@ -118,6 +121,7 @@ export function ScannerHUD({
   topOffset = 12,
   toastBottomOffset = 82,
   isLatched = false,
+  latchedOracleId = null,
   focusLocked = false,
   statusHint = null,
 }: ScannerHUDProps) {
@@ -133,13 +137,19 @@ export function ScannerHUD({
     ? (machine.itemsByKey[machine.focusedKey] ?? null)
     : null;
 
-  const hintLabel = statusHint
-    ? statusHint
-    : focusLocked
-      ? 'FOCUS LOCKED · DOUBLE-TAP TO UNLOCK'
-      : isLatched
-        ? 'SCANNED · SWAP OR TAP'
-        : null;
+  const latchedItemExists = Boolean(
+    latchedOracleId &&
+      Object.values(machine.itemsByKey).some((item) => item.oracleId === latchedOracleId),
+  );
+
+  const hintLabel = resolveScannerHintLabel({
+    statusHint,
+    focusLocked,
+    isLatched,
+    latchedOracleId,
+    focusedOracleId: focusedItem?.oracleId ?? null,
+    latchedItemExists,
+  });
 
   const buckets = groupScanItemsByBucket(machine);
   const totalCopies = Object.values(machine.itemsByKey).reduce(

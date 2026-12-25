@@ -894,6 +894,41 @@ HashSearchResult ScannerHashIndex::queryMih(
         }
       }
     }
+    // Exact runner-up verification: after Radius 2, every unvisited entry has d >= 48 (256-bit)
+    // or d >= 24 (128-bit). Verify unvisited entries only when bestDist is in the borderline
+    // acceptance zone where an unvisited runner-up could change the tier or printingAmbiguous flag.
+    const int32_t maxCandidateDist = query.isMonochrome ? MONO_MAX_DIST : TIER_B_MAX_DIST;
+    if (bestIdx >= 0 && bestDist <= maxCandidateDist) {
+      const int32_t r2LowerBound = query.isMonochrome ? 24 : 48;
+      const int32_t minAcceptMargin = query.isMonochrome ? MONO_MIN_MARGIN : TIER_B_MIN_MARGIN;
+      const int32_t requiredDiffMargin = query.isMonochrome
+          ? MONO_MIN_MARGIN
+          : (bestDist <= TIER_A_MAX_DIST ? TIER_A_MIN_MARGIN : TIER_B_MIN_MARGIN);
+      const bool needsDiffVerify =
+          secondDiffOracleDist > r2LowerBound &&
+          (secondDiffOracleDist - bestDist) >= minAcceptMargin &&
+          (r2LowerBound - bestDist) < requiredDiffMargin;
+      const bool needsSameVerify =
+          secondSameOracleDist > r2LowerBound &&
+          (r2LowerBound - bestDist) < SAME_ORACLE_MIN_MARGIN;
+
+      if (needsDiffVerify || needsSameVerify) {
+        for (int32_t idx = 0; idx < count_; ++idx) {
+          if (stamps[idx] == stamp) continue;
+          ++checked;
+          int32_t d = popcnt64(q0 ^ p0[idx]) + popcnt64(q1 ^ p1[idx]);
+          if (!query.isMonochrome) {
+            d += popcnt64(q2 ^ p2[idx]) + popcnt64(q3 ^ p3[idx]);
+          }
+          const int32_t oracle = oracles[idx];
+          if (oracle != bestOracle) {
+            if (d < secondDiffOracleDist) secondDiffOracleDist = d;
+          } else if (idx != bestIdx && d < secondSameOracleDist) {
+            secondSameOracleDist = d;
+          }
+        }
+      }
+    }
   }
 
   return finalizeResult(

@@ -94,19 +94,45 @@ export function lookupOracleCandidatesForOcr(
 ): OracleCard[] {
   const byOracleId = new Map<string, OracleCard>();
   const addCard = (card: OracleCard | null | undefined) => {
-    if (card && !byOracleId.has(card.oracleId)) {
-      byOracleId.set(card.oracleId, card);
+    if (!card) return;
+    const existing = byOracleId.get(card.oracleId);
+    if (!existing) {
+      byOracleId.set(
+        card.oracleId,
+        card.aliasNames ? { ...card, aliasNames: [...card.aliasNames] } : card,
+      );
+      return;
+    }
+    if (card.aliasNames && card.aliasNames.length > 0) {
+      const merged = new Set<string>(existing.aliasNames ?? []);
+      for (const alias of card.aliasNames) {
+        merged.add(alias);
+      }
+      byOracleId.set(card.oracleId, {
+        ...existing,
+        aliasNames: Array.from(merged),
+      });
     }
   };
 
   if (normTitle) {
-    // 1. Exact normalized match
+    // 1. Exact normalized match (canonical + alt/flavor-name aliases)
     addCard(catalogQueries.findByNameNorm(normTitle));
+    if (catalogQueries.findByAliasNorm) {
+      for (const card of catalogQueries.findByAliasNorm(normTitle)) {
+        addCard(card);
+      }
+    }
 
-    // 2. Full FTS5 query
+    // 2. Full FTS5 query (canonical + alt/flavor-name aliases)
     const ftsFull = catalogQueries.findOracleCandidatesByFts(normTitle, 15);
     for (const card of ftsFull) {
       addCard(card);
+    }
+    if (catalogQueries.findOracleCandidatesByAliasFts) {
+      for (const card of catalogQueries.findOracleCandidatesByAliasFts(normTitle, 15)) {
+        addCard(card);
+      }
     }
 
     // 3. Token-level FTS5 recall fallback when OCR corrupted one word (e.g. `Rhystlc 5tudy`)
@@ -123,6 +149,11 @@ export function lookupOracleCandidatesForOcr(
         for (const card of hits) {
           addCard(card);
         }
+        if (catalogQueries.findOracleCandidatesByAliasFts) {
+          for (const card of catalogQueries.findOracleCandidatesByAliasFts(tok, 10)) {
+            addCard(card);
+          }
+        }
         if (byOracleId.size >= 12) {
           break;
         }
@@ -132,9 +163,15 @@ export function lookupOracleCandidatesForOcr(
       if (byOracleId.size === 0) {
         for (const tok of sortedTokens) {
           if (tok.length >= 4) {
-            const hits = catalogQueries.findOracleCandidatesByFts(tok.slice(0, 4), 15);
+            const prefix = tok.slice(0, 4);
+            const hits = catalogQueries.findOracleCandidatesByFts(prefix, 15);
             for (const card of hits) {
               addCard(card);
+            }
+            if (catalogQueries.findOracleCandidatesByAliasFts) {
+              for (const card of catalogQueries.findOracleCandidatesByAliasFts(prefix, 10)) {
+                addCard(card);
+              }
             }
           }
         }

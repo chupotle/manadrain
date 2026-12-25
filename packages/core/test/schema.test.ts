@@ -67,11 +67,15 @@ describe('SQLite schema definitions', () => {
     expect(ddl).toContain('CREATE TABLE IF NOT EXISTS printings');
     expect(ddl).toContain('released_at TEXT NOT NULL');
     expect(ddl).toContain('tcgplayer_etched_id INTEGER');
+    expect(ddl).toContain('flavor_name TEXT');
+    expect(ddl).toContain('CREATE TABLE IF NOT EXISTS card_aliases');
+    expect(ddl).toContain('CREATE VIRTUAL TABLE IF NOT EXISTS card_aliases_fts USING fts5');
     expect(ddl).toContain('CREATE TABLE IF NOT EXISTS prices');
     expect(ddl).toContain('CREATE TABLE IF NOT EXISTS oracle_price_summary');
     expect(ddl).toContain('CREATE TABLE IF NOT EXISTS edhrec_commanders_catalog');
     expect(ddl).toContain('idx_printings_oracle_rel');
     expect(ddl).toContain('idx_printings_tcg_etched');
+    expect(ddl).toContain('idx_card_aliases_norm');
   });
 
   it('includes all required user tables and unique/cascade constraints', () => {
@@ -94,9 +98,11 @@ describe('SQLite schema definitions', () => {
     expect(USER_RUNTIME_PRAGMAS).toContain('PRAGMA foreign_keys = ON;');
     expect(CATALOG_FINALIZE_STATEMENTS.join('\n')).toContain("VALUES('rebuild')");
     expect(CATALOG_FINALIZE_STATEMENTS.join('\n')).toContain("VALUES('optimize')");
+    expect(CATALOG_FINALIZE_STATEMENTS.join('\n')).toContain('card_aliases_fts');
     expect(CATALOG_FINALIZE_STATEMENTS).toContain('VACUUM;');
     expect(CATALOG_VERIFY_STATEMENTS).toContain('PRAGMA integrity_check;');
     expect(CATALOG_VERIFY_STATEMENTS.join('\n')).toContain("VALUES('integrity-check')");
+    expect(CATALOG_VERIFY_STATEMENTS.join('\n')).toContain('card_aliases_fts');
     expect(CATALOG_QUICK_CHECK_SQL).toBe('PRAGMA quick_check;');
   });
 });
